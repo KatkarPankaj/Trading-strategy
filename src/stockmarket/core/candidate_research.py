@@ -240,6 +240,7 @@ class CandidateResearchService:
         limit: int | None = None,
         run_id: str | None = None,
         max_concurrency: int | None = None,
+        candidate_offset: int = 0,
         strategy_signals: Mapping[str, Signal] | None = None,
     ) -> tuple[CandidateResearchRun, tuple[ResearchSnapshot, ...]]:
         if not isinstance(scan_id, str) or not scan_id.strip():
@@ -247,6 +248,9 @@ class CandidateResearchService:
         if limit is not None and (
                 isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
             raise ValueError("limit must be a positive integer or null")
+        if isinstance(candidate_offset, bool) or not isinstance(candidate_offset, int) \
+                or candidate_offset < 0:
+            raise ValueError("candidate_offset must be a non-negative integer")
         if self.settings.max_candidates is not None:
             if limit is None:
                 limit = self.settings.max_candidates
@@ -283,9 +287,10 @@ class CandidateResearchService:
         if timestamp < scan_timestamp:
             raise ValueError("research as_of cannot precede the scanner run as_of")
         rows = []
-        offset = 0
-        while limit is None or offset < limit:
-            page_limit = 1000 if limit is None else min(1000, limit - offset)
+        offset = candidate_offset
+        collected = 0
+        while limit is None or collected < limit:
+            page_limit = 1000 if limit is None else min(1000, limit - collected)
             page = self.scanner_runs.candidates(
                 scan_id, accepted_only=True, selected_only=True,
                 limit=page_limit, offset=offset)
@@ -293,6 +298,7 @@ class CandidateResearchService:
             if len(page) < page_limit:
                 break
             offset += len(page)
+            collected += len(page)
         if not rows:
             raise ValueError("scanner run has no selected Top-N candidates")
         candidates = [

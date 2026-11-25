@@ -39,6 +39,7 @@ class USMonitoringSettings:
     evidence_at: datetime | None = None
     allocation_confirmed: bool = False
     ledger_path: str = str(Path("outputs") / "twelvedata_us_credits.db")
+    evidence_source: str = "operator-configured"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> USMonitoringSettings:
@@ -67,7 +68,9 @@ class USMonitoringSettings:
             safety_reserve_pct=integer("TWELVEDATA_SAFETY_RESERVE_PCT_US", 30, 30, 100),
             watch_refreshes_per_day=integer("TWELVEDATA_WATCH_REFRESHES_PER_DAY_US", 1, 0, 10000),
             mode=mode, evidence_at=at, allocation_confirmed=confirmed == "true",
-            ledger_path=env.get("TWELVEDATA_CREDIT_LEDGER_US") or cls.ledger_path)
+            ledger_path=env.get("TWELVEDATA_CREDIT_LEDGER_US") or cls.ledger_path,
+            evidence_source=(env.get("TWELVEDATA_QUOTA_EVIDENCE_SOURCE_US")
+                             or "operator-configured"))
 
 
 class USMonitoringFeed(MarketDataProvider):
@@ -97,9 +100,11 @@ class USMonitoringFeed(MarketDataProvider):
         self.universe_size: Callable[[], int] = lambda: 0
         self.watched_size: Callable[[], int] = lambda: 0
         self.monitor_status: Callable[[], Mapping[str, Any]] = dict
+        self.continuity_instrument_id: str | None = None
         self.max_positions = 0
         self.max_trades = 0
         self.candidate_limit: int | None = None
+        self.session_shortlists = False
         self.research_interval_minutes = 10
         self.alerts: AlertManager | None = None
         self._lock = Lock()
@@ -200,7 +205,12 @@ class USMonitoringFeed(MarketDataProvider):
                 except DataQualityError:
                     pass  # Expired cache is not a fallback; attempt a new provider read.
             try:
-                self._reserve(monitoring=instrument.instrument_id in self._required())
+                required = self._required()
+                monitoring = instrument.instrument_id in required
+                if (not required and instrument.instrument_id == self.continuity_instrument_id
+                        and self._quota_confirmed(self.clock())):
+                    monitoring = True
+                self._reserve(monitoring=monitoring)
                 quote = self._checked_quote(instrument, self._p.get_quote(instrument))
                 if cached is not None and quote.timestamp < cached[0].timestamp:
                     raise DataQualityError(("QUOTE_TIMESTAMP_REGRESSION",))
@@ -275,20 +285,23 @@ class USMonitoringFeed(MarketDataProvider):
         multiplier = 1 + self.settings.safety_reserve_pct / 100
         cycles = math.ceil(session / (60 * self.research_interval_minutes))
         remaining_cycles = math.ceil(remaining / (60 * self.research_interval_minutes))
-        # Scanner bars + PAPER quote, candidate research bars, selected deterministic strategy bars.
-        research_per_cycle = (2 * universe + 2 * candidates) * cost
+        # Session discovery uses ScanMode.RESEARCH (bars, no execution quotes).
+        discovery = 2 * universe * cost if self.session_shortlists else 0
+        research_per_cycle = (candidates if self.session_shortlists else
+                              2 * universe + 2 * candidates) * cost
         incidental = (universe + watched * self.settings.watch_refreshes_per_day
                       + 2 * self.max_trades) * cost
         current_full = len(required) * math.ceil(session / self.interval_seconds) * cost
         configured_full = slots * math.ceil(session / self.interval_seconds) * cost
-        estimated_day = math.ceil((configured_full + cycles * research_per_cycle + incidental) * multiplier)
+        estimated_day = math.ceil((
+            configured_full + discovery + cycles * research_per_cycle + incidental) * multiplier)
         estimated_remaining = math.ceil((
             slots * math.ceil(remaining / self.interval_seconds) * cost
-            + remaining_cycles * research_per_cycle + incidental) * multiplier)
+            + discovery + remaining_cycles * research_per_cycle + incidental) * multiplier)
         minute_monitoring = slots * math.ceil(60 / self.interval_seconds) * cost
         sustained_minute = math.ceil((
             minute_monitoring + research_per_cycle / self.research_interval_minutes
-            + incidental / max(1, session / 60)) * multiplier)
+            + (incidental + discovery) / max(1, session / 60)) * multiplier)
         monitoring_and_entry_burst = math.ceil((minute_monitoring + 2 * cost) * multiplier)
         required_minute = max(sustained_minute, monitoring_and_entry_burst)
         evidence = self.settings.evidence_at
@@ -368,7 +381,7 @@ class USMonitoringFeed(MarketDataProvider):
             "quota": {"evidence_current": evidence_current,
                       "allocation_confirmed": self.settings.allocation_confirmed,
                       "baseline_known": self.settings.baseline_known,
-                      "source": "Operator-configured allocation; not a provider usage query",
+                      "source": self.settings.evidence_source,
                       "evidence_at": evidence.isoformat() if evidence else None,
                       "minute_limit": self.settings.minute_limit, "daily_limit": self.settings.daily_limit,
                       "daily_baseline": self.settings.daily_baseline,
@@ -378,7 +391,7 @@ class USMonitoringFeed(MarketDataProvider):
                           self.settings.minute_limit - minute_used
                           if self._quota_confirmed(now) and minute_used is not None else None),
                       "local_policy_daily_headroom": daily_remaining,
-                      "scope": "US allocation only; external/India use must be excluded from this allocation"},
+                      "scope": "Shared US/India local ledger; external provider clients are covered only by the latest usage baseline"},
             "estimate": {
                 "interval_seconds": self.interval_seconds, "session_seconds": session,
                 "remaining_session_seconds": remaining, "open_and_pending_symbols": len(required),
@@ -389,14 +402,20 @@ class USMonitoringFeed(MarketDataProvider):
                 "current_monitoring_credits_session": current_full,
                 "configured_monitoring_credits_session": configured_full,
                 "research_credits_per_cycle": research_per_cycle, "cycles_per_session": cycles,
+                "session_discovery_credits": discovery,
+                "ai_shortlist_schedule": "ONCE_PER_SESSION" if self.session_shortlists else "PER_CYCLE",
                 "incidental_credits_session": incidental, "safety_reserve_pct": self.settings.safety_reserve_pct,
                 "required_daily_credits": estimated_day, "required_remaining_credits": estimated_remaining,
                 "monitoring_credits_per_minute": minute_monitoring,
                 "required_sustained_minute_credits": sustained_minute,
                 "required_monitoring_and_entry_burst_credits": monitoring_and_entry_burst,
                 "required_minute_credits": required_minute,
-                "assumption": "Uncached forecast; 2 scanner reads/universe symbol and "
-                              "2 research/signal reads/candidate/cycle, one selected strategy; "
+                "assumption": ("Uncached forecast; session RESEARCH scan and snapshot bars once, "
+                               "one strategy-bar read/shortlisted candidate/cycle; "
+                               if self.session_shortlists else
+                               "Uncached forecast; 2 scanner reads/universe symbol and "
+                               "2 research/signal reads/candidate/cycle, one selected strategy; ")
+                              +
                               "research is spread across the configured cycle interval; "
                               "bursts defer/reject at the credit limiter, not the exit lane; "
                               "all attempts charged, manual workloads remain hard-budgeted."},

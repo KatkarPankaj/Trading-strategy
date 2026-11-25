@@ -89,6 +89,31 @@ class StrategySelectionSchema(_Strict):
     risks: list[str] = Field(default_factory=list, max_length=10)
     data_gaps: list[str] = Field(default_factory=list, max_length=10)
 
+class StockRankSchema(_Strict):
+    instrument_id: str = Field(min_length=1, max_length=64)
+    rank: int = Field(ge=1, le=25, strict=True)
+    directional_bias: Literal["BULLISH", "BEARISH", "NEUTRAL"]
+    evidence_ids: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(
+        min_length=1, max_length=5)
+    rationale: str = Field(min_length=1, max_length=300)
+
+
+class StockShortlistSchema(_Strict):
+    market: str = Field(min_length=1, max_length=16)
+    session: str = Field(min_length=1, max_length=10)
+    candidates: list[StockRankSchema] = Field(max_length=25)
+    data_gaps: list[Annotated[str, _Item]] = Field(max_length=10)
+
+    @model_validator(mode="after")
+    def _unique_ranks(self) -> StockShortlistSchema:
+        if [item.rank for item in self.candidates] != list(range(1, len(self.candidates) + 1)):
+            raise ValueError("stock ranks must be contiguous and ordered from one")
+        if len({item.instrument_id for item in self.candidates}) != len(self.candidates):
+            raise ValueError("stock shortlist contains duplicate instruments")
+        if any(len(set(item.evidence_ids)) != len(item.evidence_ids) for item in self.candidates):
+            raise ValueError("stock evidence citations must be unique")
+        return self
+
 
 _ComponentScore = Field(default=None, ge=-1, le=1, allow_inf_nan=False)
 _EvidenceId = Annotated[str, Field(min_length=1, max_length=64)]
@@ -194,6 +219,17 @@ class StrategyProposalSchema(_Strict):
 
 
 TASKS: dict[str, tuple[type[_Strict], str]] = {
+    "stock_shortlist": (
+        StockShortlistSchema,
+        "Rank up to 25 of the supplied eligible instruments for potential research opportunity, "
+        "strongest first. Return fewer or none when evidence is insufficient; never fill a quota. "
+        "Return the supplied market and local session date unchanged. Each instrument_id must be "
+        "an exact supplied canonical ID, with BULLISH, BEARISH or NEUTRAL research bias. "
+        "Cite only evidence IDs supplied for that instrument. Use the supplied timestamped scores "
+        "and available news; disclose missing inputs. Do not invent prices, facts, indicators, "
+        "news, instruments, signals, risk approval or orders. Directional bias is advisory only. "
+        "A deterministic strategy must independently meet every entry condition.",
+    ),
     "strategy_proposal": (
         StrategyProposalSchema,
         "Develop a hypothesis using trusted orb_vwap or sma_trend templates. orb_vwap enters on "

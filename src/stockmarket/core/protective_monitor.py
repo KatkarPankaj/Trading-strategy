@@ -45,6 +45,7 @@ class ProtectiveMonitor:
     def __init__(
         self, *, positions: Any, markets: Any, market: str, flatten_minutes: int,
         settings: ProtectiveMonitorSettings, clock: Callable[[], datetime],
+        continuity_probe: Callable[[], Any] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         if positions.trading.mode is not TradingMode.PAPER:
@@ -56,6 +57,7 @@ class ProtectiveMonitor:
         self.flatten_minutes = flatten_minutes
         self.settings = settings
         self.clock = clock
+        self.continuity_probe = continuity_probe
         self.monotonic = monotonic
         self._lock = threading.Lock()
         self._flight = threading.Lock()
@@ -167,6 +169,10 @@ class ProtectiveMonitor:
                                 "REJECTED", "FAILED", "ENTRY_ORDER_PENDING"}]
                 if failures or result.get("incomplete"):
                     raise RuntimeError("protective reconciliation incomplete or failed")
+                if (self.continuity_probe is not None and not result.get("positions")
+                        and not result.get("orders")):
+                    self.continuity_probe()
+                    result["continuity_probe"] = "OBSERVED"
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
                 _log.exception("protective monitoring failed")

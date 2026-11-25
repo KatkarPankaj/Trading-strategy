@@ -1,5 +1,46 @@
 # Platform operations
 
+## Paper pilot and live-readiness boundary
+
+The supported application remains PAPER-only. Its live-readiness report is a
+diagnostic gate, not a live-trading switch or a profitability guarantee. The
+API bootstrap does not construct a live broker service, and no configured
+market-data provider is approved for live use.
+
+The report's paper-history check now counts completed, fully attributed
+round-trip outcomes for **each** strategy named in `LIVE_STRATEGIES`. Every
+configured strategy needs at least 30 such outcomes, outcomes spanning at least
+30 distinct trading dates, and a first-entry-to-last-exit span of at least 60
+calendar days. Unclosed positions, orphaned/unversioned outcomes, unrelated
+strategies, and entry/exit fills without a completed round trip do not count.
+This is a minimum observation window, not proof of edge or a substitute for
+out-of-sample validation. Strategy approval still requires the separate
+preregistered holdout and paper-review policy documented in the README.
+
+For the intended approximately two-month paper pilot:
+
+1. Keep live execution disabled and record the exact market, broker simulation,
+   instrument universe, strategy versions, and cost/slippage assumptions before
+   collecting results.
+2. Review completed outcomes by strategy, instrument, market regime, and side.
+   Include fees and slippage; paper fill assumptions do not establish real
+   liquidity or market impact.
+3. Require the strategy's preregistered out-of-sample evidence and risk limits
+   to pass, and have a human review the evidence and operational incidents.
+   Elapsed time or the readiness report alone never authorizes live trading.
+4. Treat US and India as separate readiness projects. India remains blocked
+   until reviewed exchange calendars, independently verified instrument
+   mappings, an execution-quality entitled data feed, explicit INR funding,
+   and a supported broker path are in place.
+5. Before any future live pilot, implement and validate a concrete broker
+   adapter, account reconciliation, order/fill lifecycle, disconnect recovery,
+   protective order behavior, kill-switch procedure, and market-specific short
+   sale/margin controls. No broker or market rules are inferred by this guide.
+
+The threshold is enforced by `ReadinessPolicy` in
+`src/stockmarket/core/live_readiness.py`. Changing it does not implement live
+execution and should be accompanied by a documented evidence policy review.
+
 ## Research the full verified universe
 
 The autonomous research and paper-cycle APIs, CLI, and US worker now default to
@@ -11,12 +52,50 @@ ceiling is required. Research concurrency remains bounded by existing settings;
 the number of simultaneous positions, order sizing, cash, exposure, and all
 other risk controls are unchanged.
 
-The US universe currently contains ten verified members, so this change does
-not add stocks. Expand the canonical instrument master only after reviewing
-instrument identity/eligibility and provider request budgets. Researching more
-members can increase market-data, news, and AI requests; do not assume provider
-capacity or cost is unlimited. Never alter `MAX_POSITION_QUANTITY` to change
-research coverage; it is a per-order share limit.
+The loaded US master currently reports 30 registered members. Registration is
+not a claim that every identity, provider mapping, or short-sale assumption has
+been independently verified. Expand the canonical instrument master only after
+reviewing instrument identity/eligibility and provider request budgets.
+Researching more members can increase market-data, news, and AI requests; do not
+assume provider capacity or cost is unlimited. Never alter
+`MAX_POSITION_QUANTITY` to change research coverage; it is a per-order share
+limit.
+
+### US PAPER learning profile
+
+Both US PAPER VS Code launch tasks use the same bounded learning profile. The
+session AI shortlist researches up to 25 names from `US_ALL` (the configured US
+instrument master); each 30-minute execution cycle still scans at most eight
+candidates. The loop checks open positions once per minute. It allows at most
+one open position and two entries per day, with a $5,000 order-notional cap,
+0.25% risk per trade, a 1% daily-loss limit, and a 5% drawdown limit.
+Exploratory mode remains PAPER-only; its outcomes are observation data, not
+evidence that a strategy is validated.
+
+New automatic and manually accepted paper entries are STOP orders at the
+strategy's persisted entry trigger. A long buy triggers when a fresh quote is at
+or above its trigger; a short sell triggers at or below, but short entries
+remain unavailable unless instrument metadata explicitly confirms
+shortability. After triggering, the simulated order fills against the observed
+quote and can slip past its trigger. Unfilled entries remain visible as pending
+and the paper loop cancels them before end-of-day flattening. The simulator does
+not model exchange queue priority or realistic partial liquidity, so a paper
+fill is not a brokerage fill guarantee.
+
+The runtime capacity model estimates discovery, candidate, monitoring and
+incidental requests against the provider quota. Expanding the research universe
+increases that estimate; insufficient daily or per-minute headroom blocks new
+entries. Estimates assume one credit per symbol, no watched symbols, a 6.5-hour
+session and the configured safety reserve. They are not provider entitlement
+or usage guarantees. The VS Code task calls
+`scripts/prepare_twelvedata_quota.py --market US --emit-env`, which requests
+fresh `/api_usage` evidence, reads the shared local ledger and imports the
+validated values into the API process. If preflight fails, the API is not
+started. External use of the same API key after the baseline can still cause
+provider throttling. The 60-second monitor is best-effort paper observation; it
+does not guarantee stop execution. The learning task does not enable short
+sales because current instrument shortability metadata is false. Adjust task
+values only alongside an updated capacity review.
 
 Before increasing runtime throughput, review provider credits/rate limits, AI
 budgets, cycle duration and the previously observed protective-monitoring gaps.
@@ -43,6 +122,13 @@ review, verified special-session schedule or 2027 coverage is claimed. Without
 the required reviewed evidence artifacts/report for each exchange, both
 calendars remain closed even on ordinary weekdays. India funding, feed, mapping,
 risk and single-market worker gates remain unchanged.
+
+The observation-only scanner may still fetch and persist historical bars when
+an India calendar is unreviewed; it records the session as unknown. This enables
+candidate data collection and research diagnostics without treating a weekday
+assumption as an exchange session. Session-dependent strategy evaluation,
+paper scans and order readiness remain blocked until the venue calendar is
+reviewed. Research-only observations never satisfy execution readiness.
 
 ### Kite REST usage guard (Phase B)
 
@@ -121,6 +207,15 @@ a compatible but degraded API remains blocked by its trading prerequisites.
 Missing Market Watch/readiness routes report a capability mismatch rather than
 an empty list of markets. A successful health response alone does not prove
 that the dashboard and API support the same features.
+
+The dashboard's **Daily journal** groups recent persisted records by the selected
+worker's exchange-local date. It brings together paper cycles or personal research
+runs, orders, fills, closed outcomes, signals, risk decisions, P&L snapshots and
+audit events. It is read-only. A missing order is shown as no order record; inspect
+cycle candidate reasons and Risk & health readiness to see why a candidate did
+not reach execution. History is bounded by the API endpoints (500 recent cycles,
+1,000 fills/outcomes, 2,000 audit entries); the page does not claim complete
+archival history beyond those endpoint windows.
 
 Do not run a replacement worker alongside the existing account. Resolving a
 running old API requires a separately authorized controlled shutdown/restart
@@ -332,9 +427,11 @@ BSE `.BO` often requires an explicit verified vendor code, for example a numeric
 listing code rather than an NSE symbol. Twelve Data includes venue identity and
 validates response metadata. These sources remain research-only; plan entitlement,
 exchange coverage, quote delay and listing validity require independent checks.
-The India personal-research launch task explicitly selects Twelve Data and stops
-if its configured key file is missing; this provider choice does not imply NSE/BSE
-entitlement, verified instrument mappings, or permission to execute paper orders.
+The India personal-research launch task selects Yahoo by default, so a Twelve
+Data key is not required for observation. This provider choice does not imply
+NSE/BSE entitlement, verified instrument mappings, or permission to execute
+paper orders. Yahoo observations are research-only and may be delayed, missing,
+or rate-limited.
 Optional `TWELVEDATA_API_KEY[_FILE]_IN` / `_US` and
 `TWELVEDATA_REQUESTS_PER_MINUTE_IN` / `_US` scope credentials and local pacing.
 Scoped key files do not inherit a global inline key. No credentials are returned.
@@ -401,11 +498,23 @@ The default API bootstrap does not install an AI provider, research strategy
 registry, or explicit research market-session map. Consequently `POST
 /research` remains unavailable (503) until configured. Configure an
 OpenAI-compatible endpoint with `AI_BASE_URL` (base URL ending in `/v1` where
-applicable), `AI_MODEL`, and `AI_API_KEY` or `AI_API_KEY_FILE`. The endpoint
-must use HTTPS; HTTP is accepted only for loopback development.
+applicable), `AI_MODEL`, and `AI_API_KEY` or `AI_API_KEY_FILE`. The US automatic
+paper profile and India personal-research profile use local Ollama inference at
+`http://127.0.0.1:11434/v1` with `qwen3:8b`; their ignored key file contains
+the placeholder `ollama`, which Ollama ignores. Install Ollama and pull the
+model before enabling AI research. Their launch tasks fail early if Ollama does
+not expose the configured model from `/v1/models`. There is no cloud AI fallback:
+when the local endpoint/model is unavailable, AI research fails closed. Market and news feeds
+remain separate external providers. Paper trade outcomes are included as AI
+assessment context, but the model is not automatically fine-tuned or updated
+from trades. The laptop profile caps model context at 8,192 tokens. Automatic
+paper entries require the local model to appear in Ollama's `/v1/models` list;
+the API health and paper-loop status report a missing or unreachable model and
+keep entries paused until it responds. HTTP is accepted only for loopback
+development.
 For `api.openai.com`, advisory requests use strict JSON Schema structured
 outputs derived from the task's Pydantic schema. Use a model supporting
-structured outputs (the local setup uses `gpt-4.1-mini`). All object fields
+structured outputs (local Ollama deployments should use a model tested with this JSON contract). All object fields
 are required on the wire; nullable fields may be null. Local validation still
 checks ranges, identities, citations and cross-field rules. Unsupported models
 fail closed; requests never silently retry using weaker JSON mode.
@@ -531,16 +640,25 @@ in minutes; `c` is endpoint credits **per symbol**; `T` is the daily trade cap.
 With reserve multiplier `s = 1 + reserve_pct/100`:
 
 - Current monitoring: `N * ceil(D/I) * c`; configured monitoring substitutes `M`.
-- Each cycle: `(2*U + 2*C) * c`: scanner bars/quotes, candidate bars, one
-  selected deterministic strategy's bars. Failed filters can reduce actual use.
+- Session discovery: `B = 2*U*c`, one RESEARCH scan bar read and one snapshot
+  bar read per eligible universe member, once per market-local session. This
+  path uses `ScanMode.RESEARCH`, not PAPER scanner quotes.
+- Each scheduled strategy observation: `cycle_cost = C*c`, where
+  `C = min(25, U, configured candidate ceiling)`. Ranking itself reads only
+  existing snapshots. Failed filters can reduce actual use.
 - Incidental daily scenario `A = (U + W*watch_refreshes + 2*T) * c` includes
   daily risk-stat bars and entry quote allowance. Watch refreshes are manual;
   their configured rounds are a planning scenario, not an automatic schedule.
-- Daily forecast: `ceil(s * (M*ceil(D/I)*c + ceil(D/(60*J))*cycle_cost + A))`.
+- Daily forecast: `ceil(s * (M*ceil(D/I)*c + B + ceil(D/(60*J))*cycle_cost + A))`.
   Admission compares the equivalent remaining-session forecast against the
   daily limit minus the operator baseline and all local ledger charges.
+- When the US paper account is flat, its protective monitor polls one learning-
+  universe symbol (SPY when present) at the monitor interval to establish live
+  feed continuity automatically. This uses the single configured monitoring
+  slot already included in the forecast. Once a position or pending order
+  exists, its normal protective quote replaces the flat-account probe.
 - Minute forecast is the larger of the rounded sustained demand
-  `s*(M*ceil(60/I)*c + cycle_cost/J + A/(D/60))` and the monitoring/entry
+  `s*(M*ceil(60/I)*c + cycle_cost/J + (A+B)/(D/60))` and the monitoring/entry
   burst `s*(M*ceil(60/I)*c + 2*c)`. Current-minute headroom is checked too.
   Research bursts defer/reject at the limiter; exits never wait for research.
 
@@ -548,30 +666,44 @@ These are conservative uncached planning scenarios, not a bound on all possible
 manual work or rejected entries. Additional work/retries are charged and can
 block entries, not consume reserved protective headroom. For 390 minutes,
 30-second monitoring, 10-minute full-universe cycles and no watch refreshes:
-10 instruments/10 daily trades/five slots forecast **7,137 credits/day**;
-30 instruments/50 daily trades/five slots forecast **11,323 credits/day**.
+10 instruments/10 daily trades/five slots forecast **5,642 credits/day**;
+30 instruments/top-25/50 daily trades/five slots forecast **6,585 credits/day**
+(975 periodic strategy reads, 60 session-discovery reads, 130 incidental reads,
+3,900 monitoring reads, then 30% reserve). These supersede the earlier
+per-cycle/PAPER-scanner scenario; the automatic research path does not fetch
+PAPER scanner quotes. Remaining-session status conservatively retains the
+discovery allowance even if discovery has already completed.
 Five-position monitoring alone is 3,900 credits/day, ten/minute before reserve.
 The previously observed Basic 8/minute/800/day allowance cannot meet this.
 
 Before any controlled activation:
 
-1. Independently confirm the provider's US equity/ETF entitlement, endpoint
-   weights, UTC quota/reset behavior and an isolated US credit allocation.
-   The configured key is also used by a separate India process; neither the
-   sidecar nor this gate observes that old process or other external clients.
-   Deduct/reserve their usage from the US allocation first. Do not mark the
-   allocation confirmed if shared-key demand is unbounded or unknown.
-2. Set `TWELVEDATA_REQUESTS_PER_MINUTE` (or its existing `_US` override),
-   `TWELVEDATA_DAILY_CREDITS_US`, observed `TWELVEDATA_DAILY_USED_BASELINE_US`,
-   timezone-aware `TWELVEDATA_QUOTA_EVIDENCE_AT_US` from the current UTC date,
-   and only then `TWELVEDATA_US_ALLOCATION_CONFIRMED=true`. These are operator
-   attestations, **not automatically verified account facts**. The baseline
-   is added to all local charges, even if this conservatively double-counts
-   earlier US activity. Evidence expires at UTC date rollover; never lower a
-   baseline, change ledger paths or reset history to force readiness.
+1. Each US or India API launch runs `scripts/prepare_twelvedata_quota.py` using
+   the selected project interpreter. It queries Twelve Data `/api_usage` (one
+   credit), verifies the reported Basic-plan limits, and reads the durable
+   local usage ledger. It emits only validated quota settings; the parent task
+   imports those settings into the API process environment. The observed
+   provider usage is the baseline; application calls are tracked in the same
+   SQLite ledger by both market processes. The selected Python interpreter and
+   its `.venv` base installation must both exist.
+2. On the observed Basic plan (8 requests/minute, 800 credits/day), the profile
+   reserves up to 679 daily credits for the eight-symbol US learning loop and
+   limits India to the remaining 121 daily credits. It limits local US requests
+   to 7/minute and India to 1/minute, with both counted against the shared
+   eight/minute ledger. As of 2026-11-24 the provider returned those plan
+   limits and 2 credits of daily usage, including the usage check itself.
+   This is an application-side partition, not a separate provider account;
+   third-party clients outside these processes remain invisible after the
+   baseline and may cause earlier provider rate limiting. Such errors fail
+   closed. A higher-throughput US and India learning schedule needs a larger
+   provider allocation.
+3. Evidence expires at UTC date rollover. The launch preflight obtains a fresh
+   snapshot instead of reusing yesterday's values. Keep the durable operator
+   entry pause during controlled restarts and use the existing-account task.
 3. Keep the durable operator entry pause during an authorized controlled
    restart. Use the existing-account task, not the staged expansion task.
-   No service was restarted or externally queried for this implementation.
+   No live broker is configured; the preflight only queries Twelve Data usage
+   and never submits or modifies an order.
 4. With an adequately budgeted allocation, obtain explicit fresh observations
    through the supported watch refresh or existing-position monitoring path.
    Require at least two advancing valid source timestamps (per protected
@@ -794,11 +926,78 @@ startup `ConfigurationError`s. Defaults are off.
 | `PAPER_EOD_FLATTEN_MINUTES` | `10` | minutes before close to stop entries and flatten |
 | `MARKET_STATS_LOOKBACK_DAYS` | `20` | completed daily bars for ADV/slippage/correlation |
 
+### Session AI shortlist and research while entries are paused
+
+The configured single-market worker now uses the existing autonomous research
+service once per market-local trading session. Existing universe eligibility,
+liquidity/scanner and snapshot-quality filters run first, within existing
+candidate ceilings. The existing AI analyst ranks up to 25 supported, unique
+instruments with contiguous ranks, bullish/bearish/neutral bias, bounded
+rationale and validated evidence citations. Fewer eligible candidates are not
+padded; AI failure is not an implicit selection.
+
+The shortlist uses a timestamped technical/regime digest and at most one
+160-character news-headline excerpt per instrument, disclosing truncation and
+omitted news. If necessary it explicitly omits news from the entire ranking
+digest to retain every eligible instrument within the input limit; if that
+still exceeds the limit, it records `AI_INVALID` with actual/allowed counts.
+Full snapshots, sources, sent inputs, model/provider, hashes, evaluation time
+and usage remain available in the existing research payload. Provider/budget
+unavailability remains `AI_UNAVAILABLE`, distinct from invalid AI output. It makes no
+extra market-data requests to reach 25.
+
+A stable universe/market/local-date key stores the shortlist in existing
+autonomous-research tables. Restart does not rerun an uncertain, interrupted
+or invalid session automatically. Changed research configuration requires a
+controlled refresh; no refresh/restart or entry activation is performed by
+these changes. AI candidate assessment/strategy selection is also reused,
+not called for every quote.
+
+During scheduled slots, read-only deterministic strategy studies may continue
+even under operator pause, kill switch, capacity pause or exhausted trading
+failure count. The independent protective supervisor remains active. All
+provider work still respects the shared hard budget and existing-position
+reservation; unavailable allowance can prevent research too. Research failures
+are recorded separately from order-cycle failures. Actual PARTIAL/FAILED
+paper cycles retain existing failure accounting and startup recovery rules.
+Without an enabled independent supervisor, observed positions/orders defer
+session research rather than allowing AI calls to delay their exit checks.
+
+Studies use existing registered strategies, unchanged parameters and fresh,
+validated completed bars. They may observe an older **same-session**
+opportunity, but are explicitly `research_only`: they do not consume its
+executable candidate claim, create proposals, evaluate risk, mutate positions
+or create orders. Proposals, execution provenance and final paper admission
+reject these persisted study signals. Normal entry opportunity-age and data-age
+limits are unchanged: reusing a session shortlist does **not** make its
+five-minute opportunity evidence fresh. Later entries may therefore remain
+`OPPORTUNITY_STALE`; a study is never automatically promoted to an order.
+Shortlisted directional bias must agree with an executable strategy direction;
+neutral/mismatched candidates cannot authorize entries. Supported short intent,
+instrument shortability, risk/sizing/cash, calendar, monitoring capacity and
+all other checks remain mandatory.
+
+Authenticated `GET /research/session` reports the current configured market's
+persisted run, ranked/excluded candidates, latest read-only strategy observation
+and the latest linked paper cycle (from the recent 50 cycles). Each scheduled
+observation is retained in `session_evaluations` with compact candidate results
+and generation IDs linking to existing full signal provenance. The dashboard
+Signals tab displays this alongside existing signals/orders. Observation rows
+distinguish `AI_INVALID`, `AI_UNAVAILABLE`, `RESEARCH_FAILED`, `STRATEGY_REJECTED`,
+`NO_STRATEGY_SIGNAL` and `ENTRY_BLOCKED`; actual cycle order IDs/statuses
+(`ORDER_CREATED`, equivalent to `PAPER_ORDER_CREATED`) are separate from
+`RESEARCH_COMPLETE`. A study's acceptance means only that a deterministic
+entry and AI bias agree, never paper-order eligibility or risk approval.
+GETs perform no research/provider calls. India personal/historical research
+has no automatic worker and is reported as `NOT_SCHEDULED`; no India
+readiness/calendar gate is changed.
+
 Each tick: outside the session it does nothing; in the last
 `PAPER_EOD_FLATTEN_MINUTES` it closes every open paper position for the market
 (`END_OF_DAY_FLATTEN`, `SELL_TO_CLOSE`/`COVER` through RiskEngine and
-OrderManager); while the kill switch is active it only manages exits; otherwise
-it runs one cycle with the deterministic idempotency key
+OrderManager); while entries are blocked it manages exits and permits scheduled
+read-only research/studies (`RESEARCH_ONLY`); otherwise it runs one paper cycle
+with the deterministic idempotency key
 `loop-<UNIVERSE>-<UTC slot>` so a restart within a slot cannot duplicate
 entries. The slot identifies the request, not the age of its evidence: new
 cycles use the service's current clock, and retries retain the persisted
@@ -807,8 +1006,9 @@ relaxing freshness checks. Signal generation, like personal research, excludes
 the still-forming intraday bar after validating the full provider response.
 Unfinished cycles are recovered at startup unless automatic entries have been
 explicitly paused. PARTIAL/FAILED cycles and startup recovery failures count
-towards the failure limit. `STOPPED_AFTER_FAILURES` disables new scans, not
-protective monitoring: ticks remain `EXITS_ONLY`. Resolve failures before restarting
+towards the failure limit. `STOPPED_AFTER_FAILURES` disables order-producing
+cycles, not permitted session studies or protective monitoring. Resolve failures
+before restarting
 the API; operator resume cannot override failure exhaustion. A host shutdown stops
 the worker before closing its provider; a timed-out join is an explicit failure,
 not a reported successful stop. `GET /paper/loop` (bearer token) reports state,

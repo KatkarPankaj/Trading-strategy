@@ -1314,33 +1314,36 @@ class SignalGenerationRepository(_Repository):
                     """SELECT payload, stage FROM autonomous_research_candidates
                        WHERE run_id = ? AND instrument_id = ?""",
                     (run_id, candidate_id))
-                if not candidate_rows or candidate_rows[0]["stage"] != "STRATEGY_SELECTED":
+                research_only = payload.get("research_only") is True
+                allowed_stages = {"STRATEGY_SELECTED", "SIGNAL_GENERATED"} if research_only else {"STRATEGY_SELECTED"}
+                if not candidate_rows or candidate_rows[0]["stage"] not in allowed_stages:
                     raise RuntimeError(
                         "signal generation requires a STRATEGY_SELECTED candidate")
                 candidate_payload = json.loads(candidate_rows[0]["payload"])
-                candidate_payload["stage"] = "SIGNAL_GENERATED"
-                candidate_payload["signal_generation"] = payload
-                self._db.execute(
-                    """UPDATE autonomous_research_candidates
-                       SET stage = 'SIGNAL_GENERATED', updated_at = ?, payload = ?
-                       WHERE run_id = ? AND instrument_id = ?
-                         AND stage = 'STRATEGY_SELECTED'""",
-                    (ts(generated_at), to_json(candidate_payload),
-                     run_id, candidate_id))
-                claimed_candidate = self._db.query(
-                    """SELECT payload, stage FROM autonomous_research_candidates
-                       WHERE run_id = ? AND instrument_id = ?""",
-                    (run_id, candidate_id))
-                if not claimed_candidate or claimed_candidate[0]["stage"] != "SIGNAL_GENERATED" \
-                        or json.loads(claimed_candidate[0]["payload"]).get(
-                            "signal_generation", {}).get("generation_id") \
-                        != payload.get("generation_id"):
-                    existing = self.get_by_key(idempotency_key)
-                    if existing is not None:
-                        existing["payload"]["duplicate"] = True
-                        return existing
-                    raise RuntimeError(
-                        "candidate was claimed by a different signal evaluation")
+                if not research_only:
+                    candidate_payload["stage"] = "SIGNAL_GENERATED"
+                    candidate_payload["signal_generation"] = payload
+                    self._db.execute(
+                        """UPDATE autonomous_research_candidates
+                           SET stage = 'SIGNAL_GENERATED', updated_at = ?, payload = ?
+                           WHERE run_id = ? AND instrument_id = ?
+                             AND stage = 'STRATEGY_SELECTED'""",
+                        (ts(generated_at), to_json(candidate_payload),
+                         run_id, candidate_id))
+                    claimed_candidate = self._db.query(
+                        """SELECT payload, stage FROM autonomous_research_candidates
+                           WHERE run_id = ? AND instrument_id = ?""",
+                        (run_id, candidate_id))
+                    if not claimed_candidate or claimed_candidate[0]["stage"] != "SIGNAL_GENERATED" \
+                            or json.loads(claimed_candidate[0]["payload"]).get(
+                                "signal_generation", {}).get("generation_id") \
+                            != payload.get("generation_id"):
+                        existing = self.get_by_key(idempotency_key)
+                        if existing is not None:
+                            existing["payload"]["duplicate"] = True
+                            return existing
+                        raise RuntimeError(
+                            "candidate was claimed by a different signal evaluation")
                 self._upsert("signals", "signal_id", {
                     "signal_id": str(signal.signal_id),
                     "instrument_id": signal.instrument_id,
@@ -1359,6 +1362,7 @@ class SignalGenerationRepository(_Repository):
                         "reasons": signal.reasons,
                         "invalidation_conditions": signal.invalidation_conditions,
                         "intent": _intent_value(signal.intent),
+                        "research_only": research_only,
                     }),
                 })
             elif signal is not None:

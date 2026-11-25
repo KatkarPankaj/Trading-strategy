@@ -52,6 +52,8 @@ def _payload(row: Mapping[str, Any]) -> dict[str, Any]:
 
 def _signal_outcome(signal: Mapping[str, Any], decision: Mapping[str, Any] | None) -> tuple[str, str]:
     """(execution_outcome, reason): why an actionable signal did or did not become a paper order."""
+    if _payload(signal).get("research_only") is True:
+        return "RESEARCH_ONLY", "Session study; not order eligible, requires fresh independent entry validation"
     if signal.get("side") not in {"BUY", "SELL", "SHORT", "COVER"}:
         return "ABSTAINED", "HOLD/NO_TRADE is not an entry"
     if decision is None:

@@ -274,11 +274,14 @@ def create_app(ctx: ApiContext) -> FastAPI:
             ctx.personal_research.instruments if ctx.personal_research else ctx.instruments)
         report["ai_research_configured"] = ctx.candidate_assessment is not None
         at = datetime.fromisoformat(report["timestamp"])
-        sessions = {
-            market: ctx.markets.phase(market, at).value
-            for market in ctx.settings.markets
-        } if ctx.markets is not None else {}
         worker = ctx.india_readiness.status() if ctx.india_readiness is not None else None
+        sessions = {}
+        if ctx.markets is not None:
+            for market in ctx.settings.markets:
+                mic = None
+                if worker and worker.get("execution_market") == market and worker.get("india"):
+                    mic = worker["india"][0]["instrument_id"].split(":", 1)[0]
+                sessions[market] = ctx.markets.get(market).phase(at, mic).value
         report["paper_worker"] = worker
         capacity = ctx.monitoring_capacity.status() if ctx.monitoring_capacity is not None else None
         report["monitoring_capacity"] = capacity
@@ -610,6 +613,30 @@ def create_app(ctx: ApiContext) -> FastAPI:
         if result is None:
             raise HTTPException(404, "unknown autonomous research run")
         return result
+
+    @app.get("/research/session", dependencies=[Depends(auth)])
+    def session_research() -> Any:
+        if ctx.paper_loop is None or ctx.autonomous_research is None:
+            return {"status": "NOT_SCHEDULED", "research_only": True, "execution": "NOT_SUBMITTED",
+                    "reason": "No automatic single-market research worker is configured"}
+        loop = ctx.paper_loop
+        run = ctx.autonomous_research.get_session_run(loop.settings.universe_id, loop.settings.market)
+        if run is None:
+            return {"status": "NOT_RUN", "market": loop.settings.market,
+                    "reason": "No persisted research shortlist for the current market session",
+                    "research_only": True, "execution": "NOT_SUBMITTED"}
+        linked = next((
+            row for row in ctx.store.autonomous_paper_cycles.recent(50)
+            if row["payload"].get("research_run_id") == run["run_id"]), None)
+        return _plain({
+            "market": loop.settings.market,
+            "status": (run["payload"].get("shortlist") or {}).get("status", "RESEARCH_FAILED"),
+            "run": run, "entry_blocker": loop.entry_blocker(),
+            "paper_cycle": ctx.autonomous_paper_trading.get_run(linked["run_id"])
+            if linked is not None and ctx.autonomous_paper_trading is not None else None,
+            "detail": "AI ranking and research-only signals never authorize orders. "
+                      "An actual paper cycle must independently revalidate evidence, data, strategy and risk.",
+        })
 
     @app.post(
         "/research/autonomous/{run_id}/candidates/{candidate_id}/signal",
@@ -1001,11 +1028,11 @@ def create_app(ctx: ApiContext) -> FastAPI:
                 raise HTTPException(
                     503, f"market calendar is unavailable for {instrument.market}") from exc
             market_date = as_of.astimezone(ZoneInfo(market.timezone)).date()
-            if not market.is_covered(market_date):
+            if not market.is_exchange_covered(market_date, instrument.exchange):
                 raise HTTPException(
-                    503, f"market calendar is not covered for {instrument.market} "
+                    503, f"market calendar is not covered for {instrument.exchange} "
                     f"in {market_date.year}")
-            if not market.calendar.is_trading_day(market_date):
+            if not market.calendar_for(instrument.exchange).is_trading_day(market_date):
                 raise HTTPException(
                     422, f"research date is not a trading day for {instrument.market}")
         try:
@@ -1075,11 +1102,11 @@ def create_app(ctx: ApiContext) -> FastAPI:
                         503, f"market calendar is unavailable for {instrument.market}") from exc
                 market_date = body.as_of.astimezone(
                     ZoneInfo(market.timezone)).date()
-                if not market.is_covered(market_date):
+                if not market.is_exchange_covered(market_date, instrument.exchange):
                     raise HTTPException(
-                        503, f"market calendar is not covered for {instrument.market} "
+                        503, f"market calendar is not covered for {instrument.exchange} "
                         f"in {market_date.year}")
-                if not market.calendar.is_trading_day(market_date):
+                if not market.calendar_for(instrument.exchange).is_trading_day(market_date):
                     raise HTTPException(
                         422, f"research date is not a trading day for {instrument.market}")
             candidates.append((instrument, session))

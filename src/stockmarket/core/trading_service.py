@@ -434,8 +434,8 @@ class TradingService:
         if risk_limits is None:
             raise RuntimeError("risk limits are not configured")
         if signal.side not in (SignalSide.BUY, SignalSide.SELL) \
-                or signal.stop_loss is None:
-            raise ValueError("automatic sizing requires a directional signal with a stop")
+                or signal.stop_loss is None or signal.entry_price is None:
+            raise ValueError("automatic sizing requires a directional signal with entry and stop prices")
         instrument = self.instruments.get(signal.instrument_id)
         if instrument is None:
             raise UnknownInstrument(signal.instrument_id)
@@ -484,7 +484,9 @@ class TradingService:
             sizing = size_position(
                 instrument,
                 OrderSide(signal.side.value),
-                entry_price=price,
+                # Size against the persisted trigger price. The fresh quote is
+                # still required for admission, but a stop entry may trigger later.
+                entry_price=signal.entry_price,
                 stop_price=signal.stop_loss,
                 equity=self.portfolio.equity / rate,
                 available_cash=max(
@@ -516,6 +518,7 @@ class TradingService:
                     "binding_constraint": sizing.binding_constraint,
                     "caps": dict(sizing.caps),
                     "sizing_quote": price,
+                    "entry_trigger_price": signal.entry_price,
                     "sizing_quote_at": timestamp.isoformat(),
                     "currency": instrument.currency,
                 },
@@ -560,9 +563,10 @@ class TradingService:
                 instrument_id=signal.instrument_id,
                 side=OrderSide(signal.side.value),
                 quantity=quantity,
-                order_type=OrderType.MARKET,
+                order_type=OrderType.STOP,
                 strategy=signal.strategy,
                 client_order_id=client_order_id,
+                stop_price=signal.entry_price,
                 stop_loss=signal.stop_loss,
                 take_profit=signal.take_profit,
                 signal_id=signal.signal_id,

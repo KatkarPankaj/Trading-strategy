@@ -107,7 +107,7 @@ class PersonalResearchBody(BaseModel):
     selected_market: str | None = Field(default=None, min_length=1, max_length=16, pattern=r"^[A-Za-z0-9_-]+$")
     idempotency_key: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
     strategy_name: str = Field(default="orb_vwap", min_length=1, max_length=64, pattern=_ID)
-    top_n: int = Field(default=10, ge=1, le=10)
+    top_n: int = Field(default=25, ge=1, le=25)
     as_of: datetime | None = None
 
     @field_validator("as_of", mode="before")

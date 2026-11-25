@@ -1,5 +1,142 @@
 # Architecture Audit (Phase 0)
 
+## 2026-11-25 goal checkpoint: local AI restored, market gates retained
+
+Runtime observations at approximately 10:47 IST:
+
+- Ollama served `qwen3:8b`; the OpenAI-compatible local endpoint completed a
+  short inference request. The US and India APIs and the Streamlit dashboard
+  responded on ports 8000, 8001 and 8501 respectively.
+- The US paper loop was `RUNNING`, but `entries_enabled=false`. Its recorded
+  last action was `MARKET_CLOSED`; blockers included no regular US session,
+  missing feed continuity/protective-monitor readiness and expired Twelve Data
+  quota evidence from 2026-11-24. The old model-unavailable blocker from the
+  previous US session is resolved by the installed local model.
+- The US account had six filled orders, no open positions, and realized paper
+  P&L of -$137.20. The last order was dated 2026-10-29. These results do not
+  provide a useful profitability or learning sample.
+- The India API was `PERSONAL_RESEARCH=true`; no India paper loop was
+  configured. Its readiness correctly remained blocked by unreviewed/out-of-
+  coverage calendars, invalid execution metadata, unverified provider mapping
+  and provider, missing explicit INR base cash, and no verified session. User
+  confirmation that the exchange is open does not replace those controls.
+- The US automatic kill switch had a persisted `SYSTEM_HEALTH_FAILURE` event
+  from 2026-11-24 20:55 UTC. At review time the automatic monitor reported no
+  current breaches, the account had no positions and all orders were filled.
+  It was reset without override; the US feed, quota and protection blockers
+  still keep entries disabled.
+
+The restricted command shell reported `No Python at ...` when invoking the
+project virtual environment because the base interpreter is outside its access
+boundary. The configured Python 3.11.9 base interpreter and `.venv` both exist;
+the interpreter works when run with the authorized expanded execution context.
+The launch tasks must be run from the normal VS Code task terminal. Existing API
+processes were left running rather than force-stopped.
+
+Working-tree changes add Python-based local Ollama and Twelve Data launch
+preflights. The quota helper emits validated settings for the parent PowerShell
+task to import; child-process environment changes alone would not reach Uvicorn.
+README and operations guidance now reflect the actual 30-minute/eight-candidate,
+two-entry US profile and the explicit India research-only boundary. These files
+remain uncommitted and must be reviewed before relying on a fresh checkout. The
+quota helper was exercised against the provider's actual naive-UTC timestamp
+format; it now attaches UTC, validates freshness and emits 13 runtime settings.
+
+Remaining product blockers are execution-grade India feed/mapping/entitlement,
+reviewed exchange-calendar evidence and an explicit INR paper account; verified
+shortability/borrow rules (all 30 configured US instruments are marked
+`shortable=false`); India-specific news symbol mapping; and prospective,
+cost-aware learning evaluation with a controlled strategy-promotion process.
+No gate was relaxed, no India order path was falsely enabled, and no live order
+was submitted. A controlled US restart and session-level operation remain
+unverified; the next run must use the normal VS Code task terminal to refresh
+the UTC-day quota evidence and observe the feed/protective gates during the US
+session.
+
+Follow-up check at approximately 11:26 IST found that the API processes were
+still serving the previous runtime configuration. Public health endpoints
+confirmed local AI availability, but US market data was over nine hours stale;
+quota evidence was still from the previous UTC day, and the protective monitor
+was failed on stale monitoring data. Authenticated loop/kill-switch endpoints
+were not queried because no local API credential was available to this check.
+India health continued to report `PERSONAL_RESEARCH`, no execution, and calendar,
+instrument, mapping, provider, and INR funding blockers. The API reported the
+India session as closed; its calendar remains unverified, so this cannot be
+used as reliable exchange-session evidence.
+
+Code inspection identified a loop reliability defect: closed-market ticks
+still called prospective-evidence reconciliation, and callback errors counted
+toward the repeated-failure halt even though the tick was intentionally idle.
+`PaperTradingLoop.tick()` now skips that callback for `MARKET_CLOSED`; active
+session reconciliation failures still fail closed. The running APIs have not
+loaded this edit. A managed, controlled API restart is required before the fix
+can affect runtime state; no existing process was force-stopped. The accessible
+health snapshot reported no successful order and no open paper readiness; no
+order path or readiness gate was enabled by this change.
+
+The follow-on product increment now separates a 25-name US session research
+shortlist from eight candidates per automatic execution cycle. Both US launch
+tasks use `US_ALL` for session discovery while retaining the eight-candidate,
+one-position, two-entries-per-day paper policy. New paper entries now use a
+strategy-trigger STOP order; triggered fills use the observed quote, and the
+existing end-of-day path cancels unfilled entries. Dashboard proposals show the
+trigger price and order type. Protective exits remain market orders. Short
+entries remain blocked by instrument eligibility. India remains
+recommendation-only until its calendar, provider mapping/entitlement, metadata
+and INR account prerequisites are verified. Changes are not loaded in the
+currently running API; no live execution or gate bypass was introduced.
+
+## 2026-10-30 increment: session AI top-25, not activated
+
+Extended the existing autonomous scanner/snapshot/assessment, deterministic
+signal, proposal/risk, paper-cycle and persistence services; no parallel engine,
+provider or broker was introduced. A single-market universe/session key retains
+one schema-validated shortlist of up to 25 unique supported instruments.
+Technical/regime evidence, explicitly bounded/omitted news, input timestamps,
+sources, model, hashes and usage are persisted. Unsupported IDs/citations,
+invalid schemas and oversized inputs fail with a diagnostic `AI_INVALID`;
+missing candidates are never fabricated. Interrupted dispatch is checkpointed
+and not silently retried by the scheduler.
+
+The loop can schedule existing read-only strategy studies while operator,
+kill-switch, capacity or trading-failure gates prohibit entries. Studies use
+fresh validated completed bars and unchanged registered strategy rules. An
+explicit same-session research mode permits observation of older opportunity
+evidence, but cannot claim its executable candidate, form proposals or enter
+paper execution. Executable opportunity age remains unchanged; the daily
+shortlist alone will not keep entries eligible later in the session.
+Final paper admission now checks the operator pause as well as existing
+capacity/protective gates. Shortlist directional consistency is checked without
+changing strategies or risk thresholds; neutral/mismatched rankings are not
+entry authorizations. Existing exits are independent of shortlist membership.
+
+Existing run JSON and generated-signal provenance store shortlist/study records;
+no migration is added. Authenticated `/research/session` and Signals expose
+current-session ranks, exclusions, deterministic results, reasons and latest
+linked actual paper-cycle results. Study signals are labelled non-orderable in
+the ordinary signal table too. India personal/historical research has no newly
+enabled worker and its readiness remains unchanged.
+
+Corrected the capacity model to the actual automatic `ScanMode.RESEARCH` path:
+two discovery bar reads per universe member once/session, no PAPER scanner quote,
+then at most 25 selected strategy-bar reads per scheduled slot. With five slots,
+30-second protection, 390 minutes, ten-minute slots and 30% reserve:
+ten instruments/ten daily trades forecast 5,642 credits/day;
+30 instruments/top-25/fifty trades forecast 6,585 credits/day. This supersedes
+the earlier per-cycle/PAPER-scanner scenario below. Protection alone still
+requires 3,900 daily credits and ten/minute, incompatible with the previously
+observed Basic allowance. Cache reuse never rewrites source timestamps; all
+shared-budget, current-position reservations and quota-evidence gates remain.
+
+Validation for this increment is static only; no tests were added/run, no
+provider calls, restart, automatic-entry activation, broker order, quota change,
+commit or push occurred. Account/monitoring capacity, runtime integration and
+learning/profitability are not certified. Pylance syntax checks passed for all
+14 changed Python files; changed-file diagnostics reported no errors or
+warnings. Resolved callers of the extended research-run/signal-generation
+signatures are compatible. `git diff --check` passed; runtime behavior remains
+unverified.
+
 ## 2026-10-30 increment: US capacity controls, static validation only
 
 Inspected commit `225867c7b112dadba049f4c4ef508e474218a57a` and the provider,

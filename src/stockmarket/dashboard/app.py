@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Any, Callable
+from datetime import date, datetime, timezone
+from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import streamlit as st
 
@@ -14,6 +15,18 @@ from .client import ApiClient, ApiError
 from ..core.api_contract import dashboard_compatibility_problem
 
 _COLORS = {"paper": "#1f6feb", "live": "#d1242f", "unknown": "#6e7781"}
+
+
+def _styles() -> None:
+    st.markdown("""
+        <style>
+        .block-container {max-width: 1440px; padding-top: 1.6rem; padding-bottom: 3rem;}
+        [data-testid="stMetric"] {background: #f6f8fa; border: 1px solid #e5e9ef;
+            padding: 16px 18px; border-radius: 12px;}
+        [data-testid="stMetricLabel"] p {color: #596579; font-size: .9rem;}
+        h1, h2, h3 {letter-spacing: -.02em;}
+        </style>
+    """, unsafe_allow_html=True)
 
 
 def _banner(label: str, level: str) -> None:
@@ -40,19 +53,19 @@ def _table(df: Any, empty: str = "No data yet.") -> None:
 
 def main() -> None:
     st.set_page_config(page_title="Trading Monitor", layout="wide")
+    _styles()
     clients = ApiClient.worker_clients_from_env()
     worker = "DEFAULT"
     if len(clients) > 1:
-        st.subheader("Choose market")
-        worker = st.selectbox(
-            "Market",
+        worker = st.sidebar.selectbox(
+            "Market workspace",
             list(clients),
             format_func=lambda market: (
                 "India — research only (execution disabled)" if market == "IN"
                 else "United States — paper trading"),
             key="market_api_context",
             help=(
-                "Choose India for morning research or the US for evening paper trading. "
+                "Choose a market workspace. India is currently research-only. "
                 "This switches dashboard API context only; it does not change a worker's "
                 "execution market or enable India execution."),
         )
@@ -75,8 +88,6 @@ def main() -> None:
             st.error(mismatch)
             st.json(health)
             return
-    label, level = views.mode_banner(health)
-    _banner(label, level)
     problem = dashboard_compatibility_problem(health)
     if problem is not None:
         st.error(problem)
@@ -92,8 +103,10 @@ def main() -> None:
             st.rerun()
         return
     personal = bool(health and health.get("application_mode") == "PERSONAL_RESEARCH")
+    label, level = views.mode_banner(health)
     if personal:
-        _banner("PERSONAL RESEARCH - RECOMMENDATION ONLY - EXECUTION DISABLED", "paper")
+        label = "INDIA RESEARCH · PAPER ORDERS DISABLED"
+    _banner(label, level)
     st.caption(
         "Research uses the platform API. Human decision only; no orders are submitted."
         if personal else
@@ -102,11 +115,6 @@ def main() -> None:
         "Arbitrary orders cannot be entered.")
     if st.sidebar.button("Refresh"):
         st.rerun()
-    page = st.sidebar.radio("Workspace", ["Trading Monitor", "Market Watch"])
-    if page == "Market Watch":
-        _market_watch(client)
-        return
-
     activity = _paper_activity(client) if health and health.get("trading_mode") == "PAPER" and not personal else None
     if activity is not None:
         loop = activity.get("loop")
@@ -127,21 +135,280 @@ def main() -> None:
             elif diagnostics.get("automatic_entries") == "BLOCKED_NO_VALIDATED_STRATEGY":
                 st.warning(diagnostics["detail"])
 
-    tabs = st.tabs(["Research (advisory)", "Opportunities", "Markets & regime",
-                    "Signals", "Portfolio", "Orders", "PnL & drawdown",
-                    "Strategies", "News & AI", "Risk", "System health", "Audit log"])
-    renderers: list[Callable[[], None]] = [
-        lambda: _personal_research(client) if personal else _research(client, activity),
-        lambda: _personal_results(client) if personal else _opportunities(client, activity),
-        lambda: _markets(client), lambda: _signals(client),
-        lambda: _portfolio(client), lambda: _orders(client),
-        lambda: _pnl(client), lambda: _strategies(client, activity),
-        lambda: _news(client, activity), lambda: _risk(client),
-        lambda: _health(health, activity, client=client), lambda: _audit(client),
-    ]
-    for tab, render in zip(tabs, renderers):
-        with tab:
-            render()
+    page = st.sidebar.radio("Navigate", [
+        "Overview", "Daily journal", "Research", "Signals", "Positions & orders", "Performance",
+        "Strategies", "News & AI", "Risk & health", "Audit log", "Market Watch",
+    ])
+    if page == "Overview":
+        _overview(client, health, activity, worker, personal)
+    elif page == "Daily journal":
+        _daily_journal(client, health, personal)
+    elif page == "Research":
+        if personal:
+            _personal_research(client)
+            _personal_results(client)
+        else:
+            _research(client, activity)
+            _opportunities(client, activity)
+    elif page == "Signals":
+        _signals(client)
+    elif page == "Positions & orders":
+        _portfolio(client)
+        _orders(client)
+    elif page == "Performance":
+        _pnl(client)
+        _strategies(client, activity)
+    elif page == "Strategies":
+        _strategies(client, activity)
+    elif page == "News & AI":
+        _news(client, activity)
+    elif page == "Risk & health":
+        _risk(client)
+        _health(health, activity, client=client)
+    elif page == "Audit log":
+        _audit(client)
+    else:
+        _market_watch(client)
+
+
+def _day_record_date(row: dict[str, Any], timezone_name: str) -> date | None:
+    """Read one persisted event timestamp and convert it to the exchange-local day."""
+    value = next((row.get(key) for key in (
+        "timestamp", "as_of", "created_at", "requested_at", "evaluated_at",
+        "closed_at", "known_at", "updated_at",
+    ) if row.get(key)), None)
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        return parsed.astimezone(ZoneInfo(timezone_name)).date()
+    except (ValueError, TypeError):
+        return None
+
+
+def _daily_journal(client: ApiClient, health: Any, personal: bool) -> None:
+    st.title("Daily journal")
+    market = ((health or {}).get("execution_data_status") or {}).get("market", "US")
+    timezone_name = {
+        "IN": "Asia/Kolkata", "US": "America/New_York",
+    }.get(market, "UTC")
+    local_today = datetime.now(ZoneInfo(timezone_name)).date()
+    st.caption(
+        f"Persisted application activity grouped by the {market} exchange-local date ({timezone_name}). "
+        "This view searches recent API history (up to 500 cycles and 1,000 fills/outcomes). "
+        "A missing order means no order record was created; read cycle reasons and readiness for why."
+    )
+    selected_day = st.date_input("Trading day", value=local_today, max_value=local_today)
+
+    orders = _safe(client, "/orders") or []
+    fill_response = _safe(client, "/paper/fills", limit=1000) or {}
+    fills = fill_response.get("fills", [])
+    outcome_response = _safe(client, "/paper/outcomes", limit=1000) or {}
+    outcomes = outcome_response.get("outcomes", [])
+    portfolio = _safe(client, "/portfolio") or {}
+    audit_response = _safe(client, "/audit", limit=2000) or {}
+    audit = audit_response.get("entries", [])
+    signals = _safe(client, "/signals", limit=1000) or []
+    pnl = _safe(client, "/pnl", limit=5000) or []
+    risk_response = _safe(client, "/risk", limit=1000) or {}
+    decisions = risk_response.get("recent_decisions", [])
+    cycles = [] if personal else (_safe(client, "/paper/cycles", limit=500) or [])
+    personal_runs = _safe(client, "/research/personal/runs", limit=100) if personal else []
+    personal_runs = personal_runs or []
+
+    def by_day(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [row for row in rows
+                if _day_record_date(row, timezone_name) == selected_day]
+    day_orders = by_day(orders)
+    day_fills = by_day(fills)
+    day_outcomes = by_day(outcomes)
+    day_audit = by_day(audit)
+    day_signals = by_day(signals)
+    day_pnl = by_day(pnl)
+    day_decisions = by_day(decisions)
+    day_cycles = by_day(cycles)
+    day_personal_runs = by_day(personal_runs)
+
+    metric_cols = st.columns(5)
+    metric_cols[0].metric("Research runs", len(day_cycles) + len(day_personal_runs))
+    metric_cols[1].metric("Orders created", len(day_orders))
+    metric_cols[2].metric("Fills", len(day_fills))
+    metric_cols[3].metric("Closed trades", len(day_outcomes))
+    net_pnl = sum(float(row.get("net_pnl", 0) or 0) for row in day_outcomes)
+    currencies = {row.get("currency") for row in day_outcomes if row.get("currency")}
+    pnl_currency = next(iter(currencies)) if len(currencies) == 1 else (
+        portfolio.get("base_currency", "") if not currencies else "MULTI")
+    metric_cols[4].metric(
+        "Closed-trade net P&L", f"{net_pnl:,.2f} {pnl_currency}")
+
+    latest_pnl = max(day_pnl, key=lambda row: str(row.get("timestamp", "")), default=None)
+    if latest_pnl:
+        st.caption(
+            f"Latest saved portfolio snapshot: equity {latest_pnl.get('equity')} · "
+            f"daily P&L {latest_pnl.get('daily_pnl')} · "
+            f"snapshot time {latest_pnl.get('timestamp')}"
+        )
+    if not any((day_cycles, day_personal_runs, day_orders, day_fills, day_audit, day_signals)):
+        st.info(
+            "No persisted trading activity was found for this date. Check Risk & health "
+            "for session, feed, quota, or execution blockers.")
+    if personal and selected_day == local_today:
+        st.caption(
+            "India is currently in recommendation-only mode. Research is manual; the API does "
+            "not run scheduled scans or place paper orders. A scan saves its findings and any "
+            "calendar/data blockers to this journal.")
+        if st.button("Run India research now", key="daily_journal_run_india_research"):
+            try:
+                result = client.post("/research/personal/runs", {
+                    "selected_market": market,
+                    "top_n": 25,
+                    "idempotency_key": uuid4().hex,
+                }, timeout=300)
+            except ApiError as exc:
+                st.error(f"India research could not be saved: {exc}")
+            else:
+                st.session_state["daily_journal_personal_run"] = result
+                st.rerun()
+        latest_run = st.session_state.get("daily_journal_personal_run")
+        if latest_run and latest_run.get("market_context", {}).get("resolved_market") == market:
+            st.caption(
+                f"Latest scan: {latest_run.get('status')} · {latest_run.get('run_id')} · "
+                f"{len(latest_run.get('recommendations', []))} recommendations. "
+                "See Research for diagnostics and persisted evidence.")
+
+    st.subheader("Research and paper cycles")
+    _table(views.frame([
+        {key: row.get(key) for key in ("run_id", "as_of", "status", "stage", "updated_at")}
+        for row in day_cycles
+    ]), "India is manual research-only; no automatic paper-cycle worker is configured."
+        if personal else "No automatic paper cycles recorded for this date.")
+    if day_cycles:
+        run_ids = [row["run_id"] for row in day_cycles]
+        selected_run = st.selectbox("Inspect cycle", run_ids, key="daily_journal_cycle")
+        detail = _safe(client, f"/paper/cycles/{quote(selected_run, safe='')}")
+        if detail is not None:
+            _cycle_outcomes({"cycle": detail})
+    if personal:
+        _table(views.frame([
+            {"run_id": row.get("run_id"),
+             "market": row.get("market") or (row.get("market_context") or {}).get("resolved_market"),
+             "as_of": row.get("as_of"), "status": row.get("status"),
+             "created_at": row.get("created_at")}
+            for row in day_personal_runs
+        ]), "No saved personal research runs for this date.")
+        for run in day_personal_runs:
+            with st.expander(
+                f"Inspect India research {run.get('run_id', '')[:12]} · "
+                f"{run.get('status', 'UNKNOWN')}"):
+                st.write(run.get("completion_reason") or run.get("failure") or
+                         f"{run.get('actionable_count', 0)} actionable candidates")
+                if run.get("batches"):
+                    st.caption("Candidate batches searched")
+                    _table(views.frame([{
+                        "Batch": item.get("batch"), "Scan": item.get("scan_id"),
+                        "Status": item.get("status"),
+                        "Candidates": item.get("candidate_count"),
+                        "Actionable": item.get("actionable_count"),
+                        "AI shortlist": (item.get("ai_shortlist") or {}).get("status"),
+                    } for item in run["batches"]]))
+                diagnostics = run.get("diagnostics", [])
+                _table(views.frame([{
+                    "Instrument": item.get("instrument_id"),
+                    "Session": item.get("session"),
+                    "Calendar verified": item.get("calendar_covered"),
+                    "Data": item.get("ohlcv_status"),
+                    "Reasons": ", ".join(item.get("reasons", [])),
+                } for item in diagnostics]), "No candidate diagnostics were saved.")
+
+    st.subheader("Orders and fills")
+    _table(views.frame([
+        {key: row.get(key) for key in (
+            "timestamp", "client_order_id", "symbol", "instrument_id", "side",
+            "trade_intent", "order_type", "quantity", "filled_quantity",
+            "average_fill_price", "limit_price", "stop_price", "status", "error",
+        )} for row in day_orders
+    ]), "No orders were created on this date.")
+    _table(views.frame([
+        {key: row.get(key) for key in (
+            "timestamp", "client_order_id", "instrument_id", "side", "quantity",
+            "price", "fee", "slippage", "realized_pnl", "currency",
+        )} for row in day_fills
+    ]), "No fills were recorded on this date.")
+
+    st.subheader("Decisions and audit trail")
+    _table(views.frame([
+        {key: row.get(key) for key in (
+            "timestamp", "instrument_id", "symbol", "side", "strategy", "status", "reasons",
+        )} for row in day_signals
+    ]), "No signal evaluations were recorded on this date.")
+    _table(views.frame([
+        {key: row.get(key) for key in (
+            "timestamp", "status", "reason", "instrument_id", "order_id", "signal_id",
+        )} for row in day_decisions
+    ]), "No risk decisions were recorded on this date.")
+    chain_status = "intact" if audit_response.get("chain_intact") else "unavailable or failed verification"
+    st.caption(f"Audit chain: {chain_status}")
+    _table(views.frame([
+        {key: row.get(key) for key in ("timestamp", "operator", "action", "entity_type", "entity_id", "details")}
+        for row in day_audit
+    ]), "No audit events were recorded on this date.")
+    st.subheader("Completed trade outcomes")
+    _table(views.frame(day_outcomes), "No position episodes were fully closed on this date.")
+
+
+def _overview(client: ApiClient, health: Any, activity: dict[str, Any] | None,
+              worker: str, personal: bool) -> None:
+    st.title("Trading overview")
+    st.caption("Account state, system status, and the next issue to resolve.")
+    portfolio = _safe(client, "/portfolio")
+    positions = _safe(client, "/positions")
+    readiness = _safe(client, "/paper/market-readiness") if worker == "IN" else None
+    if portfolio:
+        currency = portfolio.get("base_currency", "")
+        cards = st.columns(4)
+        cards[0].metric("Mode", "RESEARCH ONLY" if personal else "PAPER")
+        cards[1].metric("Portfolio equity", f"{portfolio['equity']:,.2f} {currency}")
+        cards[2].metric("Open positions", len((positions or {}).get("positions", [])))
+        cards[3].metric("Today's P&L", f"{portfolio['daily_pnl']:,.2f} {currency}")
+
+    left, right = st.columns([1.2, 1])
+    with left:
+        st.subheader("System status")
+        if health:
+            st.write(f"**Market:** {worker} · **API:** {health.get('status', 'UNKNOWN')}")
+            st.write(f"**Last market data:** {health.get('last_market_data_timestamp') or 'Not available'}")
+        else:
+            st.warning("API health is unavailable. Account figures may be out of date.")
+        if personal:
+            st.error("India paper orders are disabled here. Research and quotes cannot submit orders.")
+        elif activity and activity.get("loop"):
+            loop = activity["loop"]
+            st.write(f"**Paper loop:** {loop.get('state', 'UNKNOWN')}")
+            if loop.get("entry_pause_reason"):
+                st.warning(f"Entries paused: {loop['entry_pause_reason']}")
+    with right:
+        st.subheader("India paper readiness" if worker == "IN" else "What to do next")
+        if worker == "IN" and readiness:
+            st.write(f"**Status:** {readiness.get('india_status', 'UNKNOWN')}")
+            blockers = sorted({
+                reason for row in readiness.get("india", [])
+                for reason in row.get("blockers", [])
+            })
+            if blockers:
+                st.warning("Paper orders stay blocked until these prerequisites are verified:")
+                for blocker in blockers:
+                    st.markdown(f"- `{blocker}`")
+            elif not personal:
+                st.success("Market prerequisites passed. Each order still needs fresh quote and risk checks.")
+        else:
+            st.info("Research is advisory. A signal is not an order; paper orders require risk approval.")
+    with st.expander("Detailed health and readiness"):
+        if health:
+            _table(views.health_checks(health))
+        if readiness:
+            st.json(readiness)
 
 
 def _market_watch(client: ApiClient) -> None:
@@ -332,8 +599,11 @@ def _personal_research(client: ApiClient) -> None:
         return
     with st.form(f"personal_research_{resolved}"):
         strategy = st.selectbox("Registered deterministic strategy", strategies)
-        top_n = st.number_input("Maximum candidates", min_value=1, max_value=10, value=5, step=1)
-        st.caption("Decision timestamp defaults to the last five-minute boundary. Future or incomplete bars are excluded.")
+        top_n = st.number_input("Candidates per AI batch", min_value=1, max_value=25, value=25, step=1)
+        st.caption(
+            "AI ranks evidence-backed stocks first; the deterministic strategy runs on that shortlist. "
+            "If no setup matches, the app tries one unseen batch (two batches maximum). "
+            "Future or incomplete bars are excluded.")
         submitted = st.form_submit_button("Scan & Research")
     if submitted:
         try:
@@ -560,10 +830,11 @@ def _opportunities(client: ApiClient, activity: dict[str, Any] | None = None) ->
                 "market": item["market"],
                 "side": item["side"],
                 "intent": item.get("intent", "UNSPECIFIED"),
+                "order_type": item.get("order_type", "MARKET (legacy)"),
                 "strategy": item["strategy"],
                 "opportunity_score": item["opportunity_score"],
                 "aggregate_score": item["aggregate_score"],
-                "entry": item["entry_price"],
+                "entry trigger": item.get("entry_trigger_price", item["entry_price"]),
                 "stop": item["stop_loss"],
                 "target": item["take_profit"],
                 "as_of": item["as_of"],
@@ -649,6 +920,26 @@ def _signals(client: ApiClient) -> None:
     st.subheader("Deterministic signal evaluations (not orders)")
     st.caption("HOLD / NO_TRADE records are abstentions, not actionable BUY/SHORT signals. "
                "A signal is not risk approval or an order; consult actual paper orders and fills.")
+    session = _safe(client, "/research/session")
+    if session is not None:
+        st.subheader("Current market-session AI shortlist")
+        st.caption("At most 25 eligible instruments, not 25 required trades. Research can continue "
+                   "while entries are paused, within the data budget. Research-only signals cannot be submitted.")
+        st.write(f"Research status: {session.get('status', 'UNKNOWN')}")
+        if session.get("entry_blocker"):
+            st.warning(f"Paper entries blocked: {session['entry_blocker']}")
+        payload = ((session.get("run") or {}).get("payload") or {})
+        shortlist = payload.get("shortlist") or {}
+        evaluation = payload.get("session_evaluation") or {}
+        if shortlist.get("reason"):
+            st.info(shortlist["reason"])
+        _table(views.frame(shortlist.get("candidates") or []), "No current-session AI-ranked candidates.")
+        _table(views.frame([
+            {key: value for key, value in row.items() if key != "strategy_signal"}
+            for row in evaluation.get("candidates", [])
+        ]), "No current-session deterministic evaluations.")
+        with st.expander("Session research evidence, readiness and actual paper-cycle results"):
+            st.json(session)
     risk = _safe(client, "/risk", limit=1000) or {}
     _table(views.top_signals(_safe(client, "/signals", limit=500) or [],
                              decisions=risk.get("recent_decisions")))
@@ -674,7 +965,9 @@ def _portfolio(client: ApiClient) -> None:
 def _orders(client: ApiClient) -> None:
     st.subheader("Orders")
     st.caption(
-        "Paper order review. Manual entries require explicit proposal acceptance; "
+        "New paper entries use STOP orders at the strategy trigger price: buys trigger at or above it and short sells at or below it. "
+        "A triggered stop fills against the observed quote and can slip past the trigger. "
+        "End-of-day monitoring cancels unfilled entries. Manual entries require explicit proposal acceptance; "
         "the enabled local paper loop may submit automatically. Both paths require final RiskEngine approval.")
     only_open = st.checkbox("Open orders only")
     _table(views.frame(_safe(client, "/orders", open_only=only_open)))

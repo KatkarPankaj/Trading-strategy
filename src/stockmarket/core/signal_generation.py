@@ -111,8 +111,11 @@ class SignalGenerationService:
         candidate_id: str,
         *,
         evaluation_as_of: datetime,
+        research_only: bool = False,
     ) -> dict[str, Any]:
         started = perf_counter()
+        if not isinstance(research_only, bool):
+            raise ValueError("research_only must be a bool")
         if self.strategy_refresh is not None:
             self.strategy_refresh()
         self._require_aware(evaluation_as_of, "evaluation_as_of")
@@ -182,7 +185,7 @@ class SignalGenerationService:
                 evaluation_as_of=evaluation_as_of,
                 started=started,
             )
-        if candidate["stage"] == "SIGNAL_GENERATED":
+        if candidate["stage"] == "SIGNAL_GENERATED" and not research_only:
             existing = self.signal_repository.latest_for_candidate(
                 run_id, instrument_id)
             if existing is not None and datetime.fromisoformat(
@@ -196,7 +199,8 @@ class SignalGenerationService:
                 started=started,
             )
         if run["stage"] != "STRATEGY_SELECTED" \
-                or candidate["stage"] != "STRATEGY_SELECTED":
+                or candidate["stage"] not in (
+                    {"STRATEGY_SELECTED", "SIGNAL_GENERATED"} if research_only else {"STRATEGY_SELECTED"}):
             return self._reject(
                 "INVALID_OPPORTUNITY_STATE",
                 run_id=run_id,
@@ -314,7 +318,17 @@ class SignalGenerationService:
                 evaluation_as_of=evaluation_as_of,
                 started=started,
             )
-        if evaluation_as_of - opportunity_as_of > self.settings.max_opportunity_age:
+        opportunity_entry_ready = evaluation_as_of - opportunity_as_of <= self.settings.max_opportunity_age
+        session_scope = request.get("session_shortlist") or {}
+        if research_only and (
+                not session_scope or not any(
+                    item.get("instrument_id") == instrument_id
+                    for item in (run_payload.get("shortlist") or {}).get("candidates", []))):
+            return self._reject(
+                "SESSION_SHORTLIST_REQUIRED_FOR_RESEARCH_ONLY",
+                run_id=run_id, candidate_id=instrument_id,
+                evaluation_as_of=evaluation_as_of, started=started)
+        if not opportunity_entry_ready and not research_only:
             return self._reject(
                 "OPPORTUNITY_STALE",
                 run_id=run_id,
@@ -484,7 +498,12 @@ class SignalGenerationService:
             )
         market_date = evaluation_as_of.astimezone(
             ZoneInfo(market.timezone)).date()
-        if not market.is_covered(market_date):
+        if research_only and (session_scope.get("market") != instrument.market
+                              or session_scope.get("session") != market_date.isoformat()):
+            return self._reject(
+                "SESSION_SHORTLIST_EXPIRED", run_id=run_id, candidate_id=instrument_id,
+                evaluation_as_of=evaluation_as_of, started=started)
+        if not market.is_exchange_covered(market_date, instrument.exchange):
             return self._reject(
                 "UNKNOWN_CALENDAR_COVERAGE",
                 run_id=run_id,
@@ -497,7 +516,7 @@ class SignalGenerationService:
                 evaluation_as_of=evaluation_as_of,
                 started=started,
             )
-        if not market.calendar.is_trading_day(market_date):
+        if not market.calendar_for(instrument.exchange).is_trading_day(market_date):
             return self._reject(
                 "NON_TRADING_DAY",
                 run_id=run_id,
@@ -510,7 +529,7 @@ class SignalGenerationService:
                 evaluation_as_of=evaluation_as_of,
                 started=started,
             )
-        if market.phase(evaluation_as_of) is not SessionPhase.REGULAR:
+        if market.phase(evaluation_as_of, instrument.exchange) is not SessionPhase.REGULAR:
             return self._reject(
                 "OUTSIDE_REGULAR_SESSION",
                 run_id=run_id,
@@ -791,6 +810,7 @@ class SignalGenerationService:
                 "strategy_version": metadata.version,
                 "evaluation_as_of": evaluation_as_of.isoformat(),
                 "input_fingerprint": input_fingerprint,
+                **({"research_only": True} if research_only else {}),
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -889,6 +909,7 @@ class SignalGenerationService:
                 "evaluation_as_of": evaluation_as_of.isoformat(),
                 "opportunity_as_of": opportunity_as_of.isoformat(),
                 "data_timestamp": data_timestamp.isoformat(),
+                "evaluation_price": float(bars.iloc[-1]["close"]),
                 "data_range": {
                     "start": bars.index.min().to_pydatetime().isoformat(),
                     "end": data_timestamp.isoformat(),
@@ -912,6 +933,9 @@ class SignalGenerationService:
             "duplicate": False,
             "execution": "NOT_SUBMITTED",
             "risk_status": "NOT_EVALUATED",
+            "research_only": research_only,
+            "opportunity_entry_ready": opportunity_entry_ready,
+            "ai_shortlist": candidate_payload.get("ai_shortlist"),
         }
         duration = perf_counter() - started
         logger.info(

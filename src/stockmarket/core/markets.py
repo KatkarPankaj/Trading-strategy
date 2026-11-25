@@ -73,6 +73,16 @@ class MarketDefinition:
             return all(cal.is_covered(day) for cal in self.exchange_calendars.values())
         return self.calendar.is_covered(day)
 
+    def calendar_for(self, mic: str | None = None) -> TradingCalendar:
+        """Resolve the calendar for one exchange; country-wide callers remain conservative."""
+        if mic is not None and mic not in self.mics:
+            raise ValueError("exchange does not belong to market")
+        return self.exchange_calendars.get(mic, self.calendar)
+
+    def is_exchange_covered(self, day: date, mic: str) -> bool:
+        """Check only the requested MIC so a reviewed venue can operate independently."""
+        return self.calendar_for(mic).is_covered(day)
+
     def phase(self, at: datetime, mic: str | None = None) -> SessionPhase:
         if not isinstance(at, datetime):
             raise TypeError("market phase decisions require a datetime")
@@ -83,7 +93,7 @@ class MarketDefinition:
         if self.exchange_calendars and mic is None:
             phases = {self.phase(at, exchange) for exchange in self.mics}
             return phases.pop() if len(phases) == 1 else SessionPhase.CLOSED
-        cal = self.exchange_calendars.get(mic, self.calendar)
+        cal = self.calendar_for(mic)
         local = at.astimezone(ZoneInfo(cal.timezone))
         day, t = local.date(), local.time().replace(tzinfo=None)
         if not cal.is_trading_day(day):

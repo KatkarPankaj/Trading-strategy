@@ -80,9 +80,12 @@ class PaperTradingLoop:
         self.record_control = record_control
         self.protective_monitor = protective_monitor
         self.monitoring_capacity: Any = None
+        self.entry_readiness_check: Callable[[], str | None] | None = None
         self._entries_enabled = entries_enabled
         self._last_scan_key: str | None = None
         self._last_scan_run: str | None = None
+        self._last_research_key: str | None = None
+        self._last_research: dict[str, Any] | None = None
         self._last_evidence: Any = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -119,7 +122,7 @@ class PaperTradingLoop:
 
     def _recover_unfinished(self) -> list[str]:
         recovered: list[str] = []
-        if not self._entries_enabled or self._capacity_blocker():
+        if not self._entries_enabled or self._capacity_blocker() or self._entry_readiness_blocker():
             if self.reconcile_evidence is not None:
                 self._last_evidence = self.reconcile_evidence()
             return recovered
@@ -155,12 +158,15 @@ class PaperTradingLoop:
                 self._aware(now)
                 if not self.markets.is_regular_session(market, now):
                     result = {"action": "MARKET_CLOSED"}
+                elif getattr(self.cycles, "session_shortlists", False):
+                    result = self._session_tick(now)
                 elif self.protective_monitor is not None and self.protective_monitor.enabled:
                     monitor = self.protective_monitor
                     key = self.idempotency_key(self.bucket(now))
                     if now >= self._close_at(now) - timedelta(minutes=self.settings.eod_flatten_minutes):
                         result = {"action": "END_OF_DAY_FLATTEN", "supervisor": monitor.status()}
                     elif monitor.entry_blocker() or self._capacity_blocker() \
+                            or self._entry_readiness_blocker() \
                             or self.gate.halted or not self._entries_enabled \
                             or self._state == "STOPPED_AFTER_FAILURES":
                         result = {"action": "EXITS_ONLY", "supervisor": monitor.status(),
@@ -171,7 +177,8 @@ class PaperTradingLoop:
                     else:
                         if self.reconcile_evidence is not None:
                             self._last_evidence = self.reconcile_evidence()
-                        if monitor.entry_blocker() or self._capacity_blocker():
+                        if monitor.entry_blocker() or self._capacity_blocker() \
+                                or self._entry_readiness_blocker():
                             raise RuntimeError(self._entry_pause_reason())
                         self._last_scan_key = key
                         run = self.cycles.run(
@@ -187,6 +194,7 @@ class PaperTradingLoop:
                               "result": self.positions.flatten(market=market)}
                     self._check_positions(result["result"])
                 elif self.gate.halted or not self._entries_enabled or self._capacity_blocker() \
+                        or self._entry_readiness_blocker() \
                         or self._state == "STOPPED_AFTER_FAILURES":
                     # entries are blocked; keep stop/target exits running
                     result = {"action": "EXITS_ONLY",
@@ -216,7 +224,10 @@ class PaperTradingLoop:
                         if run.get("status") != "COMPLETE":
                             raise RuntimeError(
                                 f"paper cycle {run.get('run_id')} ended with {run.get('status')}")
-                if self.reconcile_evidence is not None:
+                # A closed-session tick is an intentional idle state. Evidence
+                # reconciliation can touch provider-backed data and its failures
+                # must not accumulate into a paper-loop failure halt overnight.
+                if result["action"] != "MARKET_CLOSED" and self.reconcile_evidence is not None:
                     self._last_evidence = self.reconcile_evidence()
                 if result["action"] == "CYCLE" and self._state != "STOPPED_AFTER_FAILURES":
                     self._failures = 0
@@ -230,6 +241,92 @@ class PaperTradingLoop:
             result["consecutive_failures"] = self._failures
             self._last = result
             return result
+
+    def _session_tick(self, now: datetime) -> dict[str, Any]:
+        monitor = self.protective_monitor
+        if now >= self._close_at(now) - timedelta(minutes=self.settings.eod_flatten_minutes):
+            if monitor is not None and monitor.enabled:
+                return {"action": "END_OF_DAY_FLATTEN", "supervisor": monitor.status()}
+            flattened = self.positions.flatten(market=self.settings.market)
+            self._check_positions(flattened)
+            return {"action": "END_OF_DAY_FLATTEN", "result": flattened}
+        if monitor is None or not monitor.enabled:
+            protection = self.positions.manage()
+            self._check_positions(protection)
+            if protection.get("positions") or protection.get("orders"):
+                return {"action": "EXITS_ONLY", "result": protection,
+                        "reason": "INDEPENDENT_MONITOR_REQUIRED_FOR_SESSION_RESEARCH"}
+        else:
+            protection = monitor.status()
+        key = self.idempotency_key(self.bucket(now))
+        capacity_blocker = self._capacity_blocker()
+        if capacity_blocker:
+            deferred = {
+                "status": "RESEARCH_DEFERRED_CAPACITY",
+                "failure": capacity_blocker,
+                "research_only": True,
+                "at": now.isoformat(),
+            }
+            return {"action": "RESEARCH_ONLY", "research": deferred,
+                    "reason": capacity_blocker, "supervisor": protection}
+        blocked = self.entry_blocker()
+        if key != self._last_research_key:
+            self._last_research_key = key
+            try:
+                research = self.cycles.research_session(
+                    self.settings.universe_id, self.settings.market,
+                    evaluation_key=key, evaluate_strategies=blocked is not None)
+                self._last_research = {
+                    "run_id": research["run_id"],
+                    "status": ((research["payload"].get("shortlist") or {}).get(
+                        "status", "RESEARCH_FAILED") if research["status"] in {"COMPLETE", "PARTIAL"}
+                        else "RESEARCH_FAILED"),
+                    "failure": research["payload"].get("failure"),
+                    "research_only": (research["payload"].get("session_evaluation") or {}).get(
+                        "cycle_id") == key,
+                    "at": self.clock().isoformat(),
+                }
+            except Exception as exc:
+                _log.exception("scheduled read-only session research failed")
+                self._last_research = {
+                    "status": "RESEARCH_FAILED", "error": f"{type(exc).__name__}: {exc}",
+                    "at": self.clock().isoformat()}
+        if blocked or self._last_research is None \
+                or self._last_research.get("research_only") \
+                or self._last_research.get("status") != "RESEARCH_COMPLETE":
+            return {"action": "RESEARCH_ONLY", "research": self._last_research,
+                    "reason": blocked or ("RESEARCH_ONLY_REQUIRES_FRESH_ENTRY_REVALIDATION"
+                                         if self._last_research and self._last_research.get("research_only")
+                                         else "SESSION_RESEARCH_NOT_READY"), "supervisor": protection}
+        # Re-read controls after research; elapsed time and concurrent feed state can change admission.
+        blocked = self.entry_blocker()
+        if blocked:
+            return {"action": "RESEARCH_ONLY", "research": self._last_research,
+                    "reason": blocked, "supervisor": protection}
+        if key == self._last_scan_key:
+            return {"action": "MONITOR", "run_id": self._last_scan_run, "supervisor": protection}
+        if self.reconcile_evidence is not None:
+            self._last_evidence = self.reconcile_evidence()
+        current = self.clock()
+        blocked = self.entry_blocker()
+        if blocked or not self.markets.is_regular_session(self.settings.market, current) \
+                or current >= self._close_at(current) - timedelta(minutes=self.settings.eod_flatten_minutes):
+            return {"action": "RESEARCH_ONLY", "research": self._last_research,
+                    "reason": blocked or "ENTRY_CUTOFF_REACHED", "supervisor": protection}
+        self._last_scan_key = key
+        run = self.cycles.run(
+            self.settings.universe_id, idempotency_key=key,
+            operator=self.settings.operator, top_n=self.settings.top_n)
+        self._last_scan_run = run.get("run_id")
+        if run.get("status") != "COMPLETE":
+            raise RuntimeError(f"paper cycle ended with {run.get('status')}")
+        return {"action": "CYCLE", "run_id": run.get("run_id"),
+                "status": run.get("status"), "research": self._last_research}
+
+    def entry_blocker(self) -> str | None:
+        if self._stop.is_set():
+            return "PAPER_LOOP_STOPPED"
+        return self._entry_pause_reason()
 
     @staticmethod
     def _check_positions(result: dict[str, Any]) -> None:
@@ -255,18 +352,40 @@ class PaperTradingLoop:
         return (self.monitoring_capacity.entry_blocker()
                 if self.monitoring_capacity is not None else None)
 
+    def _entry_readiness_blocker(self) -> str | None:
+        if self.entry_readiness_check is None:
+            return None
+        try:
+            return self.entry_readiness_check()
+        except Exception as exc:  # fail closed if a readiness provider is broken
+            return f"ENTRY_READINESS_UNAVAILABLE: {type(exc).__name__}"
+
     def _entry_pause_reason(self, capacity: dict[str, Any] | None = None) -> str | None:
+        blockers: list[str] = []
         if not self._entries_enabled:
-            return "OPERATOR_PAUSED_ENTRIES"
+            blockers.append("OPERATOR_PAUSED_ENTRIES")
         if self._state == "STOPPED_AFTER_FAILURES":
-            return "STOPPED_AFTER_FAILURES"
+            blockers.append("STOPPED_AFTER_FAILURES")
+        gate_reason = self.gate.blocked_reason()
+        if gate_reason:
+            blockers.append(gate_reason)
         capacity_reason = ("US_MONITORING_CAPACITY: " + "; ".join(capacity["blockers"])
                            if capacity is not None and capacity["blockers"] else None)
         if capacity is None:
-            capacity_reason = self._capacity_blocker()
-        return (self.gate.blocked_reason() or capacity_reason
-                or (self.protective_monitor.entry_blocker()
-                    if self.protective_monitor is not None else None))
+            reason = self._capacity_blocker()
+            if reason:
+                capacity_reason = (reason if reason.startswith("US_MONITORING_CAPACITY:")
+                                   else "US_MONITORING_CAPACITY: " + reason)
+        if capacity_reason:
+            blockers.append(capacity_reason)
+        readiness_reason = self._entry_readiness_blocker()
+        if readiness_reason:
+            blockers.append(readiness_reason)
+        monitor_reason = (self.protective_monitor.entry_blocker()
+                          if self.protective_monitor is not None else None)
+        if monitor_reason:
+            blockers.append(monitor_reason)
+        return "; ".join(blockers) or None
 
     # --- background thread ------------------------------------------------------------
     def seconds_until_next(self, now: datetime) -> float:
@@ -336,6 +455,8 @@ class PaperTradingLoop:
                                and self._state != "STOPPED_AFTER_FAILURES"
                                and not self.gate.halted
                                and (capacity is None or capacity["monitoring_capacity_verified"])
+                               and self._capacity_blocker() is None
+                               and self._entry_readiness_blocker() is None
                                and (self.protective_monitor is None
                                     or self.protective_monitor.entry_blocker() is None),
             "operator_entries_enabled": self._entries_enabled,
@@ -348,6 +469,9 @@ class PaperTradingLoop:
             "ticks": self._ticks,
             "recovered_runs": list(self._recovered),
             "last": self._last,
+            "research": self._last_research,
+            "research_schedule": "ONCE_PER_MARKET_SESSION" if getattr(
+                self.cycles, "session_shortlists", False) else "PER_ENTRY_CYCLE",
             "recovery_failures": list(self._recovery_failures),
         }
 

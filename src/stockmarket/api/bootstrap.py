@@ -61,7 +61,9 @@ from ..core.data import DataPolicy, ResilientProvider, create_market_data_provid
 from ..core.data.provider import MarketDataProvider
 from ..core.data.routing import RoutedMarketDataProvider
 from ..core.data.twelvedata import TwelveDataProvider
+from ..core.data.twelvedata_budget import TwelveDataBudget
 from ..core.data.twelvedata_monitoring import USMonitoringFeed, USMonitoringSettings
+from ..core.data.twelvedata_quota import TwelveDataQuotaProvider
 from ..core.scanner import (
     MarketScanner,
     RegistryUniverseProvider,
@@ -604,10 +606,34 @@ def _build_context(
     health.register_check("broker", lambda: broker.is_connected)
     health.register_check("trading_gate", lambda: CheckResult(
         not gate.halted, gate.blocked_reason() or "open"))
+    if research_analyst is not None:
+        health.register_check("ai_inference", lambda: CheckResult(*research_analyst.health_check()))
     logger = StructuredLogger("platform", errors=health.errors)
     raw_market_data = market_data_provider or create_market_data_provider(
         settings.data_provider, instruments, markets=registry, env=env,
         routes=dict(settings.data_provider_routes))
+    india_raw = (raw_market_data.provider_for("IN")
+                 if isinstance(raw_market_data, RoutedMarketDataProvider) else raw_market_data)
+    if execution_market == "IN" and isinstance(india_raw, TwelveDataProvider):
+        try:
+            baseline = int(env.get("TWELVEDATA_DAILY_USED_BASELINE_US") or "")
+            evidence = datetime.fromisoformat(env.get("TWELVEDATA_QUOTA_EVIDENCE_AT_US") or "")
+            if evidence.tzinfo is None or evidence.utcoffset() is None \
+                    or evidence.astimezone(timezone.utc).date() != now().astimezone(timezone.utc).date():
+                raise ValueError("fresh, timezone-aware shared quota evidence is required")
+            minute_limit = int(env.get("TWELVEDATA_REQUESTS_PER_MINUTE") or "8")
+            daily_limit = int(env.get("TWELVEDATA_DAILY_CREDITS_IN") or "")
+            ledger_path = env.get("TWELVEDATA_CREDIT_LEDGER_US") or (
+                "outputs/twelvedata_us_credits.db")
+            budget = TwelveDataBudget(ledger_path, clock=now)
+            quota_provider = TwelveDataQuotaProvider(
+                india_raw, budget, minute_limit=minute_limit,
+                daily_limit=daily_limit, daily_baseline=baseline)
+            raw_market_data = (raw_market_data.with_route("IN", quota_provider)
+                               if isinstance(raw_market_data, RoutedMarketDataProvider)
+                               else quota_provider)
+        except (TypeError, ValueError) as exc:
+            raise ConfigurationError([f"invalid shared Twelve Data quota setting: {exc}"]) from exc
     us_monitoring = None
     us_raw = (raw_market_data.provider_for("US")
               if isinstance(raw_market_data, RoutedMarketDataProvider) else raw_market_data)
@@ -771,6 +797,15 @@ def _build_context(
             getattr(getattr(strategy, "config", None), "interval", None))
 
     def paper_strategy_gate(ticket: OrderTicket) -> str | None:
+        if ticket.signal_id is not None:
+            generation = store.signal_generations.get_by_signal(str(ticket.signal_id))
+            if generation is not None and generation["payload"].get("research_only"):
+                return "RESEARCH_ONLY_SIGNAL_NOT_ORDER_ELIGIBLE"
+            shortlist = generation["payload"].get("ai_shortlist") if generation is not None else None
+            if shortlist and ticket.signal is not None and (
+                    shortlist.get("directional_bias"), ticket.signal.side.value) not in {
+                        ("BULLISH", "BUY"), ("BEARISH", "SELL")}:
+                return "AI_BIAS_AND_STRATEGY_DIRECTION_MISMATCH"
         if not personal_research_mode:
             problem = india_readiness.blocker(ticket.instrument_id)
             if problem:
@@ -914,11 +949,36 @@ def _build_context(
     kill_switch = KillSwitch(gate, services=lambda: [
                              paper], store=store, logger=logger, alerts=alerts, clock=now)
     kill_switch.restore()  # an engaged kill switch survives restarts
+    continuity_instrument = None
+    if us_monitoring is not None:
+        continuity_universe = (
+            env.get("PAPER_AUTO_LOOP_UNIVERSE") or f"{execution_market}_ALL").strip()
+        continuity_instrument = _us_continuity_instrument(
+            store, instruments, universe_provider, continuity_universe)
+        us_monitoring.continuity_instrument_id = continuity_instrument.instrument_id
     paper_loop = _paper_loop_from_env(
         env, personal_research_mode=personal_research_mode,
         cycles=autonomous_paper_trading, positions=paper_position_manager,
-        gate=gate, markets=registry, settings=settings, clock=now)
+        gate=gate, markets=registry, settings=settings, clock=now,
+        continuity_probe=(lambda: market_data.get_quote(continuity_instrument))
+        if continuity_instrument is not None else None)
     if paper_loop is not None:
+        if research_analyst is None:
+            paper_loop.entry_readiness_check = lambda: "AI_RESEARCH_PROVIDER_NOT_CONFIGURED"
+        else:
+            def ai_entry_readiness() -> str | None:
+                healthy, detail = research_analyst.health_check()
+                return None if healthy else f"AI_MODEL_UNAVAILABLE: {detail}"
+
+            paper_loop.entry_readiness_check = ai_entry_readiness
+        autonomous_paper_trading.session_shortlists = True
+        autonomous_paper_trading.entry_permission = paper_loop.entry_blocker
+        autonomous_paper_trading.operational_status = lambda: {
+            "entry_pause_reason": paper_loop.entry_blocker(),
+            "monitoring_capacity": us_monitoring.status() if us_monitoring is not None else None,
+            "protective_monitor": (
+                paper_loop.protective_monitor.status() if paper_loop.protective_monitor is not None else None),
+        }
         definition, members = universe_provider.get_universe(paper_loop.settings.universe_id)
         if definition.markets != (execution_market,) or any(
                 instrument.market != execution_market for instrument in members):
@@ -934,7 +994,8 @@ def _build_context(
             us_monitoring.max_positions = limits.max_open_positions
             us_monitoring.max_trades = limits.max_trades_per_day
             us_monitoring.candidate_limit = (
-                paper_loop.settings.top_n or autonomous_paper_trading.max_candidates)
+                min(25, paper_loop.settings.top_n or autonomous_paper_trading.max_candidates or 25))
+            us_monitoring.session_shortlists = True
             us_monitoring.research_interval_minutes = paper_loop.settings.interval_minutes
             us_monitoring.alerts = alerts
             us_monitoring.monitor_status = paper_loop.protective_monitor.status
@@ -955,8 +1016,7 @@ def _build_context(
         protective_monitor = paper_loop.protective_monitor
         if protective_monitor is not None:
             def paper_entry_blocker() -> str | None:
-                return ((us_monitoring.entry_blocker() if us_monitoring is not None else None)
-                        or protective_monitor.entry_blocker())
+                return paper_loop.entry_blocker()
 
             def paper_monitoring_check() -> dict[str, Any]:
                 reason = paper_entry_blocker()
@@ -1150,6 +1210,27 @@ def _discovery_from_env(env: Mapping[str, str]) -> AdaptiveDiscoverySettings | N
         raise ConfigurationError([f"invalid adaptive discovery setting: {exc}"]) from exc
 
 
+def _us_continuity_instrument(
+    store: Store,
+    instruments: Mapping[str, Instrument],
+    universe_provider: Any,
+    universe_id: str,
+) -> Instrument:
+    """Select a real learning-universe symbol for flat-account feed continuity checks."""
+    _, members = universe_provider.get_universe(universe_id)
+    by_id = {member.instrument_id: member for member in members
+             if member.market == "US" and member.instrument_id in instruments}
+    if "ARCX:SPY" in by_id:
+        return by_id["ARCX:SPY"]
+    for row in store.watchlist.list():
+        instrument = by_id.get(row["instrument_id"])
+        if instrument is not None:
+            return instrument
+    if by_id:
+        return by_id[sorted(by_id)[0]]
+    raise RuntimeError("US learning universe has no instrument for feed continuity")
+
+
 def _paper_loop_from_env(
     env: Mapping[str, str],
     *,
@@ -1160,6 +1241,7 @@ def _paper_loop_from_env(
     markets: MarketRegistry,
     settings: AppSettings,
     clock: Callable[[], datetime],
+    continuity_probe: Callable[[], Any] | None = None,
 ) -> PaperTradingLoop | None:
     """PAPER_AUTO_LOOP=true builds (but does not start) the opt-in paper loop; anything unsafe is a config error."""
     enabled = (env.get("PAPER_AUTO_LOOP") or "false").strip().lower()
@@ -1201,7 +1283,8 @@ def _paper_loop_from_env(
         monitor = ProtectiveMonitor(
             positions=positions, markets=markets, market=market,
             flatten_minutes=loop_settings.eod_flatten_minutes,
-            settings=monitor_settings, clock=clock)
+            settings=monitor_settings, clock=clock,
+            continuity_probe=continuity_probe if market == "US" else None)
         return PaperTradingLoop(cycles=cycles, positions=positions, gate=gate,
                                 markets=markets, settings=loop_settings, clock=clock,
                                 protective_monitor=monitor)

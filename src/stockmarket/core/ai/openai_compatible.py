@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
@@ -60,6 +62,40 @@ class OpenAICompatibleProvider:
         if self._max_output_tokens >= context_window_tokens:
             raise ValueError("AI output budget must be smaller than the context window")
         self._structured_outputs = parsed.hostname == "api.openai.com"
+        self._local = parsed.hostname in _LOCAL_HOSTS
+        self._models_endpoint = base_url.rstrip("/") + "/models"
+        self._health_lock = threading.Lock()
+        self._health_cache_at = 0.0
+        self._health_cache: tuple[bool, str] = (False, "not checked")
+
+    def health_check(self) -> tuple[bool, str]:
+        """Check loopback model reachability without exposing endpoint credentials."""
+        if not self._local:
+            return True, "remote provider reachability is checked on request"
+        now = time.monotonic()
+        with self._health_lock:
+            if now - self._health_cache_at < 10:
+                return self._health_cache
+            try:
+                request = Request(self._models_endpoint, headers={
+                    "Accept": "application/json",
+                    "Authorization": f"Bearer {self._api_key.reveal()}"})
+                with urlopen(request, timeout=min(2.0, self._timeout)) as response:
+                    payload = json.loads(response.read(_MAX_RESPONSE_BYTES + 1).decode("utf-8"))
+                models = payload.get("data") if isinstance(payload, dict) else None
+                available = {str(row.get("id")) for row in models if isinstance(row, dict)} \
+                    if isinstance(models, list) else set()
+                if self._model in available:
+                    result = (True, "local AI model available")
+                else:
+                    result = (False, "configured local AI model is not installed")
+            except HTTPError as exc:
+                result = (False, f"local AI model service returned HTTP {exc.code}")
+            except Exception as exc:
+                result = (False, f"local AI model service unavailable ({type(exc).__name__})")
+            self._health_cache = result
+            self._health_cache_at = now
+            return result
 
     def complete(self, system: str, user: str) -> str:
         return self.complete_with_usage(system, user)[0]

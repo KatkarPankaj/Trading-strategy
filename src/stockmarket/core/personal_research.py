@@ -70,7 +70,8 @@ class PersonalResearchService:
             raise KeyError(f"unknown instrument {instrument_id!r}")
         timestamp = self._timestamp(as_of if as_of is not None else self.clock())
         market = self.markets.get(instrument.market)
-        covered = market.is_covered(timestamp.astimezone(ZoneInfo(instrument.timezone)).date())
+        covered = market.is_exchange_covered(
+            timestamp.astimezone(ZoneInfo(instrument.timezone)).date(), instrument.exchange)
         result: dict[str, Any] = {
             "instrument_id": instrument_id, "market": instrument.market,
             "currency": instrument.currency, "asset_class": instrument.asset_class.value,
@@ -78,7 +79,8 @@ class PersonalResearchService:
             "research_only": True, "execution": "NOT_SUBMITTED",
             "active": instrument.active, "tradable": instrument.tradable,
             "calendar_covered": covered,
-            "session": market.phase(timestamp).value if covered else "UNSUPPORTED_CALENDAR",
+            "session": market.phase(timestamp, instrument.exchange).value
+            if covered else "UNSUPPORTED_CALENDAR",
         }
         try:
             bars = self.data.get_ohlcv(
@@ -124,7 +126,7 @@ class PersonalResearchService:
 
     def run(
         self, universe_id: str | None, idempotency_key: str, *, as_of: datetime | None = None,
-        strategy_name: str = "orb_vwap", top_n: int = 10,
+        strategy_name: str = "orb_vwap", top_n: int = 25,
         selected_market: str | None = None,
     ) -> dict[str, Any]:
         if strategy_name not in self.strategies:
@@ -133,8 +135,8 @@ class PersonalResearchService:
             not (ch.isascii() and (ch.isalnum() or ch in "_-")) for ch in idempotency_key
         ):
             raise ValueError("idempotency_key must be a safe identifier of at most 128 characters")
-        if isinstance(top_n, bool) or not isinstance(top_n, int) or not 1 <= top_n <= 10:
-            raise ValueError("top_n must be between 1 and 10")
+        if isinstance(top_n, bool) or not isinstance(top_n, int) or not 1 <= top_n <= 25:
+            raise ValueError("top_n must be between 1 and 25")
         with self._lock:
             prior = self.store.personal_research.get_by_key(idempotency_key)
             timestamp = self._timestamp(
@@ -177,6 +179,7 @@ class PersonalResearchService:
             result: dict[str, Any] = {
                 "run_id": run_id, "idempotency_key": idempotency_key,
                 "request_hash": request_hash, "as_of": timestamp.isoformat(),
+                "market": context["resolved_market"] if context is not None else None,
                 "created_at": self.clock().isoformat(), "status": "RUNNING",
                 "mode": "PERSONAL_RESEARCH", "execution": "NOT_SUBMITTED",
                 "risk_status": "NOT_FINAL_EXECUTION_AUTHORITY",
@@ -202,9 +205,93 @@ class PersonalResearchService:
     def _evaluate(
         self, result: dict[str, Any], timestamp: datetime, strategy_name: str, top_n: int,
     ) -> None:
+        _, universe = self.scanner.get_universe(result["universe_id"])
+        seen: list[str] = []
+        batch_outputs: list[dict[str, Any]] = []
+        # Scan the registered universe once, then page the persisted ranked
+        # candidates. Fallback batches must not refetch the same market bars.
         scan = self.scanner.scan(
             result["universe_id"], ScanMode.RESEARCH, as_of=timestamp,
-            top_n=top_n, scan_id=result["run_id"])
+            top_n=max(1, len(universe)), scan_id=f"{result['run_id']}-scan")
+        eligible_count = scan.accepted_count
+        if eligible_count == 0:
+            batch: dict[str, Any] = {}
+            self._evaluate_batch(batch, timestamp, strategy_name, top_n, scan, (),
+                                 candidate_offset=0)
+            batch_outputs.append(batch)
+        # Bounded fallback: try one unseen AI-ranked batch when the first has no
+        # aligned deterministic setup.
+        for batch_index in range(len(batch_outputs), 2):
+            candidate_offset = batch_index * top_n
+            batch_limit = min(top_n, eligible_count - candidate_offset)
+            if batch_limit <= 0:
+                break
+            candidate_batch = scan.candidates[candidate_offset:candidate_offset + batch_limit]
+            batch: dict[str, Any] = {}
+            self._evaluate_batch(
+                batch, timestamp, strategy_name, batch_limit, scan, candidate_batch,
+                candidate_offset=candidate_offset)
+            batch_outputs.append(batch)
+            new_ids = [item.instrument_id for item in candidate_batch if item.instrument_id not in seen]
+            seen.extend(new_ids)
+            if batch.get("actionable_count", 0) > 0 or not new_ids \
+                    or scan.status.value != "COMPLETE" or self.assessment is None \
+                    or (batch.get("ai_shortlist") or {}).get("status") != "RESEARCH_COMPLETE" \
+                    or (batch.get("strategy_evaluated_count", 0) == 0
+                        and (batch.get("ai_shortlist") or {}).get("candidates")) \
+                    or len(seen) >= eligible_count:
+                break
+
+        all_rows = [row for batch in batch_outputs for row in batch.get("recommendations", [])]
+        all_rows.sort(key=lambda row: (-row.get("score", 0), row["instrument_id"]))
+        for rank, row in enumerate(all_rows, 1):
+            row["rank"] = rank
+        result["batches"] = [{
+            "batch": index + 1,
+            "scan_id": (batch.get("scan") or {}).get("scan_id"),
+            "status": batch.get("status"),
+            "candidate_count": batch.get("candidate_count", 0),
+            "strategy_evaluated_count": batch.get("strategy_evaluated_count", 0),
+            "actionable_count": batch.get("actionable_count", 0),
+            "ai_shortlist": batch.get("ai_shortlist"),
+        } for index, batch in enumerate(batch_outputs)]
+        result["scan"] = batch_outputs[-1].get("scan") if batch_outputs else None
+        diagnostics = [row for batch in batch_outputs for row in batch.get("diagnostics", [])]
+        result["diagnostics"] = list({
+            (row.get("scan_id"), row.get("instrument_id")): row for row in diagnostics
+        }.values())
+        result["recommendations"] = all_rows
+        result["candidate_count"] = len(seen)
+        result["actionable_count"] = sum(
+            row["direction"] in {"BUY", "SHORT"} for row in all_rows)
+        result["batches_run"] = len(batch_outputs)
+        result["registered_universe_count"] = len(universe)
+        result["remaining_candidate_count"] = max(0, eligible_count - len(seen))
+        last = batch_outputs[-1] if batch_outputs else {}
+        if last.get("status") == "FAILED":
+            result["status"] = "FAILED"
+            result["failure"] = last.get("failure", "SCANNER_FAILED")
+        elif not seen:
+            result["status"] = "NO_ELIGIBLE_CANDIDATES"
+            result["completion_reason"] = "NO_ELIGIBLE_CANDIDATES"
+        elif result["actionable_count"] == 0 and last.get("status") == "PARTIAL":
+            result["status"] = "PARTIAL"
+            result["completion_reason"] = "INCOMPLETE_RESEARCH_BATCH"
+        elif result["actionable_count"] == 0:
+            result["status"] = "NO_ACTIONABLE_SETUP"
+            result["completion_reason"] = (
+                "BATCH_LIMIT_REACHED" if result["remaining_candidate_count"] else
+                "UNIVERSE_EXHAUSTED_WITHOUT_ACTIONABLE_SETUP")
+        else:
+            result["status"] = last.get("status", "COMPLETE")
+        for key in ("research_run", "ai_shortlist"):
+            if last.get(key) is not None:
+                result[key] = last[key]
+
+    def _evaluate_batch(
+        self, result: dict[str, Any], timestamp: datetime, strategy_name: str,
+        top_n: int, scan: Any, candidates: Any, *, candidate_offset: int,
+    ) -> None:
         result["scan"] = plain(scan)
         result["diagnostics"] = []
         for record in self.store.scanner_runs.candidates(scan.scan_id, limit=1000):
@@ -212,7 +299,8 @@ class PersonalResearchService:
             quality = record["quality_status"]
             instrument = self.instruments[record["instrument_id"]]
             market = self.markets.get(instrument.market)
-            covered = market.is_covered(timestamp.astimezone(ZoneInfo(instrument.timezone)).date())
+            covered = market.is_exchange_covered(
+                timestamp.astimezone(ZoneInfo(instrument.timezone)).date(), instrument.exchange)
             status = (
                 "UNSUPPORTED" if not covered else
                 {"VALID": "AVAILABLE", "STALE": "STALE", "INVALID": "INVALID",
@@ -233,9 +321,9 @@ class PersonalResearchService:
         metadata = getattr(strategy, "metadata", None)
         signals: dict[str, Signal] = {}
         rows: dict[str, dict[str, Any]] = {}
-        for candidate in scan.candidates:
+        for candidate in candidates:
             instrument = self.instruments[candidate.instrument_id]
-            row: dict[str, Any] = {
+            rows[instrument.instrument_id] = {
                 "instrument_id": instrument.instrument_id, "market": instrument.market,
                 "currency": instrument.currency, "direction": "AVOID", "score": 0.0,
                 "strategy": strategy_name,
@@ -246,7 +334,48 @@ class PersonalResearchService:
                 "execution": "NOT_SUBMITTED", "risk_flags": [],
                 "reason": "NO_SIGNAL", "evidence": None, "market_regime": None,
             }
-            rows[instrument.instrument_id] = row
+
+        snapshots = ()
+        selected_ids = (
+            {candidate.instrument_id for candidate in scan.candidates}
+            if self.assessment is None else set())
+        if scan.candidates:
+            run, snapshots = self.research.run_scan(
+                scan.scan_id, as_of=timestamp, limit=top_n,
+                candidate_offset=candidate_offset)
+            result["research_run"] = plain(run)
+            if self.assessment is not None and snapshots:
+                market_code = str(result.get("market") or scan.markets[0])
+                session_day = timestamp.astimezone(
+                    ZoneInfo(self.markets.get(market_code).timezone)).date().isoformat()
+                shortlist = self.assessment.shortlist(
+                    [snapshot.snapshot_id for snapshot in snapshots],
+                    market=market_code, session=session_day)
+                result["ai_shortlist"] = plain(shortlist)
+                selected_ids = {
+                    item["instrument_id"] for item in shortlist.get("candidates", [])[:top_n]
+                } if shortlist.get("status") == "RESEARCH_COMPLETE" else set()
+            elif self.assessment is None:
+                result["ai_shortlist"] = {
+                    "status": "AI_UNAVAILABLE", "reason": "CONFIGURATION_MISSING",
+                    "candidates": [], "execution": "NOT_SUBMITTED",
+                }
+
+        for snapshot in snapshots:
+            row = rows[snapshot.instrument_id]
+            row["snapshot_id"] = snapshot.snapshot_id
+            row["evidence"] = plain(snapshot)
+            missing = [item.component for item in snapshot.components if item.status.value != "AVAILABLE"]
+            row["risk_flags"] = [f"EVIDENCE_UNAVAILABLE:{name}" for name in missing]
+
+        for candidate in candidates:
+            instrument = self.instruments[candidate.instrument_id]
+            row = rows[instrument.instrument_id]
+            if instrument.instrument_id not in selected_ids:
+                row["reason"] = "NOT_SELECTED_BY_AI_SHORTLIST" if self.assessment else (
+                    "AI_CONFIGURATION_MISSING")
+                row["ai_status"] = "NOT_SELECTED" if self.assessment else "CONFIGURATION_MISSING"
+                continue
             if not isinstance(metadata, StrategyMetadata):
                 row["reason"] = "STRATEGY_METADATA_UNAVAILABLE"
                 continue
@@ -262,7 +391,8 @@ class PersonalResearchService:
                 continue
             market = self.markets.get(instrument.market)
             day = timestamp.astimezone(ZoneInfo(instrument.timezone)).date()
-            if not market.is_covered(day) or market.phase(timestamp) is not SessionPhase.REGULAR:
+            if not market.is_exchange_covered(day, instrument.exchange) \
+                    or market.phase(timestamp, instrument.exchange) is not SessionPhase.REGULAR:
                 row["reason"] = "UNCOVERED_OR_CLOSED_MARKET"
                 continue
             interval = getattr(getattr(strategy, "config", None), "interval", None)
@@ -305,23 +435,18 @@ class PersonalResearchService:
                 logger.warning("deterministic research data unavailable",
                                extra={"instrument_id": instrument.instrument_id})
 
-        snapshots = ()
-        if scan.candidates:
-            run, snapshots = self.research.run_scan(
-                scan.scan_id, as_of=timestamp, limit=top_n, strategy_signals=signals)
-            result["research_run"] = plain(run)
         for snapshot in snapshots:
             row = rows[snapshot.instrument_id]
-            row["snapshot_id"] = snapshot.snapshot_id
-            row["evidence"] = plain(snapshot)
-            missing = [item.component for item in snapshot.components if item.status.value != "AVAILABLE"]
-            row["risk_flags"] = [f"EVIDENCE_UNAVAILABLE:{name}" for name in missing]
             signal = signals.get(snapshot.instrument_id)
             if signal is None or row["data_quality"] != "PASS":
                 continue
             actionable = signal.side is not SignalSide.HOLD and all(
                 price is not None and price > 0
                 for price in (signal.entry_price, signal.stop_loss, signal.take_profit, signal.reward_risk))
+            if actionable and not self.instruments[snapshot.instrument_id].tradable:
+                row["reason"] = "INSTRUMENT_NOT_TRADABLE_FOR_PAPER"
+                row["risk_flags"].append("INSTRUMENT_NOT_TRADABLE_FOR_PAPER")
+                actionable = False
             if signal.side is not SignalSide.HOLD and not actionable:
                 row["reason"] = "INCOMPLETE_STRATEGY_RISK_PRICES"
             if signal.side is SignalSide.SELL and self.instruments[snapshot.instrument_id].shortable is not True:
@@ -366,13 +491,23 @@ class PersonalResearchService:
         for index, row in enumerate(ordered, 1):
             row["rank"] = index
         result["recommendations"] = ordered
+        result["candidate_count"] = len(candidates)
+        result["strategy_evaluated_count"] = len(signals)
+        actionable_count = sum(row["direction"] in {"BUY", "SHORT"} for row in ordered)
+        result["actionable_count"] = actionable_count
+        evaluated_rows = [row for row in ordered if row["ai_status"] != "NOT_SELECTED"]
+        incomplete = not snapshots or any(
+            row["data_quality"] != "PASS" or row["ai_status"] not in {"COMPLETE", "NOT_SELECTED"}
+            or row["risk_flags"] for row in evaluated_rows)
         result["status"] = (
-            "FAILED" if not scan.candidates else
-            "PARTIAL" if not snapshots or any(
-                row["data_quality"] != "PASS" or row["ai_status"] != "COMPLETE"
-                or row["risk_flags"] for row in ordered) else "COMPLETE")
+            "FAILED" if scan.status.value == "FAILED" else
+            "NO_ELIGIBLE_CANDIDATES" if not scan.candidates else
+            "PARTIAL" if incomplete else
+            "NO_ACTIONABLE_SETUP" if actionable_count == 0 else "COMPLETE")
         if not scan.candidates:
-            result["failure"] = "NO_ELIGIBLE_CANDIDATES: inspect scanner diagnostics"
+            result["completion_reason"] = "NO_ELIGIBLE_CANDIDATES"
+            if scan.status.value == "FAILED":
+                result["failure"] = "SCANNER_FAILED: inspect scanner diagnostics"
 
     def _timestamp(self, value: datetime | None) -> datetime:
         now = self.clock()

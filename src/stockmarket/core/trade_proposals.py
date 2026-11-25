@@ -126,6 +126,12 @@ class TradeProposalService:
         if generation is None or generation.get("status") != "SIGNAL_GENERATED":
             raise ValueError(
                 "candidate has no persisted SIGNAL_GENERATED result")
+        if generation.get("payload", {}).get("research_only"):
+            return {
+                "status": "REJECTED", "reason": "RESEARCH_ONLY_SIGNAL_NOT_ORDER_ELIGIBLE",
+                "execution": "NOT_SUBMITTED", "trade_proposal": None,
+                "duration_seconds": perf_counter() - started,
+            }
         signal_id_value = generation.get("signal_id")
         if not signal_id_value:
             raise ValueError(
@@ -173,6 +179,14 @@ class TradeProposalService:
                 "duration_seconds": perf_counter() - started,
             }
 
+        shortlist = generation.get("payload", {}).get("ai_shortlist")
+        if shortlist and (shortlist.get("directional_bias"), signal.side.value) not in {
+                ("BULLISH", "BUY"), ("BEARISH", "SELL")}:
+            return self._reject(
+                "AI_BIAS_AND_STRATEGY_DIRECTION_MISMATCH",
+                signal=signal, generation=generation, run_id=run_id,
+                candidate_id=instrument_id, evaluated_at=evaluated_at, started=started,
+                context={"ai_shortlist": shortlist})
         existing = self.proposal_repository.get_by_signal(
             str(signal.signal_id))
         if existing is not None:
@@ -384,9 +398,10 @@ class TradeProposalService:
             instrument,
             side=side,
             quantity=sizing.quantity,
-            order_type=OrderType.MARKET,
+            order_type=OrderType.STOP,
             created_at=evaluated_at,
             context=risk_context,
+            stop_price=entry_base,
             strategy=signal.strategy,
             signal_id=signal.signal_id,
             intent=signal.intent,
@@ -414,6 +429,8 @@ class TradeProposalService:
             "market": instrument.market,
             "asset_class": instrument.asset_class.value,
             "side": side.value,
+            "order_type": OrderType.STOP.value,
+            "entry_trigger_price": entry,
             "intent": signal.intent.value,
             "quantity": sizing.quantity,
             "entry_price": entry,
@@ -604,9 +621,9 @@ class TradeProposalService:
         except UnknownMarket:
             return None, "UNKNOWN_MARKET: market definition is unavailable."
         local_day = evaluated_at.astimezone(ZoneInfo(market.timezone)).date()
-        if not market.is_covered(local_day):
+        if not market.is_exchange_covered(local_day, instrument.exchange):
             return None, "MARKET_CALENDAR_UNKNOWN: calendar coverage is unavailable for evaluation date."
-        if market.phase(evaluated_at) is not SessionPhase.REGULAR:
+        if market.phase(evaluated_at, instrument.exchange) is not SessionPhase.REGULAR:
             return None, "MARKET_CLOSED: risk evaluation requires the configured regular market session."
         return {
             "opportunity_id": opportunity_id,

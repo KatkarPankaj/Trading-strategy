@@ -46,6 +46,13 @@ class RoutedMarketDataProvider(MarketDataProvider):
     def provider_for(self, market: str) -> MarketDataProvider:
         return self._routes.get(market.upper(), self._default)
 
+    def with_route(self, market: str, provider: MarketDataProvider) -> RoutedMarketDataProvider:
+        """Return a copy with one market leg replaced, preserving other routes and entitlements."""
+        routes = dict(self._routes)
+        routes[market.upper()] = provider
+        return RoutedMarketDataProvider(
+            self._default, routes, entitlements=self._entitlements, clock=self._clock)
+
     def provider_name_for(self, instrument: Instrument) -> str:
         return self.provider_for(instrument.market).name
 

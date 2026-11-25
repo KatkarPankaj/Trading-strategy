@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
@@ -143,10 +144,41 @@ class AutonomousResearchService:
         self.settings = settings
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.strategy_refresh: Callable[[], None] | None = None
+        self._session_lock = threading.Lock()
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         row = self.repository.get_run(run_id)
         return None if row is None else self._response(row)
+
+    def session_run(self, universe_id: str, market: str, *, validated_selection: bool) -> dict[str, Any]:
+        """One market-local daily shortlist; restart does not silently retry an AI/provider failure."""
+        with self._session_lock:
+            now = self._now()
+            definition, members = self.scanner.get_universe(universe_id)
+            if definition.markets != (market,) or any(item.market != market for item in members):
+                raise AutonomousResearchError("session shortlist requires an independent single-market universe")
+            day = now.astimezone(ZoneInfo(self.markets.get(market).timezone)).date().isoformat()
+            key = "session-" + hashlib.sha256(f"{universe_id}:{market}:{day}".encode()).hexdigest()
+            existing = self.repository.get_by_key(key)
+            if existing is not None:
+                request = existing["payload"].get("request") or {}
+                if request.get("selection_scope") != (
+                        "VALIDATED_AUTOMATIC" if validated_selection else "EXPERIMENTAL_RESEARCH") \
+                        or request.get("scanner_fingerprint") != self.scanner.configuration_fingerprint \
+                        or request.get("research_fingerprint") != self.candidate_research.configuration_fingerprint \
+                        or request.get("assessment_fingerprint") != self.candidate_assessment.configuration_fingerprint:
+                    raise IdempotencyConflict(
+                        "session shortlist configuration changed; controlled refresh required")
+                return self._response(existing)
+            return self.run(
+                universe_id, idempotency_key=key, validated_selection=validated_selection,
+                session_shortlist=True)
+
+    def get_session_run(self, universe_id: str, market: str) -> dict[str, Any] | None:
+        day = self._now().astimezone(ZoneInfo(self.markets.get(market).timezone)).date().isoformat()
+        key = "session-" + hashlib.sha256(f"{universe_id}:{market}:{day}".encode()).hexdigest()
+        row = self.repository.get_by_key(key)
+        return self._response(row) if row is not None else None
 
     def run(
         self,
@@ -158,11 +190,14 @@ class AutonomousResearchService:
         top_n: int | None = None,
         validated_selection: bool = False,
         deprioritized: tuple[str, ...] = (),
+        session_shortlist: bool = False,
     ) -> dict[str, Any]:
         if mode != "PAPER":
             raise AutonomousResearchError("autonomous opportunity discovery is PAPER-only")
         if not isinstance(validated_selection, bool):
             raise ValueError("validated_selection must be a bool")
+        if not isinstance(session_shortlist, bool):
+            raise ValueError("session_shortlist must be a bool")
         if not isinstance(deprioritized, tuple) or len(deprioritized) > 500 or any(
                 not isinstance(item, str) or not item.strip() for item in deprioritized):
             raise ValueError("deprioritized must be a tuple of at most 500 instrument ids")
@@ -253,6 +288,12 @@ class AutonomousResearchService:
             }
             for name in effective_allowlist
         ]
+        scoped_by_market: dict[str, list[Any]] = {}
+        scoped_ids = {item[0] for item in scoped_instrument_ids}
+        for instrument in universe_instruments:
+            if instrument.instrument_id not in scoped_ids:
+                continue
+            scoped_by_market.setdefault(instrument.market.upper(), []).append(instrument)
         for code in active_markets:
             try:
                 market = self.markets.get(code)
@@ -260,12 +301,19 @@ class AutonomousResearchService:
                 raise AutonomousResearchError(
                     f"market calendar is unavailable for {code}") from exc
             local_date = timestamp.astimezone(ZoneInfo(market.timezone)).date()
-            if not market.is_covered(local_date):
+            scoped = scoped_by_market.get(code, [])
+            if not scoped:
+                raise AutonomousResearchError(f"no instruments are registered for {code}")
+            uncovered = sorted({item.exchange for item in scoped
+                                if not market.is_exchange_covered(local_date, item.exchange)})
+            if uncovered:
                 raise AutonomousResearchError(
-                    f"market calendar does not cover {code} at as_of")
-            if not market.calendar.is_trading_day(local_date):
+                    f"market calendar does not cover {code} exchanges: {', '.join(uncovered)}")
+            closed = sorted({item.exchange for item in scoped
+                             if not market.calendar_for(item.exchange).is_trading_day(local_date)})
+            if len(closed) == len({item.exchange for item in scoped}):
                 raise AutonomousResearchError(
-                    f"as_of falls on a non-trading day for {code}")
+                    f"as_of falls on a non-trading day for {code}: {', '.join(closed)}")
 
         request = {
             "universe_id": universe_id,
@@ -284,6 +332,15 @@ class AutonomousResearchService:
             "selection_scope": "VALIDATED_AUTOMATIC" if validated_selection else "EXPERIMENTAL_RESEARCH",
             "instrument_scope_fingerprint": instrument_scope_fingerprint,
         }
+        if session_shortlist:
+            if len(active_markets) != 1:
+                raise AutonomousResearchError("session shortlist must be scoped to one market")
+            code = next(iter(active_markets))
+            request["session_shortlist"] = {
+                "market": code,
+                "session": timestamp.astimezone(ZoneInfo(self.markets.get(code).timezone)).date().isoformat(),
+                "limit": 25,
+            }
         if deprioritized:
             # Ranking hint only: deprioritized instruments stay eligible and in the universe.
             request["deprioritized"] = sorted(set(deprioritized))
@@ -352,6 +409,15 @@ class AutonomousResearchService:
             if not selected_candidates:
                 payload["candidates"] = []
                 payload["completion_reason"] = "NO_ELIGIBLE_CANDIDATES"
+                if request.get("session_shortlist"):
+                    payload["shortlist"] = {
+                        **request["session_shortlist"], "status": "RESEARCH_COMPLETE",
+                        "reason": "NO_ELIGIBLE_CANDIDATES", "candidates": [],
+                        "provider": self.candidate_assessment.analyst.provider_name,
+                        "model": self.candidate_assessment.model_version,
+                        "evaluated_at": self._now().isoformat(),
+                        "execution": "NOT_SUBMITTED",
+                    }
                 return self._update(
                     run_id,
                     "PARTIAL" if scan_status == "PARTIAL" else "COMPLETE",
@@ -387,6 +453,35 @@ class AutonomousResearchService:
             payload["research_failure_summary"] = list(research_failures)
             self._update(run_id, "RUNNING", "ASSESSING", payload)
 
+            ranking_by_id: dict[str, Mapping[str, Any]] = {}
+            unranked_snapshots = []
+            if request.get("session_shortlist"):
+                scope = request["session_shortlist"]
+                if "shortlist" not in payload:
+                    # Checkpoint before dispatch: uncertain model calls are not automatically repeated.
+                    payload["shortlist"] = {
+                        **scope, "status": "AI_INVALID", "candidates": [],
+                        "reason": "shortlist dispatch interrupted; explicit controlled refresh required"}
+                    self._update(run_id, "RUNNING", "ASSESSING", payload)
+                    payload["shortlist"] = self.candidate_assessment.shortlist(
+                        snapshot_ids, market=scope["market"], session=scope["session"])
+                    self._update(run_id, "RUNNING", "ASSESSING", payload)
+                shortlist = payload["shortlist"]
+                if shortlist["status"] != "RESEARCH_COMPLETE":
+                    payload["completion_reason"] = shortlist["status"]
+                    return self._update(run_id, "PARTIAL", "STRATEGY_SELECTED", payload)
+                ranking_by_id = {item["instrument_id"]: item for item in shortlist["candidates"]}
+                snapshot_rows = [
+                    self.candidate_research.research_runs.get_snapshot(snapshot_id)
+                    for snapshot_id in snapshot_ids]
+                if any(row is None for row in snapshot_rows):
+                    raise RuntimeError("session shortlist references a missing persisted snapshot")
+                unranked_snapshots = [
+                    row for row in snapshot_rows if row["instrument_id"] not in ranking_by_id]
+                ranked_snapshots = sorted(
+                    (row for row in snapshot_rows if row["instrument_id"] in ranking_by_id),
+                    key=lambda row: ranking_by_id[row["instrument_id"]]["rank"])
+                snapshot_ids = [row["snapshot_id"] for row in ranked_snapshots]
             candidate_outputs = []
             for snapshot_id in snapshot_ids:
                 snapshot_row = self.candidate_research.research_runs.get_snapshot(snapshot_id)
@@ -440,6 +535,8 @@ class AutonomousResearchService:
                         "execution": "NOT_SUBMITTED",
                         "risk_status": "NOT_EVALUATED",
                     }
+                    if ranking_by_id:
+                        output["ai_shortlist"] = dict(ranking_by_id[instrument_id])
                     self.repository.save_candidate(
                         run_id, instrument_id, stage=stage, now=self._now(),
                         snapshot_id=snapshot_id,
@@ -458,12 +555,26 @@ class AutonomousResearchService:
                         "execution": "NOT_SUBMITTED",
                         "risk_status": "NOT_EVALUATED",
                     }
+                    if ranking_by_id:
+                        output["ai_shortlist"] = dict(ranking_by_id[instrument_id])
                     self.repository.save_candidate(
                         run_id, instrument_id, stage="FAILED", now=self._now(),
                         snapshot_id=snapshot_id, error=output["error"], payload=output,
                     )
                 candidate_outputs.append(output)
 
+            for snapshot_row in unranked_snapshots:
+                reason = next((
+                    item["reason"] for item in payload["shortlist"].get("excluded", [])
+                    if item["snapshot_id"] == snapshot_row["snapshot_id"]), "NOT_AI_SHORTLISTED")
+                output = {
+                    "instrument_id": snapshot_row["instrument_id"],
+                    "snapshot_id": snapshot_row["snapshot_id"], "stage": "REJECTED",
+                    "error": reason, "execution": "NOT_SUBMITTED", "risk_status": "NOT_EVALUATED"}
+                self.repository.save_candidate(
+                    run_id, snapshot_row["instrument_id"], stage="REJECTED", now=self._now(),
+                    snapshot_id=snapshot_row["snapshot_id"], error=reason, payload=output)
+                candidate_outputs.append(output)
             snapshot_instruments = {
                 str(row["instrument_id"])
                 for row in self.candidate_research.research_runs.snapshots(research_id)

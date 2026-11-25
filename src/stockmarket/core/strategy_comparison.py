@@ -86,14 +86,14 @@ class StrategyComparisonService:
         data = data.loc[:, ["open", "high", "low", "close", "volume"]].astype(float)
         data.index = data.index.tz_convert("UTC").rename("bar_start")
         data_hash = hashlib.sha256(data.to_csv().encode()).hexdigest()
-        calendar = market.calendar
+        calendar = market.calendar_for(instrument.exchange)
         zone = ZoneInfo(instrument.timezone)
         step = interval_delta(interval)
         if data.index[-1].to_pydatetime() + step > now:
             raise StrategyLabError("comparison contains incomplete bars")
         # Observed dates alone cannot prove that whole historical sessions are present.
         days = pd.date_range(start.astimezone(zone).date(), end.astimezone(zone).date(), freq="D")
-        if any(not market.is_covered(day.date()) for day in days):
+        if any(not market.is_exchange_covered(day.date(), instrument.exchange) for day in days):
             raise StrategyLabError("comparison exchange calendar coverage unavailable")
         sessions = [day.date() for day in days if calendar.is_trading_day(day.date())]
 

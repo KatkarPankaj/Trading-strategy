@@ -358,6 +358,8 @@ class PaperProposalExecutionService:
         signal_row = self.store.signals.get(str(proposal.get("signal_id")))
         if run is None or candidate is None or generation is None or signal_row is None:
             raise PaperLifecycleError("proposal research or signal provenance is incomplete")
+        if generation.get("payload", {}).get("research_only"):
+            raise PaperLifecycleError("RESEARCH_ONLY_SIGNAL_NOT_ORDER_ELIGIBLE")
         request = run["payload"].get("request", {})
         if (
             run.get("status") not in ("COMPLETE", "PARTIAL")

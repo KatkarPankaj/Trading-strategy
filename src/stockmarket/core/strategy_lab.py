@@ -153,8 +153,8 @@ class StrategyLabService:
             reasons.append("INSTRUMENT_NOT_ELIGIBLE")
         if instrument.currency != self.assessment.instruments[proposal["instrument_id"]].currency:
             reasons.append("INSTRUMENT_CURRENCY_CHANGED")
-        if instrument.market not in self.sessions or not market.is_covered(
-                self.clock().astimezone(ZoneInfo(instrument.timezone)).date()):
+        if instrument.market not in self.sessions or not market.is_exchange_covered(
+                self.clock().astimezone(ZoneInfo(instrument.timezone)).date(), instrument.exchange):
             reasons.append("SESSION_OR_CALENDAR_UNAVAILABLE")
         evaluations = self.store.strategy_lab.evaluations(proposal_id)
         historical = [e for e in evaluations if e.get("evaluation_kind") == "HISTORICAL" and e["folds"]]
@@ -416,16 +416,17 @@ class StrategyLabService:
             local_start = start.astimezone(ZoneInfo(instrument.timezone)).date()
             local_end = end.astimezone(ZoneInfo(instrument.timezone)).date()
             days = pd.date_range(local_now, local_start, freq="D")
-            if any(not market.is_covered(day.date())
+            calendar = market.calendar_for(instrument.exchange)
+            if any(not market.is_exchange_covered(day.date(), instrument.exchange)
                    for day in pd.date_range(local_now, local_end, freq="D")) \
-                    or not any(market.calendar.is_trading_day(day.date())
+                    or not any(calendar.is_trading_day(day.date())
                                for day in days if local_now < day.date() < local_start):
                 raise StrategyLabError("holdout requires a covered full-session embargo after registration")
             zone = ZoneInfo(instrument.timezone)
-            if not market.calendar.is_trading_day(local_start) \
-                    or not market.calendar.is_trading_day(local_end) \
-                    or start != datetime.combine(local_start, market.calendar.open_time, zone) \
-                    or end != datetime.combine(local_end, market.calendar.close_time_on(local_end), zone):
+            if not calendar.is_trading_day(local_start) \
+                    or not calendar.is_trading_day(local_end) \
+                    or start != datetime.combine(local_start, calendar.open_time, zone) \
+                    or end != datetime.combine(local_end, calendar.close_time_on(local_end), zone):
                 raise StrategyLabError("holdout must begin at session open and end at exchange close")
             if any(datetime.fromisoformat(e["end"]) >= start
                    for e in self.store.strategy_lab.evaluations(proposal_id)):
@@ -480,21 +481,22 @@ class StrategyLabService:
         bars = self.historical_bars(instrument, spec.timeframe, start, end)
         dates = session_dates({instrument.instrument_id: bars},
                               {instrument.instrument_id: instrument})
-        if any(not market.is_covered(day) for day in dates):
+        calendar = market.calendar_for(instrument.exchange)
+        if any(not market.is_exchange_covered(day, instrument.exchange) for day in dates):
             raise StrategyLabError("exchange calendar coverage is unavailable")
         if evaluation_kind == "POST_PROPOSAL_HOLDOUT":
             zone = ZoneInfo(instrument.timezone)
             expected_dates = {day.date() for day in pd.date_range(
                 start.astimezone(zone).date(), end.astimezone(zone).date(), freq="D")
-                if market.calendar.is_trading_day(day.date())}
+                if calendar.is_trading_day(day.date())}
             if set(dates) != expected_dates:
                 raise StrategyLabError("holdout is missing complete trading sessions")
             for day in dates:
-                opened = datetime.combine(day, market.calendar.open_time, zone)
-                close = datetime.combine(day, market.calendar.close_time_on(day), zone)
+                opened = datetime.combine(day, calendar.open_time, zone)
+                close = datetime.combine(day, calendar.close_time_on(day), zone)
                 expected = pd.date_range(opened, close, freq=interval_delta(spec.timeframe),
                                          inclusive="left")
-                expected = expected[[market.calendar.is_open(t) for t in expected]]
+                expected = expected[[calendar.is_open(t) for t in expected]]
                 if not expected.isin(bars.index).all():
                     raise StrategyLabError(f"holdout session has missing bars: {day}")
         strategy = self._strategy(spec)
@@ -514,7 +516,7 @@ class StrategyLabService:
             for name in ("train", "validate", "test"):
                 lo, hi = getattr(window, name)
                 result = engine.run(inputs, data, signal_fn,
-                                    calendars={instrument.instrument_id: market.calendar},
+                                    calendars={instrument.instrument_id: calendar},
                                     start=lo, end=hi)
                 segments[name] = {"metrics": result.metrics, "skipped": result.skipped}
             folds.append({"window": window, **segments})
@@ -522,7 +524,7 @@ class StrategyLabService:
         holdout_result = None
         if evaluation_kind == "POST_PROPOSAL_HOLDOUT":
             result = engine.run(inputs, data, signal_fn,
-                                calendars={instrument.instrument_id: market.calendar})
+                                calendars={instrument.instrument_id: calendar})
             holdout_result = {
                 "metrics": result.metrics, "skipped": result.skipped,
                 "trades": result.trades, "session_count": len(dates),

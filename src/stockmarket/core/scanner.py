@@ -427,11 +427,12 @@ def _market_status(markets: MarketRegistry, instrument: Instrument, at: datetime
     except UnknownMarket:
         return MarketSessionStatus.UNKNOWN
     local = at.astimezone(ZoneInfo(market.timezone))
-    if not market.is_covered(local.date()):
+    calendar = market.calendar_for(instrument.exchange)
+    if not calendar.is_covered(local.date()):
         return MarketSessionStatus.UNKNOWN
-    if not market.calendar.is_trading_day(local.date()):
+    if not calendar.is_trading_day(local.date()):
         return MarketSessionStatus.HOLIDAY
-    phase = market.phase(at)
+    phase = market.phase(at, instrument.exchange)
     if phase is SessionPhase.REGULAR:
         return MarketSessionStatus.OPEN
     if phase is SessionPhase.PRE_MARKET:
@@ -632,15 +633,22 @@ class MarketScanner:
             ))
         else:
             filters.append(FilterResult("trading_status", True))
-        if not instrument.tradable:
+        if not instrument.tradable and mode is ScanMode.PAPER:
             filters.append(FilterResult("tradable", False, "instrument is not tradable"))
+        elif not instrument.tradable:
+            filters.append(FilterResult(
+                "tradable", True, "research only; paper execution remains disabled"))
         else:
             filters.append(FilterResult("tradable", True))
         if instrument.asset_class not in universe.asset_classes:
             filters.append(FilterResult("asset_class", False, "asset class is excluded"))
         else:
             filters.append(FilterResult("asset_class", True))
-        market_pass = session_status is not MarketSessionStatus.UNKNOWN
+        # Unreviewed calendar coverage must not authorize execution, but it need not
+        # suppress historical observation. RESEARCH scans fetch and label evidence;
+        # paper scans remain closed until a reviewed venue calendar says otherwise.
+        market_pass = (session_status is not MarketSessionStatus.UNKNOWN
+                       or mode is ScanMode.RESEARCH)
         if mode is ScanMode.PAPER:
             market_pass = market_pass and session_status in (
                 MarketSessionStatus.OPEN,
@@ -649,11 +657,13 @@ class MarketScanner:
             )
         filters.append(FilterResult(
             "market", market_pass,
-            None if market_pass else ("market must be in a configured session in PAPER mode"
-                                      if mode is ScanMode.PAPER
-                                      else "market session is unknown"),
+            ("calendar session unverified; observation only, execution remains blocked"
+             if session_status is MarketSessionStatus.UNKNOWN and mode is ScanMode.RESEARCH
+             else None if market_pass else
+             "market must be in a configured session in PAPER mode"),
             session_status.value,
-            "OPEN,PRE_OPEN,POST_CLOSE" if mode is ScanMode.PAPER else "known",
+            "OPEN,PRE_OPEN,POST_CLOSE" if mode is ScanMode.PAPER else
+            "known or explicitly labeled observation-only",
         ))
         if any(not item.passed for item in filters[:4]) or not market_pass:
             return self._candidate(

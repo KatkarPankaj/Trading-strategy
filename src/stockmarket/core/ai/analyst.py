@@ -175,6 +175,12 @@ class AIAnalyst:
     def provider_name(self) -> str:
         return self._provider.name
 
+    def health_check(self) -> tuple[bool, str]:
+        check = getattr(self._provider, "health_check", None)
+        if callable(check):
+            return check()
+        return True, "AI provider configured"
+
     def analyze(self, task: str, text: str, *, context: Mapping[str, Any] | None = None) -> AIResult:
         return self._analyze(task, text, context=context)
 

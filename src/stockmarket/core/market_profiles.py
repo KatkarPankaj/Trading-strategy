@@ -101,15 +101,6 @@ class MarketProfileService:
         profile = MarketProfile(definition, self.sessions.get(code))
         local = timestamp.astimezone(ZoneInfo(definition.timezone))
         day = local.date()
-        covered = definition.is_covered(day)
-        if not covered:
-            status, session = "UNSUPPORTED_CALENDAR", "UNSUPPORTED_CALENDAR"
-        elif day in definition.calendar.holidays:
-            status, session = "HOLIDAY", "CLOSED"
-        else:
-            phase = definition.phase(timestamp)
-            session = phase.value
-            status = "OPEN" if phase is SessionPhase.REGULAR else session
         universes = []
         for universe in self.scanner.list_universes():
             # A selected country must never expand to a cross-country universe.
@@ -126,6 +117,37 @@ class MarketProfileService:
             (item["universe_id"] for item in universes
              if item["universe_id"] == f"{code}_LIQUID_DEVELOPMENT"),
             universes[0]["universe_id"] if universes else None)
+        preferred_instruments = (
+            self.scanner.get_universe(preferred)[1] if preferred is not None else ())
+        relevant_mics = sorted({item.exchange for item in preferred_instruments})
+        if not relevant_mics:
+            relevant_mics = list(definition.mics)
+        venue_statuses = {}
+        for mic in relevant_mics:
+            calendar = definition.calendar_for(mic)
+            venue_covered = definition.is_exchange_covered(day, mic)
+            phase = definition.phase(timestamp, mic) if venue_covered else None
+            venue_statuses[mic] = {
+                "calendar_covered": venue_covered,
+                "phase": phase.value if phase else "UNSUPPORTED_CALENDAR",
+                "calendar_years": sorted(calendar.covered_years)
+                if calendar.covered_years is not None else None,
+                "review_required": calendar.review_required,
+                "status": ("UNSUPPORTED_CALENDAR" if not venue_covered else
+                           "OPEN" if phase is SessionPhase.REGULAR else
+                           "HOLIDAY" if not calendar.is_trading_day(day) else phase.value),
+            }
+        covered = bool(venue_statuses) and all(
+            item["calendar_covered"] for item in venue_statuses.values())
+        if not covered:
+            status, session = "UNSUPPORTED_CALENDAR", "UNSUPPORTED_CALENDAR"
+        elif any(item["phase"] == "REGULAR" for item in venue_statuses.values()):
+            status, session = "OPEN", "REGULAR"
+        elif all(item["status"] == "HOLIDAY" for item in venue_statuses.values()):
+            status, session = "HOLIDAY", "CLOSED"
+        else:
+            session = next(iter(venue_statuses.values()))["phase"]
+            status = session
         supported = []
         for name, strategy in self.strategies.items():
             metadata = getattr(strategy, "metadata", None)
@@ -141,8 +163,9 @@ class MarketProfileService:
             "as_of": timestamp.astimezone(timezone.utc).isoformat(),
             "local_timestamp": local.isoformat(),
             "status": status, "session": session, "calendar_covered": covered,
-            "calendar_years": sorted(definition.calendar.covered_years)
-            if definition.calendar.covered_years is not None else None,
+            "venue_statuses": venue_statuses,
+            "calendar_years": sorted({year for mic in relevant_mics
+                                       for year in (definition.calendar_for(mic).covered_years or ())}),
             "regular_open": definition.calendar.open_time.isoformat(),
             "regular_close": definition.calendar.close_time_on(day).isoformat(),
             "research_session": {
@@ -156,7 +179,7 @@ class MarketProfileService:
             "data_provider": self.data_provider, "research_only": True,
             "limitations": [
                 message for condition, message in (
-                    (not covered, "UNSUPPORTED_CALENDAR: no calendar coverage for the exchange-local year"),
+                    (not covered, "UNSUPPORTED_CALENDAR: no reviewed calendar coverage for every venue in the preferred universe"),
                     (not any(item["instrument_count"] for item in universes),
                      "EMPTY_MARKET_UNIVERSE: import verified instrument metadata for this market"),
                     (session_config is None, "RESEARCH_SESSION_NOT_CONFIGURED"),

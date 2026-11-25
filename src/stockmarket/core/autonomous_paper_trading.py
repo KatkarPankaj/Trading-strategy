@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
 from uuid import NAMESPACE_URL, uuid4, uuid5
+from zoneinfo import ZoneInfo
 
 from .adaptive_discovery import (
     AdaptiveDiscoverySettings, plan_rotation, protected_instruments, record_added)
@@ -73,6 +75,132 @@ class AutonomousPaperTradingService:
         self.heartbeat_interval = heartbeat_interval
         self._active_lock = threading.RLock()
         self._active: set[str] = set()
+        self.session_shortlists = False
+        self.entry_permission: Callable[[], str | None] | None = None
+        self.operational_status: Callable[[], Mapping[str, Any]] | None = None
+        self._research_lock = threading.Lock()
+
+    def research_session(
+        self, universe_id: str, market: str, *, evaluation_key: str,
+        evaluate_strategies: bool = True,
+    ) -> dict[str, Any]:
+        """Schedule existing research/signals without risk proposals, orders or position mutations."""
+        with self._research_lock:
+            run = self.research.session_run(
+                universe_id, market, validated_selection=not self.exploratory)
+            entry_evidence_fresh = (
+                self._now() - datetime.fromisoformat(run["as_of"])
+                <= self.signals.settings.max_opportunity_age)
+            if not evaluate_strategies and entry_evidence_fresh and any(
+                    item.get("stage") == "STRATEGY_SELECTED" for item in run.get("candidates", [])):
+                return run
+            payload = dict(run["payload"])
+            prior = payload.get("session_evaluation") or {}
+            history = dict(payload.get("session_evaluations") or {})
+            if prior.get("cycle_id") == evaluation_key or evaluation_key in history:
+                return run
+            shortlist = payload.get("shortlist") or {}
+            blockers = self.entry_permission() if self.entry_permission is not None else "ENTRY_PERMISSION_UNCONFIGURED"
+            evaluation: dict[str, Any] = {
+                "cycle_id": evaluation_key, "market": market,
+                "session": (payload.get("request", {}).get("session_shortlist") or {}).get("session"),
+                "timestamp": self._now().isoformat(), "research_only": True,
+                "status": shortlist.get("status", "RESEARCH_FAILED"),
+                "research_failure": payload.get("failure") or shortlist.get("reason"),
+                "entry_blocker": blockers, "operational_readiness": (
+                    dict(self.operational_status()) if self.operational_status is not None else {}),
+                "candidates": [], "execution": "NOT_SUBMITTED", "risk_status": "NOT_EVALUATED",
+            }
+            # Persist the bucket claim before any I/O. Restart never silently repeats uncertain work.
+            payload["session_evaluation"] = {**evaluation, "status": "RUNNING"}
+            history[evaluation_key] = dict(payload["session_evaluation"])
+            payload["session_evaluations"] = history
+            self.research.repository.update_run(
+                run["run_id"], status=run["status"], stage=run["stage"],
+                now=self._now(), payload=payload)
+            by_id = {item["instrument_id"]: item for item in run.get("candidates", [])}
+            for ranked in shortlist.get("candidates", []):
+                iid = ranked["instrument_id"]
+                candidate = by_id.get(iid) or {}
+                assessment = (candidate.get("opportunity") or {}).get("assessment") or {}
+                row: dict[str, Any] = {
+                    **ranked, "strategy": assessment.get("recommended_strategy"),
+                    "strategy_signal": None, "strategy_direction": None,
+                    "strategy_entry_criteria_met": False, "accepted": False,
+                    "price": None, "data_timestamp": None,
+                    "execution": "NOT_SUBMITTED", "risk_status": "NOT_EVALUATED",
+                    "paper_entry_eligible": False, "entry_blocker": blockers,
+                }
+                if candidate.get("stage") not in {"STRATEGY_SELECTED", "SIGNAL_GENERATED"}:
+                    row.update(
+                        status=assessment["status"] if assessment.get("status") in {"AI_INVALID", "AI_UNAVAILABLE"}
+                        else "RESEARCH_FAILED" if candidate.get("stage") == "FAILED"
+                        else "STRATEGY_REJECTED",
+                        reason=candidate.get("error") or assessment.get("error")
+                        or assessment.get("strategy_reason") or "NO_REGISTERED_STRATEGY_SELECTED")
+                else:
+                    try:
+                        result = self.signals.generate(
+                            run["run_id"], iid, evaluation_as_of=self._now(), research_only=True)
+                    except Exception as exc:
+                        logging.getLogger(__name__).exception(
+                            "session strategy study failed",
+                            extra={"run_id": run["run_id"], "instrument_id": iid})
+                        row.update(status="RESEARCH_FAILED", reason=f"{type(exc).__name__}: {exc}")
+                        evaluation["status"] = "RESEARCH_FAILED"
+                        evaluation["candidates"].append(row)
+                        continue
+                    signal = result.get("signal") or {}
+                    if not isinstance(signal, Mapping):
+                        signal = json.loads(to_json(signal))
+                    provenance = result.get("provenance") or {}
+                    side = signal.get("side")
+                    actionable = (result.get("status") == "SIGNAL_GENERATED"
+                                  and signal.get("intent") in {"BUY", "SHORT_SELL"})
+                    aligned = (ranked["directional_bias"], side) in {
+                        ("BULLISH", "BUY"), ("BEARISH", "SELL")}
+                    if not actionable:
+                        reason = (result.get("reason") or "; ".join(signal.get("reasons") or [])
+                                  or "NO_ACTIONABLE_STRATEGY_SIGNAL")
+                    elif not aligned:
+                        reason = "AI_BIAS_AND_STRATEGY_DIRECTION_MISMATCH"
+                    elif not result.get("opportunity_entry_ready"):
+                        reason = "OPPORTUNITY_STALE_RESEARCH_ONLY"
+                    else:
+                        reason = blockers or "RESEARCH_ONLY_REQUIRES_FRESH_ENTRY_REVALIDATION"
+                    row.update(
+                        strategy=result.get("strategy") or provenance.get("strategy") or row["strategy"],
+                        strategy_signal=result, strategy_direction=side,
+                        generation_id=result.get("generation_id"),
+                        strategy_entry_criteria_met=actionable,
+                        accepted=actionable and aligned,
+                        price=provenance.get("evaluation_price"),
+                        data_timestamp=provenance.get("data_timestamp"),
+                        data_freshness="VALIDATED" if result.get("status") == "SIGNAL_GENERATED"
+                        else "NOT_VALIDATED",
+                        opportunity_entry_ready=result.get("opportunity_entry_ready", False),
+                        status=("STRATEGY_REJECTED" if result.get("status") != "SIGNAL_GENERATED"
+                                else "NO_STRATEGY_SIGNAL" if not actionable
+                                else "STRATEGY_REJECTED" if not aligned else "ENTRY_BLOCKED"),
+                        reason=reason)
+                    if reason in {"MARKET_DATA_PROVIDER_FAILED", "STRATEGY_EVALUATION_FAILED"}:
+                        row["status"] = "RESEARCH_FAILED"
+                    elif result.get("status") != "SIGNAL_GENERATED" and reason.startswith((
+                            "MARKET_", "COMPLETED_MARKET_DATA", "UNKNOWN_CALENDAR")):
+                        row["status"] = "ENTRY_BLOCKED"
+                evaluation["candidates"].append(row)
+            payload["session_evaluation"] = evaluation
+            history[evaluation_key] = {
+                **evaluation, "candidates": [
+                    {key: value for key, value in item.items() if key != "strategy_signal"}
+                    for item in evaluation["candidates"]]}
+            self.research.repository.update_run(
+                run["run_id"], status=run["status"], stage=run["stage"],
+                now=self._now(), payload=payload)
+            saved = self.research.get_run(run["run_id"])
+            if saved is None:
+                raise AutonomousPaperCycleError("session research disappeared after evaluation")
+            return saved
 
     def run(
         self,
@@ -234,6 +362,19 @@ class AutonomousPaperTradingService:
                 raise AutonomousPaperCycleError("paper cycle disappeared")
             payload = dict(run["payload"])
             request = payload["request"]
+            if self.session_shortlists:
+                definition, _ = self.research.scanner.get_universe(request["universe_id"])
+                if len(definition.markets) != 1:
+                    raise AutonomousPaperCycleError("session recovery requires a single-market universe")
+                zone = ZoneInfo(self.research.markets.get(definition.markets[0]).timezone)
+                if datetime.fromisoformat(request["as_of"]).astimezone(zone).date() \
+                        != self._now().astimezone(zone).date():
+                    payload["recovery_disposition"] = {
+                        "reason": "RESEARCH_SESSION_EXPIRED", "at": self._now().isoformat(),
+                        "entries_retried": False}
+                    return self._finish(
+                        run_id, payload, "FAILED",
+                        "RECOVERY_OBSOLETE" if recovering else "SESSION_EXPIRED", owner_token)
             if recovering and run["stage"] == "MONITORING_FAILED" \
                     and payload.get("research_run_id") is None \
                     and not self.repository.candidates(run_id):
@@ -281,16 +422,24 @@ class AutonomousPaperTradingService:
                     "EXPLORATORY_UNVALIDATED" if self.exploratory else "VALIDATED_AUTOMATIC")
             deprioritized = tuple((payload.get("discovery") or {}).get("deprioritized") or ())
             try:
-                research_result = self.research.run(
-                    request["universe_id"],
-                    idempotency_key="paper-" + hashlib.sha256(
-                        request["idempotency_key"].encode()).hexdigest(),
-                    mode=TradingMode.PAPER.value,
-                    as_of=datetime.fromisoformat(request["as_of"]),
-                    top_n=request["top_n"],
-                    validated_selection=payload["selection_scope"] != "EXPLORATORY_UNVALIDATED",
-                    **({"deprioritized": deprioritized} if deprioritized else {}),
-                )
+                if self.session_shortlists:
+                    definition, _ = self.research.scanner.get_universe(request["universe_id"])
+                    if len(definition.markets) != 1:
+                        raise AutonomousPaperCycleError("session shortlist requires a single-market universe")
+                    research_result = self.research.session_run(
+                        request["universe_id"], definition.markets[0],
+                        validated_selection=not self.exploratory)
+                else:
+                    research_result = self.research.run(
+                        request["universe_id"],
+                        idempotency_key="paper-" + hashlib.sha256(
+                            request["idempotency_key"].encode()).hexdigest(),
+                        mode=TradingMode.PAPER.value,
+                        as_of=datetime.fromisoformat(request["as_of"]),
+                        top_n=request["top_n"],
+                        validated_selection=payload["selection_scope"] != "EXPLORATORY_UNVALIDATED",
+                        **({"deprioritized": deprioritized} if deprioritized else {}),
+                    )
             except IdempotencyConflict as exc:
                 if not recovering:
                     raise
@@ -313,6 +462,7 @@ class AutonomousPaperTradingService:
                 candidate for candidate in research_result.get("candidates", [])
                 if candidate.get("stage") == "STRATEGY_SELECTED"
             ]
+            selected.sort(key=lambda item: (item.get("ai_shortlist") or {}).get("rank", 1000000))
             if request["top_n"] is not None:
                 selected = selected[:request["top_n"]]
             selected_ids = {str(item["instrument_id"]) for item in selected}
@@ -440,6 +590,7 @@ class AutonomousPaperTradingService:
             "instrument_id": candidate_id,
             "signal": signal_result,
             "execution": "PAPER",
+            "ai_shortlist": research_candidate.get("ai_shortlist"),
         }
         if signal_result.get("status") != "SIGNAL_GENERATED":
             outcome["status"] = "SIGNAL_REJECTED"
@@ -447,6 +598,11 @@ class AutonomousPaperTradingService:
                 "reason", "signal generation rejected")
             return outcome
 
+        if self.entry_permission is not None:
+            blocked = self.entry_permission()
+            if blocked:
+                outcome.update(status="ENTRY_BLOCKED", error=blocked, execution="NOT_SUBMITTED")
+                return outcome
         self._save_candidate(
             run_id, candidate_id, status="IN_PROGRESS",
             payload={**outcome, "stage": "RISK_EVALUATION"})

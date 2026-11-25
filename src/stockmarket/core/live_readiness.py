@@ -26,8 +26,9 @@ _NTP_EPOCH_OFFSET = 2208988800
 @dataclass(frozen=True, slots=True)
 class ReadinessPolicy:
     max_clock_offset_seconds: float = 1.0
-    min_paper_filled_orders: int = 20
-    min_paper_days: int = 5
+    min_paper_closed_trades: int = 30
+    min_paper_trading_days: int = 30
+    min_paper_calendar_days: int = 60
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,11 +199,36 @@ class LiveReadinessChecker:
         return ok, "kill switch available" if ok else "no kill switch is configured"
 
     def _paper_test(self) -> tuple[bool, str]:
-        stats = self._store.execution_records.paper_test_stats()
-        ok = (stats["filled_orders"] >= self._policy.min_paper_filled_orders
-              and stats["trading_days"] >= self._policy.min_paper_days)
-        return ok, (f"{stats['filled_orders']} filled paper orders over {stats['trading_days']} day(s); "
-                    f"need {self._policy.min_paper_filled_orders} over {self._policy.min_paper_days}")
+        # Count completed, fully attributed round trips for the configured live
+        # strategies. Entry/exit order fills alone do not prove a trade completed.
+        outcomes = self._store.paper_outcomes.available(self._clock())
+        by_strategy = {
+            name: [row for row in outcomes
+                   if row.get("attribution_status") == "COMPLETE"
+                   and (row.get("attribution") or {}).get("strategy_id") == name]
+            for name in self._strategies
+        }
+        summaries = []
+        passes = bool(by_strategy)
+        for name, matched in by_strategy.items():
+            closed_dates = {datetime.fromisoformat(row["closed_at"]).date() for row in matched}
+            if matched:
+                opened = min(datetime.fromisoformat(row["opened_at"]) for row in matched)
+                closed = max(datetime.fromisoformat(row["closed_at"]) for row in matched)
+                span_days = (closed.date() - opened.date()).days
+            else:
+                span_days = 0
+            strategy_ok = (len(matched) >= self._policy.min_paper_closed_trades
+                           and len(closed_dates) >= self._policy.min_paper_trading_days
+                           and span_days >= self._policy.min_paper_calendar_days)
+            passes = passes and strategy_ok
+            summaries.append(f"{name}: {len(matched)} completed trades / "
+                             f"{len(closed_dates)} trading days / {span_days} calendar days")
+        detail = ("; ".join(summaries) if summaries else "no live strategies configured")
+        detail += (f"; each needs {self._policy.min_paper_closed_trades} completed trades, "
+                   f"{self._policy.min_paper_trading_days} trading days, and "
+                   f"{self._policy.min_paper_calendar_days} calendar days")
+        return passes, detail
 
     def _configuration(self) -> tuple[bool, str]:
         s, ex = self._s, self._s.execution

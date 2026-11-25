@@ -18,10 +18,14 @@
 paper** trading when all independent gates permit it. Starting services does not
 override a pause, failed recovery, stale data or risk rejection. A `PARTIAL`
 recovery keeps new entries blocked and requires investigation, not bypassing.
-The task currently uses OpenAI, not Ollama. The dashboard can connect to separate
-US and India API endpoints; its **Market API context** selector selects an API
-endpoint, not the Market Watch market. India remains personal research only and
-cannot execute paper orders.
+The paper tasks use the local Ollama model configured by `AI_BASE_URL` and
+`AI_MODEL` (currently `qwen3:8b`); there is no cloud fallback. API tasks check
+that Ollama exposes the configured model before startup, and the trading loop
+blocks entries when inference is unhealthy. The dashboard can connect to
+separate US and India API endpoints; its **Market API context** selector picks
+an API endpoint, not the Market Watch market. India remains personal research
+only and cannot execute paper orders with the current task and readiness
+configuration.
 
 See [the complete startup procedure](#windows-start-the-current-us-paper-trading-dashboard)
 for credential checks, port checks, database precautions and API health commands.
@@ -36,6 +40,17 @@ This uses the separate `outputs/paper_india.db`; it does not enable India
 orders. India execution continues to require reviewed exchange calendars and
 validated provider and instrument-mapping evidence. The two workers must remain
 on distinct API endpoints and databases.
+
+An open market does not by itself start a worker or authorize an entry. The US
+worker builds a session shortlist of up to 25 names, while each 30-minute paper
+cycle is capped at eight candidates, one open position and two entries per day.
+New entries are STOP orders at the strategy trigger price and wait for a fresh
+quote to cross it; triggered orders can slip past the trigger. Unfilled entries
+are cancelled before the end-of-day flatten. The loop can remain idle when no candidate passes its
+strategy, data, AI, quota, session, and risk gates. Check `/paper/loop` and its
+`entry_pause_reason`, `/paper/diagnostics`, and `/health` before interpreting an
+empty order list. The India task is explicitly `PERSONAL_RESEARCH=true`; it does
+not schedule an automatic paper loop.
 
 The API-backed dashboard includes a dedicated **Market Watch** workspace for
 US/India canonical-instrument search, a persisted shared watchlist and explicit,
@@ -310,49 +325,44 @@ Troubleshooting:
 | `pending migrations [...]` | Stop startup attempts and obtain approval for backup/verification/migration; preserve existing cash and history. |
 | `RESEARCH_SESSIONS` missing/invalid | Launch the complete VS Code task, including `options.env`, not a copied partial command. |
 | `news_max_items must be an integer between 1 and 20` | Set `CANDIDATE_RESEARCH_SETTINGS.news_max_items` within 1–20; the US task uses five recent news items per candidate to fit its AI request budget. This is not the researched-stock count. |
+| `No Python at ...` when a task starts | Check that `.venv/pyvenv.cfg` points to an existing Python 3.11 installation and that VS Code selected `.venv\Scripts\python.exe`. Restricted automation shells may not be allowed to execute the base interpreter; use the normal VS Code task terminal or restore that access before restarting a worker. |
 | `AI_INVALID`: snapshot context exceeds the configured AI input limit | Review the reported character count and limit. Keep the US task's five-item news budget with `AI_MAX_INPUT_CHARS=16000`; oversized contexts remain rejected, not truncated. Restart requires separate controlled approval; do not activate the staged universe to fix this. |
 | Python interpreter placeholder or module not found | Select the correct interpreter; verify dependencies in that environment. |
 | Address/worker ownership already in use | Inspect the existing PID and reuse the service; do not start a second worker or kill an unknown process. |
 | `PARTIAL`, `EXITS_ONLY`, active kill switch or stale feed | Read the exact diagnostics and resolve the cause; do not bypass the gate to obtain trades. |
 
-The current US task opts into a 10-minute automatic cycle and
+The current US learning task opts into a 30-minute automatic cycle and
 `PAPER_EXPLORATORY_AUTO_ENTRIES=true`: exploratory strategies are **not validated
-performance certifications**. This task is not a dashboard-only/read-only launch.
-Risk, quote, session, instrument and paper-execution gates still apply; starting
-the task neither guarantees an order nor overrides persisted safety controls.
-It uses OpenAI `gpt-4.1-mini`, not local Ollama. The earlier Ollama connectivity
-test did not switch the application to `qwen3:8b`. India execution remains a
-separate readiness task.
+performance certifications**. It allows one open position and at most two
+entries per day, with a $5,000 order-notional cap and 0.25% risk per trade.
+This task is not dashboard-only. Risk, quote, session, instrument, AI, quota,
+and paper-execution gates still apply; starting it neither guarantees an order
+nor overrides persisted safety controls. It uses local Ollama `qwen3:8b`, with
+no cloud fallback. India execution remains a separate readiness task.
 
 ### US research universe and daily paper-trade policy
 
-**Conservative existing-account restart:** while expansion capacity is unresolved,
-use **Start existing US paper account (no universe import)**, not **Start US
-Paper Auto-Loop API**. The conservative task opens the same account without
-importing a master file, keeps the ten/day cap and five-position default,
-and applies the five-news-item AI fix. It preserves whatever instruments are
-already persisted; it does not remove instruments or reset cash/history.
-The existing audited entry pause restores on startup; this task itself does
-not create a pause on a fresh/unpaused account. Verify the pause before and
-after maintenance, keep protective monitoring enabled, and never start it
-while port 8000 or the account worker lease is owned.
-
-Use Ctrl+C in the existing US API task terminal and wait for application
-shutdown to finish before launching the conservative task. Review open
-positions/pending orders and continued protection first. Do not terminate an
-unknown process, force-stop protection, resume entries or use the staged task
-as a shortcut. Provider capacity remains a separate prerequisite even for
-the smaller account. A paused loop does not automatically research or open
-new positions; historical analysis and explicitly budgeted advisory research
-are learning workflows, not permission to trade.
+Both US API tasks target the existing `outputs/paper_auto_us.db` account and
+use the same bounded learning profile. The auto-loop task loads the configured
+US paper master; the existing-account task leaves the persisted instrument
+registry unchanged. Both run paper-only with no live broker, local AI, quota
+preflight, 30-minute research cycles, one-position maximum, two trades/day,
+and the same risk limits. Never start another worker while port 8000 or the
+database worker lease is owned. Verify open positions, pending orders, recovery,
+protective monitoring, quota evidence and the persisted entry pause before a
+controlled restart. Do not clear a pause or bypass any gate to obtain trades.
+Provider capacity remains a prerequisite. A paused loop does not automatically
+research or open new positions; an active loop can also legitimately produce
+no order when no candidate passes its gates.
 
 The configured [US paper master](config/instruments_us_paper.json) contains
 30 instruments (28 equities and two ETFs), retaining the original ten.
-The loop's unset `PAPER_AUTO_LOOP_TOP_N` researches the eligible configured
-universe, not a guaranteed number of signals or orders. The US task explicitly
-sets `MAX_TRADES_PER_DAY=50`; the development default remains 10 for other
-launches. The five-simultaneous-position limit and all other risk limits remain
-unchanged. Strategy confirmation alone never authorizes an order.
+Both US launch tasks use the 30-symbol `US_ALL` research universe and cap the
+session shortlist at 25 candidates. The automatic paper execution cycle still
+uses `PAPER_AUTO_LOOP_TOP_N=8`, so at most eight candidates are evaluated for
+execution per 30-minute cycle. Strategy confirmation alone never authorizes an
+order. Runtime capacity checks may block entries when the wider research
+universe exceeds provider headroom.
 
 The 20 added symbols are AVGO, NFLX, COST, ADBE, INTC, CSCO, JPM, BAC, GS, V,
 MA, UNH, JNJ, ABBV, XOM, CVX, CAT, WMT, HD and PG. Their symbols, primary
@@ -370,7 +380,7 @@ running worker. The task defaults to eight Twelve Data requests/minute. Five
 open positions monitored every 30 seconds can require ten quote requests/minute
 before research, pending-order or entry traffic. The separate quote resilience
 lane still shares the underlying provider's quota. A full 30-member scan plus
-candidate-bar research can additionally require 60 bar requests per cycle
+candidate-bar research can additionally require 60 bar requests per session
 before strategy/news/AI and risk evaluation. Neither expanded coverage nor
 50 daily trades is certified at the default provider budget. Verify the actual
 provider plan, total shared-key usage (including India/Market Watch), daily
@@ -381,11 +391,11 @@ for this configuration change.
 
 #### Capacity planning for the staged US expansion
 
-Planning assumptions: a normal 390-minute US session, 39 ten-minute cycles,
-all 30 instruments eligible, one scanner bar read AND one PAPER scanner quote,
-one candidate-research bar read and one deterministic-signal bar read per
-instrument per cycle. This corrects the earlier estimate that omitted PAPER
-scanner quotes. Five
+Current session-shortlist planning assumes a normal 390-minute US session,
+39 ten-minute strategy-observation slots and all 30 instruments eligible.
+Session discovery reads scanner and candidate bars once; the automatic path
+uses `ScanMode.RESEARCH`, **not** PAPER scanner quotes. At most 25 ranked
+candidates receive deterministic strategy observations per slot. Five
 positions held throughout the session require up to 3,900 scheduled monitoring
 quotes at the unchanged 30-second cadence. The adapter uses Twelve Data
 `time_series` for both bars and quotes; its published weight is one credit per
@@ -393,28 +403,25 @@ symbol for this endpoint.
 
 | Workload | Illustrative credits/session |
 | --- | ---: |
-| Scanner bars: 30 x 39 | 1,170 |
-| PAPER scanner quotes: 30 x 39 | 1,170 |
-| Candidate research bars: 30 x 39 | 1,170 |
-| Deterministic signal bars: 30 x 39 | 1,170 |
+| Session scanner bars: 30 | 30 |
+| Session candidate research bars: 30 | 30 |
+| Deterministic signal bars: 25 x 39 | 975 |
 | Protective quotes: 5 x 2/minute x 390 | 3,900 |
 | Cached daily risk-stat bars: 30 symbols | 30 |
 | Entry quote allowance: illustrative two reads x 50 entries | 100 |
-| Planning baseline | 8,710 |
-| Baseline plus 30% headroom | 11,323 |
+| Planning baseline | 5,065 |
+| Baseline plus 30% headroom | 6,585 |
 
-Use **at least 11,323 credits per US session, preferably no daily cap**, as an
-initial budget target, not a proven upper bound. Rejected proposals, repeated
+This supersedes the earlier 11,323-credit per-cycle/PAPER-scanner scenario.
+It is a conservative uncached planning scenario, not a proven upper bound,
+account verification or subscription recommendation. Rejected proposals, repeated
 final validation, pending orders, exits, retries, restarts, manual research,
 Market Watch and shared India usage can add requests. The 50-trade cap does not
 cap rejected attempts or provider traffic. News/Finnhub and AI have separate
 quotas and costs.
 
-The baseline averages about 22.3 credits/minute, but research runs in bursts.
-The earlier procurement scenario targeted **144 credits/minute or more** with verified
-real-time US equity **and ETF** entitlement and permitted application usage.
-This is a procurement/planning target, not a measured safe configuration:
-even 144/minute can be exhausted by clustered research and risk validation.
+Research runs in bursts, so daily averages alone do not establish safe
+real-time US equity/ETF monitoring or application entitlement.
 The new US capacity layer reserves credits for existing positions/pending
 orders before admitting research and shares one REST cache/ledger with Market
 Watch. It forecasts sustained load plus monitoring/entry burst headroom; that
@@ -453,6 +460,30 @@ entitlement was found; `websocket` configuration reports unavailable and blocks
 entries rather than silently pretending to stream. These changes have only
 static validation, have not been loaded into the running worker, and do not
 activate the staged universe or clear the operator pause.
+
+#### Session AI top-25 research (not activated)
+
+The configured market worker reuses the existing scanner, candidate snapshots,
+AI analyst/strategy selector, deterministic signal generator, RiskEngine,
+proposal service and paper execution. It persists one schema-validated AI
+shortlist per market-local session, with ranks/bullish-bearish-neutral bias,
+evidence/source timestamps, model and diagnostic reasons. It ranks only
+eligible configured instruments; it neither pads to 25 nor fetches extra
+symbols to fill the list.
+
+Scheduled research and explicitly non-orderable strategy studies may run
+while entries are paused, subject to the existing data budget. The Signals
+tab and authenticated `/research/session` explain the latest ranks,
+strategy abstentions/rejections, entry blockers and separate actual paper
+cycle/order results. Studies remain labelled `RESEARCH_ONLY` and cannot become
+proposals or orders. A session-old AI shortlist never refreshes executable
+opportunity age: ordinary freshness, strategy, risk, sizing, cash, shortability,
+session and capacity checks remain mandatory.
+
+See the [session research procedure](docs/OPERATIONS.md#session-ai-shortlist-and-research-while-entries-are-paused).
+No tests/provider calls, restart, entry activation, live trading, quota upgrade,
+commit or push were performed for this increment. Runtime behavior remains
+unverified; India historical/personal research readiness is unchanged.
 
 ## Launch legacy research dashboard
 The dashboard can still display:
@@ -540,7 +571,7 @@ platform PAPER service; the execution boundary is documented in
 [docs/EXECUTION_BOUNDARY.md](docs/EXECUTION_BOUNDARY.md).
 
 1. Data and refresh behavior
-- Primary live mode is NSE quote mode (`NSE Quote API (non-Yahoo)`).
+- Historical quote-fetch mode was NSE quote mode (`NSE Quote API (non-Yahoo)`); “live” here meant quote refresh, not live order execution.
 - Auto refresh is enabled from sidebar and defaults to 30 seconds.
 - Refresh should update Top candidates table prices and trigger fields, not only reload page chrome.
 - Top scan can re-run during refresh cycles in NSE mode.

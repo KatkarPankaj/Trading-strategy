@@ -14,7 +14,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from .analyst import AIAnalyst, AIResult
-from .schemas import CandidateAssessmentSchema
+from .schemas import CandidateAssessmentSchema, StockShortlistSchema
 from ..markets import MarketRegistry
 from ..models import Instrument
 from ..strategies.base import Strategy, strategy_parameters_hash
@@ -538,6 +538,112 @@ class CandidateAssessmentService:
         ) if assessment.opportunity_score is not None else None
         return self._persist(self._opportunity(assessment, state, ranking, assessed_at))
 
+    def shortlist(
+        self, snapshot_ids: list[str], *, market: str, session: str,
+    ) -> dict[str, Any]:
+        """One structured ranking of existing snapshots; never fetches additional data."""
+        inputs: list[dict[str, Any]] = []
+        excluded: list[dict[str, str]] = []
+        symbols: set[str] = set()
+        evidence_by_instrument: dict[str, set[str]] = {}
+        manifest: list[dict[str, Any]] = []
+        for snapshot_id in snapshot_ids:
+            row = self.repository.get_snapshot(snapshot_id)
+            if row is None:
+                raise CandidateAssessmentError(f"shortlist snapshot {snapshot_id!r} is missing")
+            try:
+                context = self._context(row, self.strategies)
+            except CandidateAssessmentError as exc:
+                excluded.append({"snapshot_id": snapshot_id, "reason": str(exc)})
+                continue
+            instrument = self.instruments[context.instrument_id]
+            local_day = context.as_of.astimezone(ZoneInfo(instrument.timezone)).date().isoformat()
+            if context.market != market or local_day != session:
+                excluded.append({"snapshot_id": snapshot_id, "reason": "MARKET_OR_SESSION_MISMATCH"})
+                continue
+            if instrument.symbol.upper() in symbols or not instrument.active or not instrument.tradable:
+                excluded.append({"snapshot_id": snapshot_id, "reason": "DUPLICATE_OR_INELIGIBLE_SYMBOL"})
+                continue
+            if self._has_missing_critical_evidence(context):
+                excluded.append({"snapshot_id": snapshot_id, "reason": "CRITICAL_DATA_UNAVAILABLE"})
+                continue
+            symbols.add(instrument.symbol.upper())
+            valid = [item for item in context.evidence if item["quality"] == "VALID"]
+            news = [item for item in valid if item["component"] == "news"]
+            # The shortlist uses an explicitly scoped digest; full evidence remains in the snapshot.
+            digest = [item for item in valid if item["component"] in {"momentum", "regime"}]
+            digest.extend(news[:1])
+            evidence_by_instrument[context.instrument_id] = {str(item["evidence_id"]) for item in digest}
+            manifest.append({
+                "instrument_id": context.instrument_id, "snapshot_id": snapshot_id,
+                "missing_evidence": list(context.missing_evidence),
+                "evidence": [{"id": item["evidence_id"], "source": item["source"],
+                              "at": item["observed_at"]} for item in digest]})
+            inputs.append({
+                "instrument_id": context.instrument_id,
+                "as_of": context.as_of.isoformat(), "scores": dict(context.technical_regime_scores),
+                "missing_components": [
+                    item["name"] for item in context.components if item["status"] != "AVAILABLE"],
+                "evidence": [
+                    {"id": item["evidence_id"], "at": item["observed_at"], "kind": item["component"],
+                     **({"headline_excerpt": str(item["payload"].get("headline", ""))[:160],
+                         "headline_truncated": len(str(item["payload"].get("headline", ""))) > 160}
+                        if item["component"] == "news" else {})}
+                    for item in digest],
+                "news_omitted_from_digest": max(0, len(news) - 1),
+            })
+        record: dict[str, Any] = {
+            "market": market, "session": session, "provider": self.analyst.provider_name,
+            "model": self.model_version, "evaluated_at": self._now().isoformat(),
+            "inputs": inputs, "excluded": excluded, "candidates": [],
+            "snapshot_manifest": manifest,
+            "status": "RESEARCH_COMPLETE", "execution": "NOT_SUBMITTED",
+            "prompt_version": "session-stock-shortlist-v1",
+        }
+        if not inputs:
+            record["reason"] = "NO_ELIGIBLE_CANDIDATES"
+            return record
+        text = json.dumps({"market": market, "session": session, "candidates": inputs},
+                          sort_keys=True, separators=(",", ":"))
+        if len(text) > self.analyst.max_input_chars:
+            # Keep every eligible instrument; explicitly omit news instead of silently padding/shrinking the pool.
+            for item in inputs:
+                retained = [e for e in item["evidence"] if e["kind"] != "news"]
+                item["news_omitted_from_digest"] += len(item["evidence"]) - len(retained)
+                item["evidence"] = retained
+                evidence_by_instrument[item["instrument_id"]] = {e["id"] for e in retained}
+            record["digest_scope"] = "TECHNICAL_REGIME_ONLY_NEWS_OMITTED_FOR_INPUT_BUDGET"
+            text = json.dumps({"market": market, "session": session, "candidates": inputs},
+                              sort_keys=True, separators=(",", ":"))
+        record["input_chars"] = len(text)
+        if len(text) > self.analyst.max_input_chars:
+            record.update(status="AI_INVALID", reason=(
+                f"shortlist digest exceeds AI input limit (chars={len(text)}, "
+                f"limit={self.analyst.max_input_chars}); no candidates were fabricated or truncated"))
+            return record
+        result = self.analyst.analyze("stock_shortlist", text)
+        record.update(prompt_hash=result.prompt_hash, response_hash=result.response_hash,
+                      ai_usage=_usage(result), evaluated_at=self._now().isoformat())
+        output = result.output
+        if not result.ok:
+            status = ("AI_INVALID" if (result.error or "").startswith("SCHEMA_VALIDATION_FAILED")
+                      else "AI_UNAVAILABLE")
+            record.update(status=status, reason=result.error or status)
+            return record
+        if not isinstance(output, StockShortlistSchema):
+            record.update(status="AI_INVALID", reason=result.error or "stock shortlist schema mismatch")
+            return record
+        if not self._result_time_is_valid(result.created_at, self._now()) \
+                or output.market != market or output.session != session \
+                or any(item.instrument_id not in evidence_by_instrument
+                       or not set(item.evidence_ids).issubset(evidence_by_instrument[item.instrument_id])
+                       for item in output.candidates):
+            record.update(status="AI_INVALID", reason="shortlist identity, timestamp or evidence mismatch")
+            return record
+        record["candidates"] = [item.model_dump() for item in output.candidates]
+        record["data_gaps"] = list(output.data_gaps)
+        return record
+
     def get_assessment(self, assessment_id: str) -> dict[str, Any] | None:
         return self.repository.get_assessment(assessment_id)
 
@@ -681,9 +787,11 @@ class CandidateAssessmentService:
                 or payload.get("market") != instrument.market:
             raise CandidateAssessmentError("persisted snapshot instrument metadata mismatch")
         market = self.markets.get(instrument.market)
-        local_as_of = as_of.astimezone(ZoneInfo(market.calendar.timezone))
+        calendar = market.calendar_for(instrument.exchange)
+        local_as_of = as_of.astimezone(ZoneInfo(calendar.timezone))
         session = (
-            market.phase(as_of).value if market.is_covered(local_as_of.date())
+            market.phase(as_of, instrument.exchange).value
+            if market.is_exchange_covered(local_as_of.date(), instrument.exchange)
             else "UNKNOWN_CALENDAR_COVERAGE"
         )
         session_data = {
@@ -691,9 +799,10 @@ class CandidateAssessmentService:
             "market": market.code,
             "timezone": market.timezone,
             "local_date": local_as_of.date().isoformat(),
-            "calendar_covered": market.is_covered(local_as_of.date()),
-            "regular_open": market.calendar.open_time.isoformat(),
-            "regular_close": market.calendar.close_time_on(
+            "exchange": instrument.exchange,
+            "calendar_covered": market.is_exchange_covered(local_as_of.date(), instrument.exchange),
+            "regular_open": calendar.open_time.isoformat(),
+            "regular_close": calendar.close_time_on(
                 local_as_of.date()).isoformat(),
             "pre_market_open": (
                 market.pre_market_open.isoformat()

@@ -1,8 +1,11 @@
 # Personal research: recommendations, not execution
 
-The workflow is instrument master -> market data -> registered deterministic
-strategy -> existing candidate research -> optional existing AI assessment ->
-deterministic opportunity ranking -> BUY / SHORT / AVOID -> human decision.
+The workflow is instrument master -> market data -> candidate evidence -> AI
+shortlist -> registered deterministic strategy on shortlisted names -> AI/strategy
+alignment -> BUY / SHORT / AVOID -> human decision. Scans accept a maximum of 25
+candidate names. Research-only instruments may be scanned to collect evidence,
+but an instrument marked untradable cannot receive a BUY/SHORT recommendation
+for paper execution. Scanner and proposal execution gates remain authoritative.
 No profitability or production-readiness claim is made.
 
 ## Why the registry was empty
@@ -42,9 +45,10 @@ Restart the API after importing metadata so in-memory service maps are refreshed
 
 US and India are supplied as development universes. Germany remains an existing
 market definition and can use a supplied master. US and Xetra have 2026 calendar
-data; India has no covered holiday years. India scans currently reject candidates
-with an explicit unsupported-calendar diagnostic. Session configuration is not
-holiday-calendar coverage and does not bypass this rejection.
+data; India has no reviewed calendar coverage. India research scans may collect
+historical observations with an explicit unknown-session diagnostic. They do not
+pass session-dependent strategy evaluation or paper-order readiness. Session
+configuration is not holiday-calendar coverage and does not bypass this gate.
 
 ## Select a country in the dashboard
 
@@ -164,6 +168,28 @@ Alternatively, run the scanner alone with authenticated `POST /scanner/scan`
 and body `{"universe_id":"IN_ALL","mode":"RESEARCH","top_n":5}`.
 Its rejection records remain accessible through the existing scanner routes.
 
+India personal research is manual. It does not schedule scans and it never submits
+orders. On the current day, **Daily journal → Run India research now** creates a
+persisted research run using the registered India universe, then includes its
+record in the journal. The run also persists rejected-candidate diagnostics,
+including missing feed data or unsupported calendar coverage. A blank journal
+for a past date cannot be reconstructed retroactively; only runs and events that
+were actually persisted at the time can appear there. This action does not enable
+paper trading or change the India execution readiness gates.
+
+Research status distinguishes a failed scanner/API operation from a successful
+scan that found no eligible instruments (`NO_ELIGIBLE_CANDIDATES`) or no aligned
+strategy setup (`NO_ACTIONABLE_SETUP`). These are completed abstentions, not
+model failures. The AI shortlists up to 25 evidence-backed names first;
+deterministic strategy and AI alignment checks then run on that shortlist. If a
+complete batch produces no actionable setup, personal research tries one
+additional batch from previously unseen members of the same registered
+universe (at most two batches per run). It stops on an actionable setup, an
+empty batch, incomplete scan/provider failure, or an unavailable AI shortlist.
+The Daily journal shows the batches attempted. This bounded rotation cannot
+invent provider symbols or bypass an uncovered exchange calendar, stale/missing
+bars, nontradable paper-order metadata, strategy checks, or final risk approval.
+
 `GET /markets/status?selected_market=AUTO|IN|US|DE` returns selected/resolved
 market, exchange/MICs, currency, timezone, session/status, local/as-of timestamps,
 calendar coverage, all profile labels, research policy, strategy/universe choices,
@@ -279,8 +305,10 @@ Yahoo needs no key but is unofficial and frequently returns `Too Many Requests`.
 `DATA_PROVIDER=twelvedata` is a research-only provider that requests bars by
 symbol plus MIC (`XNYS`, `XNAS`, `ARCX`, `XNSE`, `XBOM`, `XETR`) in UTC. Save the key
 on one line in the gitignored `secrets\twelvedata_api_key.txt`. The VS Code task
-**Start Personal Research API** explicitly uses Twelve Data for India and fails
-at startup if that key file is missing; it no longer silently falls back to Yahoo.
+**Start Personal Research API** uses Yahoo for India by default, avoiding a
+Twelve Data key and plan dependency. To try Twelve Data instead, set both
+`DATA_PROVIDER` and `DATA_PROVIDER_IN` to `twelvedata` in that task and provide
+the India credential and quota preflight settings.
 The adapter paces requests client-side (`TWELVEDATA_REQUESTS_PER_MINUTE`,
 default 8, roughly the free-tier limit) and maps HTTP/JSON errors to
 `RATE_LIMITED`/`UNAVAILABLE` without exposing the key. Which exchanges and
@@ -293,8 +321,9 @@ NASDAQ (`XNAS`) is requested with `exchange=NASDAQ`, because Twelve Data rejects
 `XNGS`/`XNMS`/`XNCM`. Verified on 2026-10-12 with a free (Basic) key: US symbols
 (NASDAQ, NYSE, NYSE Arca) return bars. Xetra and NSE symbols return "available
 starting with the Grow or Venture plan", so on a free key the DE and IN
-universes show MISSING/UNAVAILABLE and produce no recommendations. Use a paid
-plan or the Yahoo provider (no key, rate-limited) for those markets.
+universes show MISSING/UNAVAILABLE and produce no recommendations. For India
+research, the default VS Code task now uses Yahoo (no key, rate-limited).
+Yahoo remains unofficial and is not approved as a paper execution feed.
 
 ## Local NSE historical CSV replay
 
@@ -347,9 +376,10 @@ authoritative Xetra master.
   inserted/preserved counts and `empty_reason`. Configure a master, check enabled
   markets and restart API. The UI has no hard-coded stock list.
 - Registered but no candidates: inspect persisted scanner diagnostics for
-  inactive/untradable metadata, unsupported calendar, stale/missing/invalid
-  bars, provider errors or insufficient history. Registry count is not a count
-  of eligible trade setups.
+  inactive/untradable metadata, unknown calendar session, stale/missing/invalid
+  bars, provider errors or insufficient history. Research can collect and label
+  observations with unknown calendar coverage; paper scans and session-dependent
+  strategy evaluation remain blocked. Registry count is not eligible trade setups.
 - Data diagnostics distinguish AVAILABLE, STALE, MISSING, INVALID and
   UNSUPPORTED, with latest bar/quote timestamps, currency, session and quality.
 - Mock has no startup price fixtures: MISSING is expected. Yahoo network,
