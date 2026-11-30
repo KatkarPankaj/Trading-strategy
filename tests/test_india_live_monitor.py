@@ -10,6 +10,7 @@ class _Ledger:
         self.paused = False
         self.health = None
         self.events = []
+        self.open_episodes = []
 
     def control(self):
         return {"entries_paused": self.paused}
@@ -19,7 +20,7 @@ class _Ledger:
         return {"entries_paused": True}
 
     def episodes(self, *, status=None):
-        return []
+        return self.open_episodes
 
     def orders(self, *, limit=1000):
         return []
@@ -59,7 +60,8 @@ class _Executor:
         self.failure = failure
         self.calls = []
 
-    def monitor_once(self, *, refresh_entries=True, full_reconciliation=True):
+    def monitor_once(self, *, refresh_entries=True, full_reconciliation=True, **options):
+        self.options = options
         self.calls.append((refresh_entries, full_reconciliation))
         if self.failure:
             raise self.failure
@@ -107,3 +109,27 @@ def test_monitor_failure_latches_entries_paused_without_retrying_orders():
     assert executor.ledger.paused is True
     assert executor.ledger.health["status"] == "FAILED"
     assert executor.calls == [(True, True)]
+
+
+def test_nonessential_exhaustion_runs_managed_protection_and_pauses_entries():
+    executor = _Executor(remaining=0)
+    executor.ledger.open_episodes = [{"episode_id": "managed"}]
+    monitor = IndiaLiveMonitor(executor)
+    result = monitor.run_once()
+    assert executor.calls == [(True, False)]
+    assert executor.options == {"protection_only": True, "protection_rest": True}
+    assert executor.ledger.paused
+    assert "KITE_NONESSENTIAL_ENTRY_BUDGET_EXHAUSTED" in result["error"]
+
+
+def test_total_exhaustion_records_protection_emergency():
+    executor = _Executor(remaining=0)
+    executor.ledger.open_episodes = [{"episode_id": "managed"}]
+    executor.broker.request_budget_status = lambda: {
+        "remaining_nonessential_budget": 0, "remaining_application_budget": 0}
+    monitor = IndiaLiveMonitor(executor)
+    result = monitor.run_once()
+    assert not executor.calls
+    assert executor.ledger.paused
+    assert "KITE_PROTECTION_TOTAL_CAPACITY_EXHAUSTED" in result["error"]
+    assert executor.ledger.events[0]["action"] == "PROTECTION_CAPACITY_EMERGENCY"

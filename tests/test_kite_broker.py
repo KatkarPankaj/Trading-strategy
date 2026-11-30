@@ -342,3 +342,220 @@ def test_reviewed_cutoff_rejects_unverified_date_and_cas_order(tmp_path):
     when[0] += timedelta(days=1)
     assert broker.instrument_market_status("XNSE:OTHER").session == "CONTINUOUS_CUTOFF_UNVERIFIED"
     assert fake.submissions == 0
+
+
+def test_real_budget_admission_reserves_owned_history_cancel_and_fills():
+    from stockmarket.core.data.kite_usage import (
+        KiteBudgetExceeded, KiteUsageController, KiteUsagePolicy,
+    )
+    from stockmarket.core.persistence.database import SQLiteDatabase
+    from stockmarket.core.persistence.migrations import migrate
+    from stockmarket.core.persistence.repositories import Store
+
+    db = SQLiteDatabase()
+    try:
+        migrate(db)
+        usage = KiteUsageController(Store(db).kite_usage,
+            KiteUsagePolicy(tracked_request_budget=10, reserve_percent=50), clock=lambda: NOW)
+
+        class BudgetedKite(FakeKite):
+            def api_request_json(self, *, method, endpoint, category, purpose,
+                                 query=None, form=None, essential=False):
+                ticket = usage.begin_request(method=method, endpoint=endpoint,
+                    category=category, purpose=purpose, essential=essential)
+                value = super().api_request_json(method=method, endpoint=endpoint,
+                    category=category, purpose=purpose, query=query, form=form, essential=essential)
+                usage.record_response(ticket, 200)
+                return value
+
+        adapter, fake = make_adapter(BudgetedKite())
+        fake.orders = [{"order_id": "700", "tag": "owned-tag", "status": "OPEN",
+                        "quantity": 2, "filled_quantity": 0, "average_price": 0}]
+        for _ in range(4):
+            adapter.account()
+        assert usage.snapshot()["remaining_nonessential_budget"] == 0
+        with pytest.raises(KiteBudgetExceeded, match="KITE_NONESSENTIAL_HARD_STOP"):
+            adapter.submit_order(make_order())
+        with adapter.managed_protection(lambda: ({"700"}, {"NSE:SYNTH"}, False)):
+            with pytest.raises(KiteReconciliationError, match="NOT_OWNED"):
+                adapter.cancel_order("999")
+            assert adapter.authoritative_order_status("700").status is OrderStatus.ACCEPTED
+            adapter.cancel_order("700")
+            assert not adapter.trades()
+        assert fake.calls[-3:] == [
+            ("GET", "/orders/700", "protection"),
+            ("DELETE", "/orders/regular/700", "protection"),
+            ("GET", "/trades", "protection"),
+        ]
+        with pytest.raises(KiteBudgetExceeded, match="KITE_NONESSENTIAL_HARD_STOP"):
+            adapter.quote("XNSE:SYNTH")
+        assert usage.snapshot()["remaining_application_budget"] == 2
+        fake.holdings_rows = [{"exchange": "NSE", "tradingsymbol": "SYNTH",
+                               "quantity": 1, "average_price": 100.0}]
+        with adapter.managed_protection(lambda: ({"700"}, {"NSE:SYNTH"}, False)):
+            with pytest.raises(KiteReconciliationError, match="HOLDINGS_OWNERSHIP_AMBIGUOUS"):
+                adapter.managed_sellable_quantity("XNSE:SYNTH", 2)
+        assert not fake.submissions
+        assert usage.snapshot()["remaining_application_budget"] == 0
+    finally:
+        db.close()
+
+
+def test_provisional_budget_loaded_nse_adapter_replay():
+    """Count real budget admissions for a deterministic broker-level workload."""
+    from collections import Counter
+    from dataclasses import replace
+    import json
+    import struct
+
+    from stockmarket.core.data.kite_stream import KiteStreamingClient
+    from stockmarket.core.data.kite_usage import KiteUsageController, KiteUsagePolicy
+    from stockmarket.core.persistence.database import SQLiteDatabase
+    from stockmarket.core.persistence.migrations import migrate
+    from stockmarket.core.persistence.repositories import Store
+
+    clock = [datetime(2026, 11, 26, 3, 45, tzinfo=timezone.utc)]
+    db = SQLiteDatabase()
+    try:
+        migrate(db)
+        policy = KiteUsagePolicy(tracked_request_budget=50_000, reserve_percent=20)
+        assert policy.nonessential_limit == 40_000
+        usage = KiteUsageController(Store(db).kite_usage, policy, clock=lambda: clock[0])
+        counts = Counter()
+
+        class ReplayTransport(FakeKite):
+            timeout_after_acceptance = False
+
+            def api_request_json(self, *, method, endpoint, category, purpose,
+                                 query=None, form=None, essential=False):
+                ticket = usage.begin_request(method=method, endpoint=endpoint,
+                    category=category, purpose=purpose, essential=essential)
+                route = endpoint
+                if endpoint.rsplit("/", 1)[-1].isdigit():
+                    route = endpoint.rsplit("/", 1)[0] + "/{order_id}"
+                counts[(method, route, category)] += 1
+                try:
+                    self.quote_at = clock[0]
+                    result = super().api_request_json(method=method, endpoint=endpoint,
+                        category=category, purpose=purpose, query=query, form=form, essential=essential)
+                    if method == "DELETE":
+                        self.find(result["order_id"])["status"] = "CANCELLED"
+                    if method == "POST" and self.timeout_after_acceptance:
+                        self.timeout_after_acceptance = False
+                        raise KiteConnectError("KITE_REQUEST_TIMEOUT")
+                except KiteConnectError:
+                    usage.record_failure(ticket, "TIMEOUT")
+                    raise
+                usage.record_response(ticket, 200)
+                return result
+
+            def find(self, order_id):
+                return next(row for row in self.orders if row["order_id"] == order_id)
+
+        transport = ReplayTransport()
+        symbols = ("SYNTHA", "SYNTHB", "SYNTHC")
+        tokens = dict(zip(symbols, (12341, 12342, 12343)))
+        stream = KiteStreamingClient(url_factory=lambda: "wss://synthetic.invalid",
+            instrument_tokens=set(tokens.values()), clock=lambda: clock[0])
+        stream._connected = True
+        instruments = {f"XNSE:{symbol}": KiteInstrumentRecord(
+            "NSE", symbol, token, "NSE", "", 1, 0.05, "EQ", {})
+            for symbol, token in tokens.items()}
+        adapter = KiteBrokerAdapter(transport, instruments, stream=stream, streaming_required=True,
+            clock=lambda: clock[0], market_status=lambda code: MarketStatus(code, True, clock[0]))
+        adapter.connect()
+
+        def emit_status(order_id, status, filled):
+            row = transport.find(order_id)
+            row.update(status=status, filled_quantity=filled,
+                       average_price=100.0 if filled else 0)
+            stream.process_message(json.dumps({"type": "order", "data": row}))
+            return adapter.monitor_order_status(order_id, allow_rest=False)
+
+        def managed_order(sequence, symbol, role):
+            order = make_order()
+            if role != "entry":
+                order = make_order(intent=TradeIntent.SELL_TO_CLOSE, side=OrderSide.SELL,
+                    order_type=OrderType.STOP_LIMIT if role == "stop" else OrderType.LIMIT,
+                    price=94.95 if role == "stop" else 100.0)
+            return replace(order, client_order_id=f"{role}-{sequence}",
+                           instrument_id=f"XNSE:{symbol}", symbol=symbol, timestamp=clock[0])
+
+        opening_minutes = (0, 1, 2, 60, 61, 62, 120, 121, 122, 180)
+        schedules = {minute: sequence for sequence, minute in enumerate(opening_minutes)}
+        active = {}
+        max_positions = 0
+        cancellations = 0
+        for minute in range(375):
+            if minute in {8, 68, 128}:
+                # Model a reconnect boundary requiring authoritative history.
+                stream._connected = False
+                for stop_id, symbol, _, _ in active.values():
+                    with adapter.managed_protection(lambda: ({stop_id}, {f"NSE:{symbol}"}, False)):
+                        adapter.authoritative_order_status(stop_id)
+                stream._connected = True
+            for symbol, token in tokens.items():
+                packet = bytearray(184)
+                struct.pack_into(">ii", packet, 0, token, 10_000)
+                struct.pack_into(">I", packet, 60, int(clock[0].timestamp()))
+                stream.process_message(struct.pack(">HH", 1, len(packet)) + packet)
+            if minute % 15 == 0:
+                adapter.account()
+                adapter.positions()
+                adapter.holdings()
+                adapter.all_orders()
+                adapter.trades()
+            if minute in schedules:
+                sequence = schedules[minute]
+                symbol = symbols[sequence % 3]
+                entry = managed_order(sequence, symbol, "entry")
+                transport.timeout_after_acceptance = sequence in {2, 8}
+                try:
+                    entry_id = adapter.submit_order(entry)
+                except KiteAmbiguousSubmission:
+                    tag = adapter._order_tag(entry.client_order_id)
+                    entry_id = next(row.broker_order_id for row in adapter.all_orders()
+                                    if row.client_order_id == tag)
+                owned = {entry_id}
+                with adapter.managed_protection(lambda: (owned, {f"NSE:{symbol}"}, False)):
+                    for filled in (1, 2):
+                        event = emit_status(entry_id, "OPEN" if filled == 1 else "COMPLETE", filled)
+                        assert event.filled_quantity == filled
+                        transport.fills.append({"trade_id": f"entry-{sequence}-{filled}",
+                            "order_id": entry_id, "quantity": 1})
+                        assert adapter.trades()[-1]["order_id"] == entry_id
+                    stop_id = adapter.submit_order(managed_order(sequence, symbol, "stop"))
+                active[sequence] = (stop_id, symbol, entry_id, minute + 12)
+                max_positions = max(max_positions, len(active))
+            for sequence, (stop_id, symbol, entry_id, closes) in list(active.items()):
+                if minute != closes:
+                    continue
+                owned = {entry_id, stop_id}
+                with adapter.managed_protection(lambda: (owned, {f"NSE:{symbol}"}, False)):
+                    if sequence in {0, 4, 9}:
+                        exit_id = stop_id
+                    else:
+                        adapter.cancel_order(stop_id)
+                        cancellations += 1
+                        assert adapter.authoritative_order_status(stop_id).status is OrderStatus.CANCELLED
+                        role = "emergency" if sequence in {2, 8} else "target"
+                        exit_id = adapter.submit_order(managed_order(sequence, symbol, role))
+                        owned.add(exit_id)
+                    assert emit_status(exit_id, "COMPLETE", 2).status is OrderStatus.FILLED
+                    transport.fills.append({"trade_id": f"exit-{sequence}", "order_id": exit_id,
+                                            "quantity": 2})
+                    adapter.trades()
+                del active[sequence]
+            clock[0] += timedelta(minutes=1)
+
+        assert max_positions == 3 and not active
+        assert cancellations == 7
+        assert transport.submissions == 27
+        assert usage.snapshot()["tracked_rest_requests"] == sum(counts.values())
+        assert usage.snapshot()["remaining_nonessential_budget"] > 0
+        print(json.dumps({"minutes": 375, "entries": 10, "peak_positions": max_positions,
+            "total_requests": sum(counts.values()), "requests": [
+                {"method": method, "endpoint": route, "category": category, "count": count}
+                for (method, route, category), count in sorted(counts.items())]}))
+    finally:
+        db.close()

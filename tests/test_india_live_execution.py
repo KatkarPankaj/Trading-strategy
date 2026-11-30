@@ -726,3 +726,111 @@ def test_resume_route_requires_auth_and_keeps_ledger_paused_when_readiness_fails
             assert ledger.control()["entries_paused"] is True
     finally:
         ledger.db.close()
+
+
+def test_ranked_candidate_watch_is_durable_and_expires_without_evaluating_while_paused(tmp_path):
+    from stockmarket.core.india_candidate_watch import IndiaCandidateWatch
+
+    now = [NOW]
+    path = str(tmp_path / "watch.db")
+    settings = SimpleNamespace(data_retention_permission_confirmed=True, eod_exit_minutes=10,
+                               live_trading_enabled=False, live_auto_enabled=False)
+    instrument = "XNSE:SYNTH"
+    run = {"payload": {"request": {"universe_id": "IN_NIFTY50"},
+            "shortlist": {"market": "IN", "session": "2026-11-26",
+                          "status": "RESEARCH_COMPLETE", "candidates": [{"instrument_id": instrument}]}},
+           "candidates": [{"instrument_id": instrument, "stage": "STRATEGY_SELECTED"}]}
+    research = SimpleNamespace(get_run=lambda run_id: run if run_id == "ranked" else None)
+    broker = SimpleNamespace(continuous_close_at=lambda instrument_id, at: NOW + timedelta(hours=1))
+
+    def candidate_worker(db):
+        ledger = IndiaLiveLedger(db, clock=lambda: now[0], data_retention_permitted=True)
+        executor = SimpleNamespace(ledger=ledger, clock=lambda: now[0], broker=broker, settings=settings)
+        return IndiaCandidateWatch(executor, research, None, None)
+
+    db = SQLiteDatabase(path)
+    try:
+        watch = candidate_worker(db)
+        first = watch.register("ranked", instrument, 100)
+        assert watch.register("ranked", instrument, 100) == first
+        with pytest.raises(ValueError, match="different watch"):
+            watch.register("ranked", instrument, 101)
+        watch.run_once()
+        assert watch.rows()[0]["status"] == "WATCHING"
+    finally:
+        db.close()
+    db = SQLiteDatabase(path)
+    try:
+        restarted = candidate_worker(db)
+        assert restarted.rows()[0]["status"] == "WATCHING"
+        now[0] += timedelta(hours=1)
+        restarted.run_once()
+        assert restarted.rows()[0]["status"] == "EXPIRED"
+        assert not restarted.executor.ledger.approvals()
+    finally:
+        db.close()
+
+
+def test_triggered_stop_reprice_is_bounded_and_only_attempted_once(tmp_path):
+    from dataclasses import replace
+
+    ledger, broker, service, approval = setup(tmp_path)
+    sent = service.submit_approved_entry(approval["approval_id"])
+    service.refresh_order(sent["order"]["client_order_id"])
+    episode = ledger.episode(approval["approval_id"])
+    order = ledger.exit_orders(episode_id=episode["episode_id"])[0]
+    broker.instrument_market_status = lambda instrument: broker.market_status("IN")
+    broker.authoritative_order_status = lambda broker_id: BrokerOrderStatus(
+        broker_id, order["client_order_id"], OrderStatus.ACCEPTED, 2, 0, None, broker_state="OPEN")
+    attempts = []
+    broker.modify_order = lambda order_id, **changes: attempts.append((order_id, changes))
+    service = replace(service, settings=replace(service.settings, stop_reprice_max_bps=100))
+    broker.quote_value["last_price"] = 900
+    assert not service._try_stop_reprice(episode, order)
+    assert not attempts
+    broker.quote_value["last_price"] = float(order["stop_price"]) - 1
+    assert service._try_stop_reprice(episode, order)
+    assert not service._try_stop_reprice(episode, order)
+    assert attempts == [(order["broker_order_id"], {"limit_price": broker.quote_value["last_price"]})]
+
+
+def test_india_protective_fill_is_booked_when_nonessential_budget_is_exhausted(tmp_path):
+    from stockmarket.core.india_live_monitor import IndiaLiveMonitor
+
+    ledger, broker, service, approval = setup(tmp_path)
+    sent = service.submit_approved_entry(approval["approval_id"])
+    service.refresh_order(sent["order"]["client_order_id"])
+    stop = ledger.exit_orders(episode_id=approval["approval_id"])[0]
+    broker.position_quantity = 0
+    broker.exit_status = BrokerOrderStatus(
+        stop["broker_order_id"], stop["client_order_id"], OrderStatus.FILLED, 2, 2, 970.0)
+    broker.fill_rows.append({"trade_id": "T-BUDGET-STOP", "order_id": stop["broker_order_id"],
+        "quantity": 2, "price": 970.0, "fill_timestamp": "2026-11-26 13:30:02"})
+    broker.request_budget_status = lambda: {
+        "remaining_nonessential_budget": 0, "remaining_application_budget": 10}
+
+    report = IndiaLiveMonitor(service, clock=lambda: NOW).run_once()
+    assert "KITE_NONESSENTIAL_ENTRY_BUDGET_EXHAUSTED" in report["error"]
+    assert ledger.control()["entries_paused"]
+    assert ledger.episode(approval["approval_id"])["status"] == "CLOSED"
+    assert any(row["trade_id"] == "T-BUDGET-STOP" for row in ledger.fills())
+    with pytest.raises(IndiaLiveExecutionBlocked, match="KITE_NONESSENTIAL_ENTRY_BUDGET_EXHAUSTED"):
+        service.submit_approved_entry(approval["approval_id"])
+
+
+def test_unconfirmed_target_cancel_stays_pending_when_open_update_repeats(tmp_path):
+    ledger, broker, service, approval = setup(tmp_path)
+    sent = service.submit_approved_entry(approval["approval_id"])
+    service.refresh_order(sent["order"]["client_order_id"])
+    broker.quote_value["last_price"] = 1060
+    original_cancel = broker.cancel_order
+    broker.cancel_order = lambda broker_id: None if broker_id == "B-3" else original_cancel(broker_id)
+
+    outcome = service.coordinate_target_exit(approval["approval_id"])
+    assert outcome["reason"] == "TARGET_CANCEL_NOT_CONFIRMED"
+    before = len(broker.submissions)
+    service.refresh_protective_exits()
+    target = next(row for row in ledger.exit_orders() if row["role"] == "TARGET")
+    assert target["status"] == "CANCEL_PENDING"
+    assert ledger.exit_coordination(approval["approval_id"])["state"] == "ESCALATED"
+    assert len(broker.submissions) == before

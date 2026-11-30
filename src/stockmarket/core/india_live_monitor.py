@@ -89,6 +89,8 @@ class IndiaLiveMonitor:
         if not self._flight.acquire(blocking=False):
             return {"status": "BUSY"}
         try:
+            exposed = False
+            budget_reader = None
             try:
                 now = self._now()
                 entries_due = self._due(now, self._last_entry_run,
@@ -115,38 +117,37 @@ class IndiaLiveMonitor:
                 deferred: list[str] = []
                 full_reconciliation = reconciliation_due
                 refresh_entries = entries_due
+                protection_only = False
+                remaining = None
                 budget_reader = getattr(self.executor.broker, "request_budget_status", None)
                 if callable(budget_reader):
                     budget = budget_reader()
                     remaining = budget.get("remaining_nonessential_budget")
-                    active_entries = [row for row in self.executor.ledger.orders(limit=1000)
-                                      if row["status"] in {"ACCEPTED", "PARTIALLY_FILLED",
-                                                           "FILLED", "OUTCOME_UNKNOWN"}]
                     active_exits = [row for row in self.executor.ledger.exit_orders()
                                     if row["status"] not in {"CLOSED", "CANCELLED", "REJECTED", "FAILED"}]
-                    open_positions = self.executor.ledger.episodes(status="OPEN")
-                    protection_cost = (1 + len(active_exits) + len(open_positions)
-                                       + (1 if active_exits else 0))
-                    if isinstance(remaining, int) and remaining < protection_cost:
-                        raise RuntimeError(
-                            f"KITE_PROTECTION_BUDGET_INSUFFICIENT: estimated {protection_cost} requests, "
-                            f"remaining nonessential budget {remaining}")
-                    # Full account reconcile uses funds, positions, holdings, open orders,
-                    # and (for Kite production) the session orderbook plus trades. Entry
-                    # refresh can use order status + trades and may create one protection
-                    # order per newly observed fill; ambiguous-submit recovery adds history.
-                    optional_cost = (6 if full_reconciliation else 0) \
-                        + (3 * len(active_entries) + 2
-                           if refresh_entries and active_entries else 0)
-                    if isinstance(remaining, int) and remaining < protection_cost + optional_cost:
-                        if full_reconciliation:
-                            full_reconciliation = False
-                            deferred.append("full_account_reconciliation")
-                        if refresh_entries and active_entries:
-                            refresh_entries = False
-                            deferred.append("entry_order_refresh")
-                result = self.executor.monitor_once(refresh_entries=refresh_entries,
-                    full_reconciliation=full_reconciliation)
+                    managed_entries = [row for row in self.executor.ledger.orders(limit=1000)
+                                       if row["status"] in {"ACCEPTED", "PARTIALLY_FILLED",
+                                                            "CANCEL_PENDING", "SUBMITTING", "OUTCOME_UNKNOWN"}]
+                    exposed = bool(active_exits or managed_entries
+                                   or self.executor.ledger.episodes(status="OPEN"))
+                    if exposed and budget.get("remaining_application_budget") == 0:
+                        raise RuntimeError("KITE_PROTECTION_TOTAL_CAPACITY_EXHAUSTED")
+                    if full_reconciliation and isinstance(remaining, int) and remaining < 6:
+                        full_reconciliation = False
+                        deferred.append("full_account_reconciliation")
+                        protection_only = exposed
+                    if remaining == 0:
+                        controls = self.executor.ledger.control()
+                        if not controls["entries_paused"]:
+                            self.executor.ledger.pause_entries(actor="india-protective-monitor",
+                                note="KITE_NONESSENTIAL_ENTRY_BUDGET_EXHAUSTED")
+                        protection_only = exposed
+                options = {"refresh_entries": refresh_entries, "full_reconciliation": full_reconciliation}
+                if protection_only:
+                    options.update(protection_only=True, protection_rest=reconciliation_due)
+                result = self.executor.monitor_once(**options)
+                if remaining == 0:
+                    raise RuntimeError("KITE_NONESSENTIAL_ENTRY_BUDGET_EXHAUSTED")
                 stream_reader = getattr(self.executor.broker, "stream_health", None)
                 stream = stream_reader() if callable(stream_reader) else None
                 if isinstance(stream, dict) and stream.get("required") \
@@ -166,12 +167,21 @@ class IndiaLiveMonitor:
                 if not controls["entries_paused"]:
                     self.executor.ledger.pause_entries(actor="india-protective-monitor",
                         note=f"entries paused after monitor failure: {detail[:400]}")
+                if exposed and callable(budget_reader):
+                    try:
+                        exhausted = budget_reader().get("remaining_application_budget") == 0
+                    except Exception:
+                        exhausted = False
+                    if exhausted and "KITE_PROTECTION_TOTAL_CAPACITY_EXHAUSTED" not in detail:
+                        detail = f"KITE_PROTECTION_TOTAL_CAPACITY_EXHAUSTED: {detail}"
+                action = ("PROTECTION_CAPACITY_EMERGENCY" if
+                          "KITE_PROTECTION_TOTAL_CAPACITY_EXHAUSTED" in detail else "PROTECTION_MONITOR_FAILED")
                 for episode in self.executor.ledger.episodes(status="OPEN"):
                     if not self.executor.ledger.has_monitor_event(
-                            action="PROTECTION_MONITOR_FAILED",
+                            action=action,
                             episode_id=episode["episode_id"]):
                         self.executor.ledger.record_monitor_event(
-                            action="PROTECTION_MONITOR_FAILED",
+                            action=action,
                             episode_id=episode["episode_id"],
                             details={"detail": detail, "broker_protection_left_unchanged": True})
                 health = self.executor.ledger.record_monitor_health(

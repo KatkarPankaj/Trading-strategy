@@ -240,8 +240,17 @@ class KiteUsageController:
             if method != "GET" or endpoint not in {"/user/margins/equity", "/user/profile"}:
                 raise ValueError("account category may only read profile and equity margins")
         elif category == "protection":
-            if (method, endpoint) not in {("GET", "/orders"), ("POST", "/orders/regular")}:
-                raise ValueError("protection may only check tags and place managed sell exits")
+            snapshots = {"/orders", "/trades", "/quote", "/portfolio/positions",
+                         "/portfolio/holdings", "/user/margins/equity"}
+            history_id = endpoint.removeprefix("/orders/")
+            cancel_id = endpoint.removeprefix("/orders/regular/")
+            valid = (method == "GET" and (endpoint in snapshots or
+                     (endpoint.startswith("/orders/") and history_id.isdigit()))
+                     or method in {"DELETE", "PUT"} and endpoint.startswith("/orders/regular/")
+                     and cancel_id.isdigit()
+                     or method == "POST" and endpoint == "/orders/regular")
+            if not valid:
+                raise ValueError("unsupported managed protection endpoint")
         elif category == "orders":
             if endpoint == "/orders":
                 valid = method == "GET"

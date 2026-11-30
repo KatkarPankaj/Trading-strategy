@@ -89,6 +89,7 @@ from .schemas import (
     OrderBody,
     ProposalSubmitBody,
     IndiaLiveApprovalDecisionBody,
+    IndiaCandidateWatchBody,
     IndiaLiveConfirmedChargesBody,
     ResearchRunBody,
     ResumeBody,
@@ -143,6 +144,7 @@ class ApiContext:
     india_live_ledger: Any = None
     india_live_executor: Any = None
     india_live_monitor: Any = None
+    india_candidate_watch: Any = None
     worker_lease: Any = None
     auto_monitor_interval: float | None = None
 
@@ -167,6 +169,8 @@ def create_app(ctx: ApiContext) -> FastAPI:
     def shutdown_paper_services() -> None:
         if ctx.paper_loop is not None:
             ctx.paper_loop.stop()
+        if ctx.india_candidate_watch is not None and not ctx.india_candidate_watch.stop():
+            raise RuntimeError("India candidate watch did not stop; live ledger remains open")
         if ctx.india_live_monitor is not None:
             stopped = ctx.india_live_monitor.stop()
             if not stopped:
@@ -205,6 +209,8 @@ def create_app(ctx: ApiContext) -> FastAPI:
 
         app.router.add_event_handler("startup", connect_india_live_services)
         app.router.add_event_handler("startup", ctx.india_live_monitor.start)
+    if ctx.india_candidate_watch is not None:
+        app.router.add_event_handler("startup", ctx.india_candidate_watch.start)
 
     @app.middleware("http")
     async def show_mode(request: Request, call_next):  # the trading mode is never hidden
@@ -1590,6 +1596,47 @@ def create_app(ctx: ApiContext) -> FastAPI:
             if report["blockers"]:
                 raise HTTPException(409, detail=report["blockers"])
             return ledger.resume_entries(actor=body.operator, note=body.note)
+
+    @app.post("/india/live/candidates/shortlist", dependencies=[Depends(auth)])
+    def refresh_india_shortlist() -> dict[str, Any]:
+        if ctx.india_candidate_watch is None:
+            raise HTTPException(503, "India shortlist and watch worker are not configured")
+        try:
+            return ctx.autonomous_research.session_run("IN_NIFTY50", "IN", validated_selection=False)
+        except (AutonomousResearchError, KeyError, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/india/live/candidates/watches", dependencies=[Depends(auth)])
+    def india_candidate_watches() -> dict[str, Any]:
+        if ctx.india_candidate_watch is None:
+            raise HTTPException(503, "India candidate watch worker is not configured")
+        return {"watches": ctx.india_candidate_watch.rows()}
+
+    @app.post("/india/live/candidates/watches/{run_id}/{instrument_id}",
+              dependencies=[Depends(auth)])
+    def register_india_watch(run_id: str, instrument_id: str,
+                             body: IndiaCandidateWatchBody) -> dict[str, Any]:
+        if ctx.india_candidate_watch is None:
+            raise HTTPException(503, "India candidate watch worker is not configured")
+        try:
+            return ctx.india_candidate_watch.register(run_id, instrument_id, body.trigger_price)
+        except KeyError as exc:
+            raise HTTPException(404, "unknown research run or instrument") from exc
+        except (ValueError, IndiaLiveLedgerError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/india/live/candidates/watches/{run_id}/{instrument_id}/reject",
+              dependencies=[Depends(auth)])
+    def reject_india_watch(run_id: str, instrument_id: str,
+                           body: IndiaLiveApprovalDecisionBody) -> dict[str, Any]:
+        if ctx.india_candidate_watch is None:
+            raise HTTPException(503, "India candidate watch worker is not configured")
+        try:
+            return ctx.india_candidate_watch.reject(run_id, instrument_id, body.operator, body.note)
+        except KeyError as exc:
+            raise HTTPException(404, "unknown India candidate watch") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.get("/india/live/approvals", dependencies=[Depends(auth)])
     def india_live_approvals(status: str | None = Query(default=None),

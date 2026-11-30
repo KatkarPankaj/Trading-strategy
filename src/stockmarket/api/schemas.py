@@ -434,3 +434,8 @@ class KillResetBody(BaseModel):
     operator: str = Field(min_length=1, max_length=64)
     note: str = Field(min_length=1, max_length=500)
     override: bool = False
+
+
+class IndiaCandidateWatchBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    trigger_price: float = Field(gt=0, allow_inf_nan=False)

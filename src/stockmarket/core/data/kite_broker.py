@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import hashlib
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Protocol
 from zoneinfo import ZoneInfo
@@ -95,6 +97,7 @@ class KiteBrokerAdapter(BrokerAdapter):
             raise BrokerConfigError("KITE_STREAM_REQUIRED_BUT_NOT_CONFIGURED")
         self._connected = False
         self._user_id = ""
+        self._protection_scope = ContextVar("kite_managed_protection", default=None)
 
     @property
     def is_connected(self) -> bool:
@@ -262,6 +265,10 @@ class KiteBrokerAdapter(BrokerAdapter):
         if order.limit_price is None or (order.side is OrderSide.BUY
                 and order.quantity * order.limit_price > self._max_position_value_inr):
             raise BrokerRejected("order exceeds the configured India maximum position value")
+        if order.trade_intent is TradeIntent.SELL_TO_CLOSE and self.execution_environment == "PRODUCTION":
+            tracker = self._protection_scope.get()
+            if tracker is None or f"NSE:{record.trading_symbol}" not in tracker()[1]:
+                raise KiteReconciliationError("KITE_MANAGED_PROTECTION_SELL_NOT_OWNED")
         self._require_fresh_quote(order.instrument_id)
         self._validate_price(order.limit_price, record.tick_size)
         if order.order_type is OrderType.STOP_LIMIT:
@@ -271,7 +278,7 @@ class KiteBrokerAdapter(BrokerAdapter):
             if order.side is OrderSide.SELL and order.limit_price > order.stop_price:
                 raise BrokerRejected("sell stop-limit price must be at or below its trigger")
         tag = self._order_tag(order.client_order_id)
-        protective = order.trade_intent is TradeIntent.SELL_TO_CLOSE
+        protective = order.trade_intent is TradeIntent.SELL_TO_CLOSE and self._protection_scope.get() is not None
         existing = [row for row in self._orders(essential=protective)
                     if isinstance(row, dict) and row.get("tag") == tag]
         if len(existing) > 1:
@@ -386,6 +393,12 @@ class KiteBrokerAdapter(BrokerAdapter):
         # Raw provider responses are returned to in-memory reconciliation only.
         return tuple(data)
 
+    def stream_quote(self, instrument_id: str):
+        record = self._verified_instrument(instrument_id)
+        if self._stream is None or not self.stream_health().get("healthy"):
+            return None
+        return self._stream.quote(record.instrument_token, max_age_seconds=30)
+
     def quote(self, instrument_id: str) -> Mapping[str, Any]:
         self._require_connected()
         record = self._verified_instrument(instrument_id)
@@ -465,10 +478,49 @@ class KiteBrokerAdapter(BrokerAdapter):
             raise KiteReconciliationError("KITE_REQUEST_BUDGET_STATUS_INVALID")
         return status
 
+    @contextmanager
+    def managed_protection(self, ownership):
+        """Apply the coordinator's current durable managed-order/episode ownership."""
+        token = self._protection_scope.set(ownership)
+        try:
+            yield
+        finally:
+            self._protection_scope.reset(token)
+
+    @contextmanager
+    def ordinary_request_budget(self):
+        token = self._protection_scope.set(None)
+        try:
+            yield
+        finally:
+            self._protection_scope.reset(token)
+
     def _call(self, method: str, endpoint: str, category: str, purpose: str,
               *, query: Mapping[str, str | int] | None = None,
               form: Mapping[str, str | int | float] | None = None,
               essential: bool = False) -> object:
+        ownership = self._protection_scope.get()
+        if ownership is not None:
+            order_ids, symbols, uncertain = ownership()
+            if method == "GET" and endpoint in {"/orders", "/trades", "/portfolio/positions",
+                                                  "/portfolio/holdings", "/user/margins/equity"}:
+                essential = bool(order_ids or symbols or uncertain)
+            elif method == "GET" and endpoint == "/quote":
+                essential = bool(query and query.get("i") in symbols)
+            elif (method == "GET" and endpoint.startswith("/orders/")
+                  or method in {"DELETE", "PUT"} and endpoint.startswith("/orders/regular/")):
+                if endpoint.rsplit("/", 1)[-1] not in order_ids:
+                    raise KiteReconciliationError("KITE_MANAGED_PROTECTION_ORDER_NOT_OWNED")
+                if method == "PUT" and (not form or set(form) != {"price"}):
+                    raise KiteReconciliationError("KITE_PROTECTION_MODIFY_PRICE_ONLY")
+                essential = True
+            elif method == "POST" and endpoint == "/orders/regular" and form:
+                if form.get("transaction_type") != "SELL" or (
+                        f"NSE:{form.get('tradingsymbol')}" not in symbols):
+                    raise KiteReconciliationError("KITE_MANAGED_PROTECTION_SELL_NOT_OWNED")
+                essential = True
+        if essential:
+            category = "protection"
         try:
             return self._client.api_request_json(method=method, endpoint=endpoint,
                 category=category, purpose=purpose, query=query, form=form,

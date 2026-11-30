@@ -46,13 +46,17 @@ class IndiaExecutionSettings:
     live_database: str = "outputs/live_india.db"
     max_holding_minutes: int = 0
     eod_exit_minutes: int = 0
+    stop_reprice_max_bps: int = 0
     pilot_limits: "IndiaPilotLimits" = field(default_factory=lambda: IndiaPilotLimits())
 
     def __post_init__(self) -> None:
-        for name in ("max_holding_minutes", "eod_exit_minutes"):
+        for name in ("max_holding_minutes", "eod_exit_minutes", "stop_reprice_max_bps"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer")
+
+        if self.stop_reprice_max_bps > 100:
+            raise ValueError("stop_reprice_max_bps cannot exceed 100")
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "IndiaExecutionSettings":
@@ -83,6 +87,8 @@ class IndiaExecutionSettings:
                 env.get("INDIA_LIVE_MAX_HOLD_MINUTES", "0"), "INDIA_LIVE_MAX_HOLD_MINUTES"),
             eod_exit_minutes=cls._nonnegative_minutes(
                 env.get("INDIA_LIVE_EOD_EXIT_MINUTES", "0"), "INDIA_LIVE_EOD_EXIT_MINUTES"),
+            stop_reprice_max_bps=cls._nonnegative_minutes(
+                env.get("INDIA_LIVE_STOP_REPRICE_MAX_BPS", "0"), "INDIA_LIVE_STOP_REPRICE_MAX_BPS"),
             pilot_limits=IndiaPilotLimits.from_env(env),
         )
 

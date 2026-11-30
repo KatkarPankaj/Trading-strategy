@@ -7,6 +7,7 @@ inject a broker adapter. Production config remains disabled; tests inject synthe
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import wraps
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
@@ -18,6 +19,7 @@ from zoneinfo import ZoneInfo
 from .brokers import BrokerAdapter
 from .data.kite_broker import KiteAmbiguousSubmission
 from .data.kite_client import parse_kite_timestamp
+from .data.kite_usage import KiteBudgetExceeded
 from .execution import PaperAction, PaperExecutionPolicy, estimate_paper_charges
 from .india_live import IndiaExecutionMode, IndiaExecutionSettings, IndiaLiveBlocked
 from .india_live_ledger import IndiaLiveLedger, IndiaLiveLedgerError
@@ -28,6 +30,22 @@ from .order_management import ManagedOrder
 
 class IndiaLiveExecutionBlocked(RuntimeError):
     pass
+
+
+def _with_managed_protection(method):
+    @wraps(method)
+    def scoped(self, *args, **kwargs):
+        scope = getattr(self.broker, "managed_protection", None)
+        try:
+            if callable(scope):
+                with scope(self._managed_protection_ownership):
+                    return method(self, *args, **kwargs)
+            return method(self, *args, **kwargs)
+        except KiteBudgetExceeded as exc:
+            if "KITE_REQUEST_BUDGET_EXHAUSTED" in str(exc):
+                raise IndiaLiveExecutionBlocked("KITE_PROTECTION_TOTAL_CAPACITY_EXHAUSTED") from exc
+            raise
+    return scoped
 
 
 class ChargeResolver(Protocol):
@@ -62,6 +80,7 @@ class IndiaLiveExecutionService:
     def queue_approved_strategy_proposal(self, *, run_id: str, candidate_id: str,
                                         proposal: Mapping[str, Any]) -> dict[str, Any]:
         """Apply live pilot checks and turn a strategy/risk proposal into a bound approval."""
+        self._require_entry_capacity()
         if self.settings.mode is not IndiaExecutionMode.LIVE_MANUAL:
             raise IndiaLiveExecutionBlocked("INDIA_EXECUTION_MODE_NOT_LIVE_MANUAL")
         if not self.settings.live_trading_enabled:
@@ -193,6 +212,28 @@ class IndiaLiveExecutionService:
             currently_allocated_capital_inr=risk_state["position_exposure_inr"],
             open_positions=risk_state["open_positions"])
 
+    def _managed_protection_ownership(self) -> tuple[set[str], set[str], bool]:
+        episodes = self.ledger.episodes(status="OPEN")
+        episode_ids = {row["episode_id"] for row in episodes}
+        approval_ids = {row["approval_id"] for row in episodes}
+        symbols = {f"NSE:{row['symbol']}" for row in episodes}
+        entry_rows = self.ledger.orders(limit=1000)
+        exit_rows = self.ledger.exit_orders()
+        orders = {str(row["broker_order_id"]) for row in entry_rows
+                  if row["broker_order_id"] and (row["status"] in {
+                      "SUBMITTING", "OUTCOME_UNKNOWN", "ACCEPTED", "PARTIALLY_FILLED", "CANCEL_PENDING"}
+                      or row["status"] == "FILLED" and row["approval_id"] in approval_ids)}
+        orders.update(str(row["broker_order_id"]) for row in exit_rows
+                      if row["broker_order_id"] and row["episode_id"] in episode_ids)
+        uncertain = any(row["status"] in {"SUBMITTING", "OUTCOME_UNKNOWN"}
+                        for row in (*entry_rows, *exit_rows))
+        return orders, symbols, uncertain
+
+    def _require_entry_capacity(self) -> None:
+        reader = getattr(self.broker, "request_budget_status", None)
+        if callable(reader) and reader().get("remaining_nonessential_budget") == 0:
+            raise IndiaLiveExecutionBlocked("KITE_NONESSENTIAL_ENTRY_BUDGET_EXHAUSTED")
+
     def _entry_session(self, instrument_id: str):
         reader = getattr(self.broker, "instrument_market_status", None)
         session = reader(instrument_id) if callable(reader) else self.broker.market_status("IN")
@@ -286,6 +327,7 @@ class IndiaLiveExecutionService:
 
     def submit_approved_entry(self, approval_id: str) -> dict[str, Any]:
         """Revalidate a human-approved long entry, persist intent, submit once."""
+        self._require_entry_capacity()
         self._require_live_manual()
         control = self.ledger.control()
         if control["entries_paused"]:
@@ -380,6 +422,8 @@ class IndiaLiveExecutionService:
             trade_intent=TradeIntent.BUY)
         try:
             broker_id = self.broker.submit_order(order)
+        except KiteBudgetExceeded:
+            raise
         except KiteAmbiguousSubmission:
             saved = self.ledger.update_live_order(client_order_id, status="OUTCOME_UNKNOWN",
                                                   error_code="SUBMISSION_OUTCOME_UNKNOWN")
@@ -396,6 +440,7 @@ class IndiaLiveExecutionService:
                 "execution_environment": self.execution_environment,
                 "quote_timestamp": quote_time.isoformat()}
 
+    @_with_managed_protection
     def refresh_order(self, client_order_id: str, *, status=None) -> dict[str, Any]:
         """Poll broker state and persist normalized synthetic/actual fills idempotently."""
         rows = self.ledger.orders(limit=1000)
@@ -443,7 +488,8 @@ class IndiaLiveExecutionService:
         if booked_quantity < status.filled_quantity:
             raise IndiaLiveExecutionBlocked("ENTRY_FILL_DETAILS_NOT_YET_AVAILABLE")
         state = status.status.value
-        mapped = state
+        mapped = ("CANCEL_PENDING" if row["status"] == "CANCEL_PENDING" and
+                  status.status in {OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED} else state)
         return self.ledger.update_live_order(client_order_id, status=mapped,
             filled_quantity=status.filled_quantity,
             average_fill_price=status.average_fill_price,
@@ -466,6 +512,8 @@ class IndiaLiveExecutionService:
         episode = self.ledger.episode(episode_id)
         if episode["remaining_quantity"] < quantity:
             raise IndiaLiveExecutionBlocked("PROTECTIVE_QUANTITY_EXCEEDS_OPEN_POSITION")
+        if callable(getattr(self.broker, "managed_protection", None)):
+            self.broker.managed_sellable_quantity(approval["instrument_id"], int(episode["remaining_quantity"]))
         tick_reader = getattr(self.broker, "tick_size", None)
         if not callable(tick_reader):
             raise IndiaLiveExecutionBlocked("VERIFIED_INSTRUMENT_TICK_UNAVAILABLE")
@@ -489,6 +537,8 @@ class IndiaLiveExecutionService:
             status=OrderStatus.VALIDATED, trade_intent=TradeIntent.SELL_TO_CLOSE)
         try:
             broker_id = self.broker.submit_order(order)
+        except KiteBudgetExceeded:
+            raise
         except KiteAmbiguousSubmission:
             return self.ledger.update_exit_order(
                 client_id, status="OUTCOME_UNKNOWN", error_code="SUBMISSION_OUTCOME_UNKNOWN")
@@ -498,6 +548,7 @@ class IndiaLiveExecutionService:
         return self.ledger.update_exit_order(client_id, status="ACCEPTED",
                                              broker_order_id=str(broker_id))
 
+    @_with_managed_protection
     def refresh_protective_exits(self, *, monitor_status=None) -> dict[str, int]:
         """Reconcile persisted stop/target/time/emergency exits and account fills."""
         trades_method = getattr(self.broker, "trades", None)
@@ -534,6 +585,8 @@ class IndiaLiveExecutionService:
                 mapped = "TRIGGERED_UNFILLED"
             else:
                 mapped = status.status.value
+            if row["status"] == "CANCEL_PENDING" and mapped in {"ACCEPTED", "ACTIVE", "PARTIALLY_FILLED"}:
+                mapped = "CANCEL_PENDING"
             if status.filled_quantity > previously_booked and all_trades is None:
                 all_trades = tuple(trades_method())
             episode = self.ledger.episode(row["episode_id"])
@@ -617,7 +670,7 @@ class IndiaLiveExecutionService:
                             detail=f"coordinated {row['role']} order {status.status.value}; protective order restoration attempted; operator review required")
                         refreshed += 1
                         continue
-                    if coordination["state"] == "CANCELING_EXIT":
+                    if coordination["state"] == "CANCELING_EXIT" or mapped == "CANCEL_PENDING":
                         refreshed += 1
                         continue
                     self.ledger.update_exit_coordination(row["episode_id"],
@@ -642,6 +695,7 @@ class IndiaLiveExecutionService:
         return {"orders_refreshed": refreshed, "fills_recorded": fills_recorded,
                 "unresolved_submissions": unresolved}
 
+    @_with_managed_protection
     def coordinate_exit(self, episode_id: str, *, reason: str = "TARGET") -> dict[str, Any]:
         """Own and submit one managed exit after confirming protection and sellable quantity.
 
@@ -695,6 +749,8 @@ class IndiaLiveExecutionService:
             price = self._finite_positive(quote.get("last_price"), "TARGET_EXIT_QUOTE_INVALID")
             if reason == "TARGET" and price < float(episode["target_price"]):
                 raise IndiaLiveExecutionBlocked("TARGET_NOT_REACHED")
+            if callable(getattr(self.broker, "managed_protection", None)):
+                self.broker.managed_sellable_quantity(episode["instrument_id"], int(episode["remaining_quantity"]))
             self.ledger.update_exit_coordination(episode_id, owner_token=owner,
                 state="CANCELING_PROTECTION", detail="target reached; canceling protective stops")
             stops = [row for row in self.ledger.exit_orders(episode_id=episode_id)
@@ -852,9 +908,9 @@ class IndiaLiveExecutionService:
                     restore_quantity = min(cancelled_protection_quantity,
                                            int(current_episode["remaining_quantity"]))
                     if current_episode["status"] == "OPEN" and restore_quantity:
-                        self._place_fill_protection(approval, f"restore:{owner}",
-                            restore_quantity)
-                        restored = True
+                        restoration = self._place_fill_protection(
+                            approval, f"restore:{owner}", restore_quantity)
+                        restored = restoration["status"] in {"ACCEPTED", "ACTIVE", "PARTIALLY_FILLED"}
                 except Exception:
                     restored = False
             if current and current["owner_token"] == owner and current["state"] not in {
@@ -864,7 +920,7 @@ class IndiaLiveExecutionService:
                     + ("; protective stop restored" if restored else
                        "; protective stop restoration not confirmed"
                        if cancelled_protection_quantity else ""))
-            if isinstance(exc, IndiaLiveExecutionBlocked):
+            if isinstance(exc, (IndiaLiveExecutionBlocked, KiteBudgetExceeded)):
                 raise
             raise IndiaLiveExecutionBlocked("COORDINATED_EXIT_FAILED") from exc
 
@@ -872,6 +928,7 @@ class IndiaLiveExecutionService:
         """Backward-compatible alias; all exit reasons use the single coordinator."""
         return self.coordinate_exit(episode_id, reason=reason)
 
+    @_with_managed_protection
     def reconcile_unknown_submissions(self) -> dict[str, int]:
         """Recover broker IDs from idempotency tags without resubmitting any order."""
         local = self.ledger.orders(limit=1000)
@@ -905,7 +962,8 @@ class IndiaLiveExecutionService:
                 recovered += 1
         return {"recovered": recovered, "unresolved": unresolved, "conflicts": conflicts}
 
-    def cancel_pending_entry_orders(self) -> dict[str, int]:
+    @_with_managed_protection
+    def cancel_pending_entry_orders(self, *, instruments: set[str] | None = None) -> dict[str, int]:
         """Cancel known pending entry orders as a risk-reducing emergency action."""
         if self.settings.mode is not IndiaExecutionMode.LIVE_MANUAL:
             raise IndiaLiveExecutionBlocked("INDIA_EXECUTION_MODE_NOT_LIVE_MANUAL")
@@ -914,6 +972,11 @@ class IndiaLiveExecutionService:
         cancelled = already_done = unresolved = failed = 0
         for row in self.ledger.orders(limit=1000):
             if row["status"] not in {"ACCEPTED", "PARTIALLY_FILLED", "CANCEL_PENDING"}:
+                continue
+            if instruments is not None and row["instrument_id"] not in instruments:
+                continue
+            if row["status"] == "CANCEL_PENDING":
+                already_done += 1
                 continue
             if not row["broker_order_id"]:
                 unresolved += 1
@@ -937,7 +1000,7 @@ class IndiaLiveExecutionService:
             except Exception:
                 failed += 1
                 self.ledger.update_live_order(row["client_order_id"],
-                    status="OUTCOME_UNKNOWN", error_code="CANCEL_OUTCOME_UNKNOWN")
+                    status="CANCEL_PENDING", error_code="CANCEL_OUTCOME_UNKNOWN")
         return {"cancel_requests": cancelled, "already_done": already_done,
                 "unresolved": unresolved, "failed_or_unknown": failed}
 
@@ -953,15 +1016,17 @@ class IndiaLiveExecutionService:
         if not self.broker.is_connected:
             raise IndiaLiveExecutionBlocked("KITE_ADAPTER_DISCONNECTED")
 
+    @_with_managed_protection
     def monitor_once(self, *, refresh_entries: bool = True,
-                     full_reconciliation: bool = True) -> dict[str, Any]:
+                     full_reconciliation: bool = True,
+                     protection_only: bool = False, protection_rest: bool = False) -> dict[str, Any]:
         """Check positions and orders independently of AI/research cycle cadence."""
         if not self.broker.is_connected:
             raise IndiaLiveExecutionBlocked("KITE_ADAPTER_DISCONNECTED")
         monitored_status = getattr(self.broker, "monitor_order_status", None)
         def read_status(order_id):
             if callable(monitored_status):
-                return monitored_status(order_id, allow_rest=full_reconciliation)
+                return monitored_status(order_id, allow_rest=full_reconciliation or protection_rest)
             return self.broker.order_status(order_id)
 
         refreshed_entries = unresolved_entries = 0
@@ -969,7 +1034,7 @@ class IndiaLiveExecutionService:
         entry_recovery = {"recovered": 0, "unresolved": 0, "conflicts": 0}
         if refresh_entries:
             try:
-                if full_reconciliation or not callable(monitored_status):
+                if full_reconciliation or protection_rest or not callable(monitored_status):
                     entry_recovery = self.reconcile_unknown_submissions()
                 for row in self.ledger.orders(limit=1000):
                     if row["status"] in {"ACCEPTED", "PARTIALLY_FILLED", "CANCEL_PENDING"} \
@@ -981,17 +1046,39 @@ class IndiaLiveExecutionService:
                             refreshed_entries += 1
                     elif row["status"] in {"SUBMITTING", "OUTCOME_UNKNOWN"}:
                         unresolved_entries += 1
+            except KiteBudgetExceeded:
+                raise
             except Exception as exc:
                 entry_failure = exc
         exit_recovery = (self.reconcile_unknown_exit_submissions()
-                         if full_reconciliation or not callable(monitored_status)
+                         if full_reconciliation or protection_rest or not callable(monitored_status)
                          else {"recovered": 0, "unresolved": 0, "conflicts": 0})
         exit_report = self.refresh_protective_exits(monitor_status=read_status)
         if exit_report["unresolved_submissions"]:
             raise IndiaLiveExecutionBlocked("UNKNOWN_PROTECTIVE_SUBMISSION_REQUIRES_RECONCILIATION")
         market = self.broker.market_status("IN")
+        if self.execution_environment == "PRODUCTION" and self.settings.eod_exit_minutes > 0:
+            cutoff = getattr(self.broker, "continuous_close_at", None)
+            now = self._now()
+            lead = timedelta(minutes=self.settings.eod_exit_minutes + 5)
+            due = set()
+            if callable(cutoff):
+                for row in self.ledger.orders(limit=1000):
+                    if row["status"] in {"ACCEPTED", "PARTIALLY_FILLED"}:
+                        close = cutoff(row["instrument_id"], now)
+                        if close is None or close - now <= lead:
+                            due.add(row["instrument_id"])
+            if due:
+                self.cancel_pending_entry_orders(instruments=due)
         if full_reconciliation:
-            reconciliation = self.reconcile_account_state()
+            budget_scope = getattr(self.broker, "ordinary_request_budget", None)
+            if callable(budget_scope):
+                with budget_scope():
+                    reconciliation = self.reconcile_account_state()
+            else:
+                reconciliation = self.reconcile_account_state()
+        elif protection_only:
+            reconciliation = {"status": "PROTECTION_ONLY"}
         else:
             reconciliation = self.ledger.reconciliation()
             if reconciliation is None:
@@ -1000,109 +1087,122 @@ class IndiaLiveExecutionService:
             if checked_at.tzinfo is None or checked_at.utcoffset() is None \
                     or self._now() - checked_at.astimezone(timezone.utc) > self.max_reconciliation_age:
                 raise IndiaLiveExecutionBlocked("FULL_ACCOUNT_RECONCILIATION_STALE")
-        if reconciliation["status"] != "MATCHED":
+        if reconciliation["status"] not in {"MATCHED", "PROTECTION_ONLY"}:
             raise IndiaLiveExecutionBlocked("LIVE_BROKER_LEDGER_RECONCILIATION_FAILED")
         open_positions = self.ledger.episodes(status="OPEN")
         target_alerts = []
         local_now = self._now().astimezone(ZoneInfo("Asia/Kolkata"))
+        protection_failures = []
         for episode in open_positions:
-            orders = self.ledger.exit_orders(episode_id=episode["episode_id"])
-            coordination = self.ledger.exit_coordination(episode["episode_id"])
-            if coordination and coordination["state"] in {
-                    "PREPARING", "CANCELING_PROTECTION", "VERIFYING_POSITION"}:
-                self._recover_interrupted_exit(episode, orders, coordination)
-                coordination = self.ledger.exit_coordination(episode["episode_id"])
+            try:
                 orders = self.ledger.exit_orders(episode_id=episode["episode_id"])
-            if any(row["status"] == "TRIGGERED_UNFILLED" for row in orders):
-                raise IndiaLiveExecutionBlocked("PROTECTIVE_STOP_TRIGGERED_BUT_UNFILLED")
-            active_stops = [row for row in orders if row["role"] == "PROTECTIVE_STOP"
-                            and row["status"] in {"ACCEPTED", "ACTIVE", "PARTIALLY_FILLED"}]
-            covered = sum(max(0, int(row["quantity"]) - int(row["filled_quantity"]))
-                          for row in active_stops)
-            coordination = self.ledger.exit_coordination(episode["episode_id"])
-            active_coordinated_exit = 0
-            if coordination and coordination["state"] in {"ACTIVE", "PARTIAL"}:
-                active_coordinated_exit = sum(
-                    max(0, int(row["quantity"]) - int(row["filled_quantity"]))
-                    for row in orders if row["role"] != "PROTECTIVE_STOP"
-                    and row["status"] in {"ACCEPTED", "ACTIVE", "PARTIALLY_FILLED"})
-            if covered + active_coordinated_exit < int(episode["remaining_quantity"]):
-                raise IndiaLiveExecutionBlocked("OPEN_POSITION_PROTECTION_MISSING")
-            if coordination and coordination["state"] == "ESCALATED":
-                raise IndiaLiveExecutionBlocked("EXIT_COORDINATION_ESCALATED")
-            reader = getattr(self.broker, "instrument_market_status", None)
-            instrument_market = reader(episode["instrument_id"]) if callable(reader) else market
-            if self.execution_environment == "PRODUCTION" and (
-                    self._quote_time({"timestamp": episode["opened_at"]}).astimezone(
-                        ZoneInfo("Asia/Kolkata")).date() != local_now.date()
-                    or instrument_market.session == "CONTINUOUS_TRADING_CLOSED"):
-                raise IndiaLiveExecutionBlocked("UNFLATTENED_POSITION_REQUIRES_OPERATOR_RECONCILIATION")
-            if instrument_market.is_open:
-                quote = self.broker.quote(episode["instrument_id"])
-                age = self._now() - self._quote_time(quote).astimezone(timezone.utc)
-                if age < timedelta(0) or age > self.max_quote_age:
-                    raise IndiaLiveExecutionBlocked("OPEN_POSITION_QUOTE_STALE")
-                current = self._finite_positive(quote.get("last_price"), "LIVE_QUOTE_INVALID")
-                exit_reason = "TARGET" if current >= float(episode["target_price"]) else None
-                if self.settings.max_holding_minutes:
-                    opened_at = datetime.fromisoformat(episode["opened_at"])
-                    if opened_at.tzinfo is None or opened_at.utcoffset() is None:
-                        raise IndiaLiveExecutionBlocked("POSITION_OPEN_TIMESTAMP_INVALID")
-                    if self._now() - opened_at.astimezone(timezone.utc) >= timedelta(
-                            minutes=self.settings.max_holding_minutes):
-                        exit_reason = "MAX_HOLD"
-                if self.settings.eod_exit_minutes:
-                    if self.markets is None:
-                        raise IndiaLiveExecutionBlocked("REVIEWED_XNSE_CALENDAR_UNAVAILABLE_FOR_EOD")
-                    calendar = self.markets.get("IN").calendar_for("XNSE")
-                    if not calendar.is_trading_day(local_now.date()):
-                        raise IndiaLiveExecutionBlocked("REVIEWED_XNSE_CALENDAR_COVERAGE_REQUIRED")
-                    close_at = datetime.combine(local_now.date(),
-                        calendar.close_time_on(local_now.date()),
-                        tzinfo=ZoneInfo("Asia/Kolkata"))
-                    if self.execution_environment == "PRODUCTION":
-                        instrument_close = self.broker.continuous_close_at(episode["instrument_id"], local_now)
-                        if instrument_close is None:
-                            raise IndiaLiveExecutionBlocked("SECURITY_CONTINUOUS_CUTOFF_UNVERIFIED")
-                        close_at = min(close_at, instrument_close)
-                    remaining = close_at - local_now
-                    if timedelta(0) <= remaining <= timedelta(
-                            minutes=self.settings.eod_exit_minutes):
-                        exit_reason = "END_OF_DAY"
-                if exit_reason:
+                coordination = self.ledger.exit_coordination(episode["episode_id"])
+                if coordination and coordination["state"] in {
+                        "PREPARING", "CANCELING_PROTECTION", "VERIFYING_POSITION"}:
+                    self._recover_interrupted_exit(episode, orders, coordination)
                     coordination = self.ledger.exit_coordination(episode["episode_id"])
-                    if not coordination or coordination["state"] not in {"ACTIVE", "PARTIAL"}:
-                        try:
-                            outcome = self.coordinate_exit(episode["episode_id"],
-                                                                 reason=exit_reason)
-                            action = f"{exit_reason}_EXIT_COORDINATED"
-                            detail = outcome
-                        except IndiaLiveExecutionBlocked as exc:
-                            action = f"{exit_reason}_EXIT_ESCALATED"
-                            detail = {"blocker": str(exc), "last_price": current,
-                                      "target_price": episode["target_price"]}
-                            coordination = self.ledger.exit_coordination(episode["episode_id"])
-                            if not coordination or coordination["state"] != "ESCALATED":
-                                target_alerts.append(episode["episode_id"])
-                        if not self.ledger.has_monitor_event(action=action,
-                                episode_id=episode["episode_id"]):
-                            self.ledger.record_monitor_event(action=action,
-                                episode_id=episode["episode_id"], details=detail)
-                    target_alerts.append(episode["episode_id"])
-            refreshed_coord = self.ledger.exit_coordination(episode["episode_id"])
-            if refreshed_coord and refreshed_coord["state"] == "ESCALATED":
-                raise IndiaLiveExecutionBlocked("EXIT_COORDINATION_ESCALATED")
-            refreshed_orders = self.ledger.exit_orders(episode_id=episode["episode_id"])
-            protected_qty = sum(max(0, int(row["quantity"]) - int(row["filled_quantity"]))
-                for row in refreshed_orders if row["role"] == "PROTECTIVE_STOP"
-                and row["status"] in {"ACCEPTED", "ACTIVE", "PARTIALLY_FILLED"})
-            exiting_qty = 0
-            if refreshed_coord and refreshed_coord["state"] in {"ACTIVE", "PARTIAL"}:
-                exiting_qty = sum(max(0, int(row["quantity"]) - int(row["filled_quantity"]))
-                    for row in refreshed_orders if row["role"] != "PROTECTIVE_STOP"
+                    orders = self.ledger.exit_orders(episode_id=episode["episode_id"])
+                triggered = [row for row in orders if row["status"] == "TRIGGERED_UNFILLED"]
+                if triggered:
+                    if len(triggered) == 1 and self._try_stop_reprice(episode, triggered[0]):
+                        continue
+                    raise IndiaLiveExecutionBlocked("PROTECTIVE_STOP_TRIGGERED_BUT_UNFILLED")
+                active_stops = [row for row in orders if row["role"] == "PROTECTIVE_STOP"
+                                and row["status"] in {"ACCEPTED", "ACTIVE", "PARTIALLY_FILLED"}]
+                covered = sum(max(0, int(row["quantity"]) - int(row["filled_quantity"]))
+                              for row in active_stops)
+                coordination = self.ledger.exit_coordination(episode["episode_id"])
+                active_coordinated_exit = 0
+                if coordination and coordination["state"] in {"ACTIVE", "PARTIAL"}:
+                    active_coordinated_exit = sum(
+                        max(0, int(row["quantity"]) - int(row["filled_quantity"]))
+                        for row in orders if row["role"] != "PROTECTIVE_STOP"
+                        and row["status"] in {"ACCEPTED", "ACTIVE", "PARTIALLY_FILLED"})
+                if covered + active_coordinated_exit < int(episode["remaining_quantity"]):
+                    raise IndiaLiveExecutionBlocked("OPEN_POSITION_PROTECTION_MISSING")
+                if coordination and coordination["state"] == "ESCALATED":
+                    raise IndiaLiveExecutionBlocked("EXIT_COORDINATION_ESCALATED")
+                reader = getattr(self.broker, "instrument_market_status", None)
+                instrument_market = reader(episode["instrument_id"]) if callable(reader) else market
+                if self.execution_environment == "PRODUCTION" and (
+                        self._quote_time({"timestamp": episode["opened_at"]}).astimezone(
+                            ZoneInfo("Asia/Kolkata")).date() != local_now.date()
+                        or instrument_market.session == "CONTINUOUS_TRADING_CLOSED"):
+                    raise IndiaLiveExecutionBlocked("UNFLATTENED_POSITION_REQUIRES_OPERATOR_RECONCILIATION")
+                if instrument_market.is_open:
+                    quote = self.broker.quote(episode["instrument_id"])
+                    age = self._now() - self._quote_time(quote).astimezone(timezone.utc)
+                    if age < timedelta(0) or age > self.max_quote_age:
+                        raise IndiaLiveExecutionBlocked("OPEN_POSITION_QUOTE_STALE")
+                    current = self._finite_positive(quote.get("last_price"), "LIVE_QUOTE_INVALID")
+                    exit_reason = "TARGET" if current >= float(episode["target_price"]) else None
+                    if self.settings.max_holding_minutes:
+                        opened_at = datetime.fromisoformat(episode["opened_at"])
+                        if opened_at.tzinfo is None or opened_at.utcoffset() is None:
+                            raise IndiaLiveExecutionBlocked("POSITION_OPEN_TIMESTAMP_INVALID")
+                        if self._now() - opened_at.astimezone(timezone.utc) >= timedelta(
+                                minutes=self.settings.max_holding_minutes):
+                            exit_reason = "MAX_HOLD"
+                    if self.settings.eod_exit_minutes:
+                        if self.markets is None:
+                            raise IndiaLiveExecutionBlocked("REVIEWED_XNSE_CALENDAR_UNAVAILABLE_FOR_EOD")
+                        calendar = self.markets.get("IN").calendar_for("XNSE")
+                        if not calendar.is_trading_day(local_now.date()):
+                            raise IndiaLiveExecutionBlocked("REVIEWED_XNSE_CALENDAR_COVERAGE_REQUIRED")
+                        close_at = datetime.combine(local_now.date(),
+                            calendar.close_time_on(local_now.date()),
+                            tzinfo=ZoneInfo("Asia/Kolkata"))
+                        if self.execution_environment == "PRODUCTION":
+                            instrument_close = self.broker.continuous_close_at(episode["instrument_id"], local_now)
+                            if instrument_close is None:
+                                raise IndiaLiveExecutionBlocked("SECURITY_CONTINUOUS_CUTOFF_UNVERIFIED")
+                            close_at = min(close_at, instrument_close)
+                        remaining = close_at - local_now
+                        if timedelta(0) <= remaining <= timedelta(
+                                minutes=self.settings.eod_exit_minutes):
+                            exit_reason = "END_OF_DAY"
+                    if exit_reason:
+                        coordination = self.ledger.exit_coordination(episode["episode_id"])
+                        if not coordination or coordination["state"] not in {"ACTIVE", "PARTIAL"}:
+                            try:
+                                outcome = self.coordinate_exit(episode["episode_id"],
+                                                                     reason=exit_reason)
+                                action = f"{exit_reason}_EXIT_COORDINATED"
+                                detail = outcome
+                            except IndiaLiveExecutionBlocked as exc:
+                                action = f"{exit_reason}_EXIT_ESCALATED"
+                                detail = {"blocker": str(exc), "last_price": current,
+                                          "target_price": episode["target_price"]}
+                                coordination = self.ledger.exit_coordination(episode["episode_id"])
+                                if not coordination or coordination["state"] != "ESCALATED":
+                                    target_alerts.append(episode["episode_id"])
+                            if not self.ledger.has_monitor_event(action=action,
+                                    episode_id=episode["episode_id"]):
+                                self.ledger.record_monitor_event(action=action,
+                                    episode_id=episode["episode_id"], details=detail)
+                        target_alerts.append(episode["episode_id"])
+                refreshed_coord = self.ledger.exit_coordination(episode["episode_id"])
+                if refreshed_coord and refreshed_coord["state"] == "ESCALATED":
+                    raise IndiaLiveExecutionBlocked("EXIT_COORDINATION_ESCALATED")
+                refreshed_orders = self.ledger.exit_orders(episode_id=episode["episode_id"])
+                protected_qty = sum(max(0, int(row["quantity"]) - int(row["filled_quantity"]))
+                    for row in refreshed_orders if row["role"] == "PROTECTIVE_STOP"
                     and row["status"] in {"ACCEPTED", "ACTIVE", "PARTIALLY_FILLED"})
-            if protected_qty + exiting_qty < int(episode["remaining_quantity"]):
-                raise IndiaLiveExecutionBlocked("OPEN_POSITION_PROTECTION_MISSING")
+                exiting_qty = 0
+                if refreshed_coord and refreshed_coord["state"] in {"ACTIVE", "PARTIAL"}:
+                    exiting_qty = sum(max(0, int(row["quantity"]) - int(row["filled_quantity"]))
+                        for row in refreshed_orders if row["role"] != "PROTECTIVE_STOP"
+                        and row["status"] in {"ACCEPTED", "ACTIVE", "PARTIALLY_FILLED"})
+                if protected_qty + exiting_qty < int(episode["remaining_quantity"]):
+                    raise IndiaLiveExecutionBlocked("OPEN_POSITION_PROTECTION_MISSING")
+            except Exception as exc:
+                protection_failures.append(exc)
+                if not self.ledger.has_monitor_event(action="EPISODE_PROTECTION_FAILED",
+                        episode_id=episode["episode_id"]):
+                    self.ledger.record_monitor_event(action="EPISODE_PROTECTION_FAILED",
+                        episode_id=episode["episode_id"], details={"error": type(exc).__name__})
+        if protection_failures:
+            raise protection_failures[0]
         # Entry submission independently requires a fresh MATCHED snapshot. The monitor's
         # health describes its own polling/protection coverage, so stale reconciliation
         # cannot disable ongoing stop supervision.
@@ -1125,6 +1225,47 @@ class IndiaLiveExecutionService:
                 "reconciliation_status": reconciliation["status"],
                 "stream": stream,
                 "market_open": bool(market.is_open)}
+
+    def _try_stop_reprice(self, episode: Mapping[str, Any], order: Mapping[str, Any]) -> bool:
+        """Attempt one explicitly bounded price-only modification of the existing stop."""
+        bps = self.settings.stop_reprice_max_bps
+        modify = getattr(self.broker, "modify_order", None)
+        authoritative = getattr(self.broker, "authoritative_order_status", None)
+        instrument_status = getattr(self.broker, "instrument_market_status", None)
+        if not bps or not callable(modify) or not callable(authoritative) or not callable(instrument_status):
+            return False
+        self._require_live_manual()
+        instrument = episode["instrument_id"]
+        broker_id = order["broker_order_id"]
+        attempt = order["client_order_id"]
+        if (not broker_id or not instrument_status(instrument).is_open
+                or self.ledger.has_monitor_event(action="STOP_REPRICE_INTENT", episode_id=attempt)):
+            return False
+        live_order = authoritative(broker_id)
+        if live_order.broker_state != "OPEN" or live_order.filled_quantity != 0:
+            return False
+        if self.reconcile_account_state()["status"] != "MATCHED":
+            return False
+        if self.broker.managed_sellable_quantity(instrument, int(episode["remaining_quantity"])) \
+                != int(episode["remaining_quantity"]):
+            return False
+        quote = self.broker.quote(instrument)
+        age = self._now() - self._quote_time(quote).astimezone(timezone.utc)
+        if not timedelta(0) <= age <= self.max_quote_age:
+            return False
+        price = self._finite_positive(quote.get("last_price"), "STOP_REPRICE_QUOTE_INVALID")
+        tick = self.broker.tick_size(instrument)
+        repriced = round(math.floor(price / tick + 1e-9) * tick, 8)
+        floor = float(order["stop_price"]) * (1 - bps / 10_000)
+        if not floor <= repriced < float(order["limit_price"]):
+            return False
+        with self.ledger.entry_admission():
+            if self.ledger.has_monitor_event(action="STOP_REPRICE_INTENT", episode_id=attempt):
+                return False
+            self.ledger.record_monitor_event(action="STOP_REPRICE_INTENT", episode_id=attempt,
+                details={"episode_id": episode["episode_id"], "limit_price": repriced})
+        modify(broker_id, limit_price=repriced)
+        return True
 
     def _recover_interrupted_exit(self, episode: Mapping[str, Any],
                                   orders: list[dict[str, Any]],
@@ -1267,6 +1408,7 @@ class IndiaLiveExecutionService:
             broker_state_hash=hashlib.sha256(broker_state.encode()).hexdigest() if broker_state else None,
             detail=detail)
 
+    @_with_managed_protection
     def reconcile_unknown_exit_submissions(self) -> dict[str, int]:
         """Recover exit identities from order tags; never repeat an ambiguous submit."""
         all_orders = getattr(self.broker, "all_orders", None)

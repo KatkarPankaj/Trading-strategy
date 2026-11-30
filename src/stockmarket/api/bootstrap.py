@@ -98,6 +98,7 @@ from ..core.india_live import IndiaExecutionMode, IndiaExecutionSettings
 from ..core.india_live_ledger import IndiaLiveLedger
 from ..core.india_live_execution import IndiaLiveExecutionService, estimate_india_pilot_leg
 from ..core.india_live_monitor import IndiaLiveMonitor
+from ..core.india_candidate_watch import IndiaCandidateWatch
 from ..core.protective_monitor import ProtectiveMonitor, ProtectiveMonitorSettings
 from ..core.outcome_feedback import OutcomeFeedbackService
 from ..core.strategy_lab import StrategyLabService
@@ -1238,6 +1239,12 @@ def _build_context(
                 max_backoff_seconds=monitor_backoff)
         except (TypeError, ValueError) as exc:
             raise ConfigurationError(f"invalid India live monitor settings: {exc}") from None
+    india_candidate_watch = None
+    if (india_live_executor is not None and autonomous_research is not None
+            and signal_generation is not None and trade_proposals is not None
+            and callable(getattr(india_live_broker, "stream_quote", None))):
+        india_candidate_watch = IndiaCandidateWatch(
+            india_live_executor, autonomous_research, signal_generation, trade_proposals)
     return ApiContext(settings=settings, paper=paper, live=None, store=store, health=health,
                       market_watch=market_watch,
                       api_token=token, gate=gate, recovery=recovery, markets=registry, readiness=checker,
@@ -1265,6 +1272,7 @@ def _build_context(
                       india_live_ledger=india_live_ledger,
                       india_live_executor=india_live_executor,
                       india_live_monitor=india_live_monitor,
+                      india_candidate_watch=india_candidate_watch,
                       auto_monitor_interval=auto_monitor_interval,
                       outcome_feedback=outcome_feedback,
                       strategy_ranking=strategy_ranking if strategy_lab is not None else None,
