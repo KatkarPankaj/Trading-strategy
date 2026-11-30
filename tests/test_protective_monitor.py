@@ -56,7 +56,12 @@ class ProtectiveMonitorTests(TestCase):
             entered.set()
             if not release.wait(5):
                 raise RuntimeError("test research was not released")
-            return {"run_id": "slow-research", "candidates": []}
+            return {
+                "run_id": "slow-research", "status": "COMPLETE",
+                "payload": {"shortlist": {
+                    "status": "RESEARCH_COMPLETE", "candidates": []},
+                    "failure": None},
+            }
 
         original_quote = self.ctx.paper_position_manager.quotes
 
@@ -355,7 +360,7 @@ class ProtectiveMonitorTests(TestCase):
         self.monitor.enable()
         self.assertEqual(self.monitor.run_once()["status"], "HEALTHY")
         self.assertFalse(self.monitor.status()["entry_ready"])
-        self.assertEqual(self.ctx.paper_loop.tick()["action"], "EXITS_ONLY")
+        self.assertEqual(self.ctx.paper_loop.tick()["action"], "RESEARCH_ONLY")
         response = self.f.submit(self.client, proposal["proposal_id"])
         self.assertEqual(response.json()["order"]["status"], "REJECTED")
         self.assertEqual(self.f.state(self.client)["fills"], [])
@@ -363,7 +368,7 @@ class ProtectiveMonitorTests(TestCase):
         with patch.object(self.ctx.paper_position_manager, "manage", return_value={
                 "orders": [{"status": "RECONCILE_FAILED"}], "positions": []}):
             self.assertEqual(self.monitor.run_once()["status"], "FAILED")
-        self.assertEqual(self.ctx.paper_loop.tick()["action"], "EXITS_ONLY")
+            self.assertEqual(self.ctx.paper_loop.tick()["action"], "RESEARCH_ONLY")
 
     def test_restart_restores_open_positions_and_pending_orders_before_entry_admission(self):
         proposal = self.f.propose(self.client)

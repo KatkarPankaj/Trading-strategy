@@ -1,0 +1,214 @@
+"""Single-owner, independent India position/protective-order monitor."""
+
+from __future__ import annotations
+
+import json
+import math
+import threading
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from .india_live_execution import IndiaLiveExecutionService
+from .paper_worker import PaperWorkerLease
+
+
+class IndiaLiveMonitor:
+    """Polls the injected execution service independently from research scheduling.
+
+    A cycle makes one bounded pass; retries are interval-based with capped backoff.
+    Kite's own request budget gate remains authoritative for every provider call.
+    """
+
+    def __init__(self, executor: IndiaLiveExecutionService, *, interval_seconds: float = 5,
+                 entry_interval_seconds: float = 10,
+                 reconciliation_interval_seconds: float = 60,
+                 active_position_retry_seconds: float = 5,
+                 max_backoff_seconds: float = 900,
+                 clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> None:
+        for name, value, maximum in (("interval_seconds", interval_seconds, 60),
+                                     ("entry_interval_seconds", entry_interval_seconds, 3600),
+                                     ("reconciliation_interval_seconds",
+                                      reconciliation_interval_seconds, 3600),
+                                     ("active_position_retry_seconds",
+                                      active_position_retry_seconds, 10),
+                                     ("max_backoff_seconds", max_backoff_seconds, 86400)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value) or not 5 <= value <= maximum:
+                raise ValueError(f"{name} must be finite and in [5, {maximum}]")
+        self.executor = executor
+        self.interval_seconds = float(interval_seconds)
+        self.entry_interval_seconds = float(entry_interval_seconds)
+        self.reconciliation_interval_seconds = float(reconciliation_interval_seconds)
+        self.active_position_retry_seconds = float(active_position_retry_seconds)
+        self.max_backoff_seconds = float(max_backoff_seconds)
+        self.clock = clock
+        self._stop = threading.Event()
+        self._flight = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._lease: PaperWorkerLease | None = None
+        self._failures = 0
+        self._last_result: dict[str, Any] | None = None
+        self._last_entry_run: datetime | None = None
+        self._last_reconciliation: datetime | None = None
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        path = getattr(self.executor.ledger.db, "path", None)
+        if not isinstance(path, str) or path == ":memory:":
+            raise RuntimeError("INDIA_MONITOR_REQUIRES_DEDICATED_FILE_DATABASE")
+        self._lease = PaperWorkerLease(path)
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="india-live-position-monitor",
+                                        daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 30.0) -> bool:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=max(0.1, min(float(timeout), 30.0)))
+            if thread.is_alive():
+                return False
+        self._thread = None
+        if self._lease is not None:
+            self._lease.close()
+            self._lease = None
+        try:
+            self.executor.ledger.record_monitor_health(
+                status="STOPPED", detail="monitor stopped by application shutdown",
+                consecutive_failures=self._failures)
+        except Exception:
+            pass
+        return True
+
+    def run_once(self) -> dict[str, Any]:
+        if not self._flight.acquire(blocking=False):
+            return {"status": "BUSY"}
+        try:
+            try:
+                now = self._now()
+                entries_due = self._due(now, self._last_entry_run,
+                                        self.entry_interval_seconds)
+                reconciliation_due = self._due(now, self._last_reconciliation,
+                                               self.reconciliation_interval_seconds)
+                deferred: list[str] = []
+                full_reconciliation = reconciliation_due
+                refresh_entries = entries_due
+                budget_reader = getattr(self.executor.broker, "request_budget_status", None)
+                if callable(budget_reader):
+                    budget = budget_reader()
+                    remaining = budget.get("remaining_nonessential_budget")
+                    active_entries = [row for row in self.executor.ledger.orders(limit=1000)
+                                      if row["status"] in {"ACCEPTED", "PARTIALLY_FILLED",
+                                                           "FILLED", "OUTCOME_UNKNOWN"}]
+                    active_exits = [row for row in self.executor.ledger.exit_orders()
+                                    if row["status"] not in {"CLOSED", "CANCELLED", "REJECTED", "FAILED"}]
+                    open_positions = self.executor.ledger.episodes(status="OPEN")
+                    protection_cost = (1 + len(active_exits) + len(open_positions)
+                                       + (1 if active_exits else 0))
+                    if isinstance(remaining, int) and remaining < protection_cost:
+                        raise RuntimeError(
+                            f"KITE_PROTECTION_BUDGET_INSUFFICIENT: estimated {protection_cost} requests, "
+                            f"remaining nonessential budget {remaining}")
+                    # Full account reconcile uses funds, positions, holdings, open orders,
+                    # and (for Kite production) the session orderbook plus trades. Entry
+                    # refresh can use order status + trades and may create one protection
+                    # order per newly observed fill; ambiguous-submit recovery adds history.
+                    optional_cost = (6 if full_reconciliation else 0) \
+                        + (3 * len(active_entries) + 2
+                           if refresh_entries and active_entries else 0)
+                    if isinstance(remaining, int) and remaining < protection_cost + optional_cost:
+                        if full_reconciliation:
+                            full_reconciliation = False
+                            deferred.append("full_account_reconciliation")
+                        if refresh_entries and active_entries:
+                            refresh_entries = False
+                            deferred.append("entry_order_refresh")
+                result = self.executor.monitor_once(refresh_entries=refresh_entries,
+                    full_reconciliation=full_reconciliation)
+                stream_reader = getattr(self.executor.broker, "stream_health", None)
+                stream = stream_reader() if callable(stream_reader) else None
+                if isinstance(stream, dict) and stream.get("required") \
+                        and not stream.get("healthy"):
+                    # The execution service has already attempted the REST fallback and
+                    # checked broker protection. Keep monitoring on REST, but fail health
+                    # so entry approval/submission remains blocked until streaming returns.
+                    raise RuntimeError("KITE_STREAM_UNHEALTHY_AFTER_REST_FALLBACK")
+                if refresh_entries:
+                    self._last_entry_run = now
+                if full_reconciliation:
+                    self._last_reconciliation = now
+                result = {**result, "cadence": self.cadence_status(),
+                          "budget_deferred": deferred}
+            except Exception as exc:
+                self._failures += 1
+                detail = f"{type(exc).__name__}: {str(exc)[:300]}"
+                controls = self.executor.ledger.control()
+                if not controls["entries_paused"]:
+                    self.executor.ledger.pause_entries(actor="india-protective-monitor",
+                        note=f"entries paused after monitor failure: {detail[:400]}")
+                for episode in self.executor.ledger.episodes(status="OPEN"):
+                    if not self.executor.ledger.has_monitor_event(
+                            action="PROTECTION_MONITOR_FAILED",
+                            episode_id=episode["episode_id"]):
+                        self.executor.ledger.record_monitor_event(
+                            action="PROTECTION_MONITOR_FAILED",
+                            episode_id=episode["episode_id"],
+                            details={"detail": detail, "broker_protection_left_unchanged": True})
+                health = self.executor.ledger.record_monitor_health(
+                    status="FAILED", detail=detail,
+                    consecutive_failures=self._failures)
+                return {"status": "FAILED", "health": health, "error": detail}
+            self._failures = 0
+            self._last_result = result
+            health = self.executor.ledger.record_monitor_health(
+                status="HEALTHY", detail=json.dumps(result, sort_keys=True),
+                consecutive_failures=0)
+            return {"status": "HEALTHY", "health": health, "result": result}
+        finally:
+            self._flight.release()
+
+    def status(self) -> dict[str, Any]:
+        health = self.executor.ledger.monitor_health()
+        return {"enabled": self._thread is not None and self._thread.is_alive(),
+                **self.cadence_status(),
+                "active_position_retry_seconds": self.active_position_retry_seconds,
+                "max_backoff_seconds": self.max_backoff_seconds,
+                "consecutive_failures": self._failures,
+                "last_result": self._last_result, "persisted_health": health}
+
+    def cadence_status(self) -> dict[str, float]:
+        return {"protective_order_interval_seconds": self.interval_seconds,
+                "open_position_interval_seconds": self.interval_seconds,
+                "entry_monitor_interval_seconds": self.entry_interval_seconds,
+                "full_reconciliation_interval_seconds": self.reconciliation_interval_seconds}
+
+    @staticmethod
+    def _due(now: datetime, previous: datetime | None, interval: float) -> bool:
+        if previous is None:
+            return True
+        return (now - previous).total_seconds() >= interval
+
+    def _now(self) -> datetime:
+        value = self.clock()
+        if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("India monitor clock must return a timezone-aware datetime")
+        return value.astimezone(timezone.utc)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            outcome = self.run_once()
+            if outcome.get("status") == "FAILED":
+                has_open_positions = bool(self.executor.ledger.episodes(status="OPEN"))
+                if has_open_positions:
+                    # Keep checking for a permitted recovery opportunity; never wait for
+                    # a long backoff while managed exposure is open. Budget checks are local.
+                    delay = self.active_position_retry_seconds
+                else:
+                    multiplier = 2 ** min(max(0, self._failures - 1), 8)
+                    delay = min(self.interval_seconds * multiplier, self.max_backoff_seconds)
+            else:
+                delay = self.interval_seconds
+            self._stop.wait(delay)
+

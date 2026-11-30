@@ -1,91 +1,99 @@
 {
-	"version": "2.0.0",
-	"tasks": [
-		{
-			"label": "Start Personal Research API",
-			"type": "shell",
-			"command": "$env:PYTHONPATH=\u0027src\u0027; $env:APP_ENV=\u0027development\u0027; $env:TRADING_MODE=\u0027paper\u0027; $env:ENABLE_LIVE_TRADING=\u0027false\u0027; $env:PERSONAL_RESEARCH=\u0027true\u0027; $env:INSTRUMENT_BOOTSTRAP=\u0027development\u0027; $env:MARKETS=\u0027IN\u0027; $env:BASE_CURRENCY=\u0027INR\u0027; $env:DATA_PROVIDER=\u0027yahoo\u0027; $env:DATA_PROVIDER_IN=\u0027yahoo\u0027; $env:DATABASE_URL=\u0027sqlite:///outputs/paper_india.db\u0027; $env:ENTRY_WINDOW_START=\u002709:45\u0027; $env:ENTRY_WINDOW_END=\u002715:00\u0027; $env:MAX_POSITION_QUANTITY=\u002720\u0027; $env:MAX_ORDER_NOTIONAL=\u002725000\u0027; $env:API_TOKEN_FILE=\u0027secrets\\local_dashboard.secret\u0027; if (-not (Test-Path -LiteralPath \u0027secrets\\ollama_local_api_key.txt\u0027)) { throw \u0027Install the local Ollama key placeholder before starting India AI research.\u0027 }; $env:AI_BASE_URL=\u0027http://127.0.0.1:11434/v1\u0027; $env:AI_MODEL=\u0027qwen3:8b\u0027; $env:AI_API_KEY_FILE=\u0027secrets\\ollama_local_api_key.txt\u0027; $env:AI_TIMEOUT_SECONDS=\u0027120\u0027; $env:AI_CONTEXT_WINDOW_TOKENS=\u00278192\u0027; \u0026 \u0027${command:python.interpreterPath}\u0027 \u0027scripts\\ensure_local_ollama.py\u0027 --base-url $env:AI_BASE_URL --model $env:AI_MODEL; if (Test-Path Env:AI_API_KEY) { Remove-Item Env:AI_API_KEY }; \u0026 \u0027${command:python.interpreterPath}\u0027 -m uvicorn stockmarket.api.bootstrap:create_app_from_env --factory --host 127.0.0.1 --port 8001 --workers 1",
-			"isBackground": true,
-			"problemMatcher": []
-		},
-		{
-			"label": "Start US Paper Auto-Loop API",
-			"type": "shell",
-			"options": {
-				"env": {
-					"AUTO_MIGRATE": "false",
-					"MAX_OPEN_POSITIONS": "1",
-					"MAX_TRADES_PER_DAY": "2",
-					"MAX_ORDER_NOTIONAL": "5000",
-					"MAX_POSITION_QUANTITY": "20",
-					"RISK_PER_TRADE_PCT": "0.0025",
-					"MAX_DAILY_LOSS_PCT": "0.01",
-					"MAX_DRAWDOWN_PCT": "0.05",
-					"MAX_POSITION_NOTIONAL_PCT": "0.1",
-					"MAX_TOTAL_NOTIONAL_PCT": "0.1",
-					"AUTONOMOUS_RESEARCH_SETTINGS": "{\"max_candidates\":25,\"max_concurrency\":2}",
-					"PAPER_AUTO_LOOP_UNIVERSE": "US_ALL",
-					"SCANNER_UNIVERSES": "[{\"universe_id\":\"US_ALL\",\"name\":\"All registered US instruments\",\"markets\":[\"US\"],\"asset_classes\":[\"EQUITY\",\"ETF\"]},{\"universe_id\":\"US_PAPER_LEARNING\",\"name\":\"US PAPER learning set: broad-market ETFs and diverse large-cap equities\",\"markets\":[\"US\"],\"asset_classes\":[\"EQUITY\",\"ETF\"],\"instrument_ids\":[\"ARCX:SPY\",\"XNAS:QQQ\",\"XNAS:AAPL\",\"XNAS:AMZN\",\"XNYS:JPM\",\"XNYS:JNJ\",\"XNYS:XOM\",\"XNYS:CAT\"]}]",
-					"TWELVEDATA_REQUESTS_PER_MINUTE_US": "8",
-					"TWELVEDATA_DAILY_CREDITS_US": "800",
-					"TWELVEDATA_SAFETY_RESERVE_PCT_US": "30",
-					"TWELVEDATA_US_ALLOCATION_CONFIRMED": "false",
-					"TWELVEDATA_DAILY_USED_BASELINE_US": "",
-					"TWELVEDATA_QUOTA_EVIDENCE_AT_US": "",
-					"AI_MAX_INPUT_CHARS": "16000",
-					"CANDIDATE_RESEARCH_SETTINGS": "{\"news_max_items\":5,\"max_candidates\":25,\"max_concurrency\":2}",
-					"NEWS_PROVIDER": "finnhub",
-					"FINNHUB_API_KEY_FILE": "secrets\\finhub-api-key",
-					"FINNHUB_API_KEY": "",
-					"RESEARCH_SESSIONS": "{\"US\":{\"opening_range_minutes\":15,\"entry_cutoff\":\"15:30\",\"square_off\":\"15:50\",\"late_entry_start\":\"12:00\"}}"
-				}
-			},
-			"command": "$env:PYTHONPATH='src'; $env:APP_ENV='development'; $env:TRADING_MODE='paper'; $env:ENABLE_LIVE_TRADING='false'; $env:PERSONAL_RESEARCH='false'; $env:INSTRUMENT_BOOTSTRAP='none'; $env:INSTRUMENT_MASTER_FILE='config\\instruments_us_paper.json'; $env:MARKETS='US'; $env:BASE_CURRENCY='USD'; $env:DATA_PROVIDER='twelvedata'; $env:TWELVEDATA_API_KEY_FILE='secrets\\twelvedata_api_key.txt'; if (-not $env:TWELVEDATA_REQUESTS_PER_MINUTE) { $env:TWELVEDATA_REQUESTS_PER_MINUTE='8' }; $env:DATABASE_URL='sqlite:///outputs/paper_auto_us.db'; $env:ENTRY_WINDOW_START='09:45'; $env:ENTRY_WINDOW_END='15:30'; $env:MAX_POSITION_QUANTITY='20'; $env:MAX_ORDER_NOTIONAL='5000'; $env:KILL_SWITCH_AUTO='true'; $env:API_TOKEN_FILE='secrets\\local_dashboard.secret'; $env:AI_BASE_URL='http://127.0.0.1:11434/v1'; $env:AI_MODEL='qwen3:8b'; $env:AI_API_KEY_FILE='secrets\\ollama_local_api_key.txt'; $env:AI_TIMEOUT_SECONDS='120'; $env:AI_CONTEXT_WINDOW_TOKENS='8192'; & '${command:python.interpreterPath}' 'scripts\\ensure_local_ollama.py' --base-url $env:AI_BASE_URL --model $env:AI_MODEL; if (Test-Path Env:AI_API_KEY) { Remove-Item Env:AI_API_KEY }; $env:PAPER_AUTO_LOOP='true'; $env:PAPER_AUTO_LOOP_MARKET='US'; $env:PAPER_AUTO_LOOP_INTERVAL_MINUTES='30'; $env:PAPER_AUTO_LOOP_TOP_N='8'; $env:PAPER_MONITOR_INTERVAL_SECONDS='60'; $env:PAPER_EOD_FLATTEN_MINUTES='10'; $env:PAPER_DISCOVERY_ENABLED='true'; $env:PAPER_DISCOVERY_HOLD_MINUTES='30'; $env:AUTOMATIC_EVIDENCE_MAX_AGE_DAYS='90'; $env:PAPER_EXPLORATORY_AUTO_ENTRIES='true'; $env:PROJECT_PYTHON='${command:python.interpreterPath}'; $quotaEnv = & $env:PROJECT_PYTHON 'scripts\\prepare_twelvedata_quota.py' --market US --emit-env; if ($LASTEXITCODE -ne 0) { throw 'Twelve Data quota preflight failed.' }; foreach ($quotaSetting in $quotaEnv) { $quotaPair = $quotaSetting -split '=', 2; if ($quotaPair.Length -ne 2 -or $quotaPair[0] -notmatch '^TWELVEDATA_') { throw 'Invalid quota preflight output; API not started.' }; [Environment]::SetEnvironmentVariable($quotaPair[0], $quotaPair[1], 'Process') }; Write-Host 'Twelve Data quota preflight passed; runtime allocation loaded.' & '${command:python.interpreterPath}' -m uvicorn stockmarket.api.bootstrap:create_app_from_env --factory --host 127.0.0.1 --port 8000 --workers 1",
-			"isBackground": true,
-			"problemMatcher": []
-		},
-		{
-			"label": "Start existing US paper account (no universe import)",
-			"type": "shell",
-			"options": {
-				"env": {
-					"AUTO_MIGRATE": "false",
-					"MAX_OPEN_POSITIONS": "1",
-					"MAX_TRADES_PER_DAY": "2",
-					"MAX_ORDER_NOTIONAL": "5000",
-					"MAX_POSITION_QUANTITY": "20",
-					"RISK_PER_TRADE_PCT": "0.0025",
-					"MAX_DAILY_LOSS_PCT": "0.01",
-					"MAX_DRAWDOWN_PCT": "0.05",
-					"MAX_POSITION_NOTIONAL_PCT": "0.1",
-					"MAX_TOTAL_NOTIONAL_PCT": "0.1",
-					"AUTONOMOUS_RESEARCH_SETTINGS": "{\"max_candidates\":25,\"max_concurrency\":2}",
-					"PAPER_AUTO_LOOP_UNIVERSE": "US_ALL",
-					"SCANNER_UNIVERSES": "[{\"universe_id\":\"US_ALL\",\"name\":\"All registered US instruments\",\"markets\":[\"US\"],\"asset_classes\":[\"EQUITY\",\"ETF\"]},{\"universe_id\":\"US_PAPER_LEARNING\",\"name\":\"US PAPER learning set: broad-market ETFs and diverse large-cap equities\",\"markets\":[\"US\"],\"asset_classes\":[\"EQUITY\",\"ETF\"],\"instrument_ids\":[\"ARCX:SPY\",\"XNAS:QQQ\",\"XNAS:AAPL\",\"XNAS:AMZN\",\"XNYS:JPM\",\"XNYS:JNJ\",\"XNYS:XOM\",\"XNYS:CAT\"]}]",
-					"TWELVEDATA_REQUESTS_PER_MINUTE_US": "8",
-					"TWELVEDATA_DAILY_CREDITS_US": "800",
-					"TWELVEDATA_SAFETY_RESERVE_PCT_US": "30",
-					"TWELVEDATA_US_ALLOCATION_CONFIRMED": "false",
-					"TWELVEDATA_DAILY_USED_BASELINE_US": "",
-					"TWELVEDATA_QUOTA_EVIDENCE_AT_US": "",
-					"AI_MAX_INPUT_CHARS": "16000",
-					"CANDIDATE_RESEARCH_SETTINGS": "{\"news_max_items\":5,\"max_candidates\":25,\"max_concurrency\":2}",
-					"NEWS_PROVIDER": "finnhub",
-					"FINNHUB_API_KEY_FILE": "secrets\\finhub-api-key",
-					"FINNHUB_API_KEY": "",
-					"RESEARCH_SESSIONS": "{\"US\":{\"opening_range_minutes\":15,\"entry_cutoff\":\"15:30\",\"square_off\":\"15:50\",\"late_entry_start\":\"12:00\"}}"
-				}
-			},
-			"command": "$env:PYTHONPATH='src'; $env:APP_ENV='development'; $env:TRADING_MODE='paper'; $env:ENABLE_LIVE_TRADING='false'; $env:PERSONAL_RESEARCH='false'; $env:INSTRUMENT_BOOTSTRAP='none'; $env:INSTRUMENT_MASTER_FILE=''; $env:MARKETS='US'; $env:BASE_CURRENCY='USD'; $env:DATA_PROVIDER='twelvedata'; $env:TWELVEDATA_API_KEY_FILE='secrets\\twelvedata_api_key.txt'; if (-not $env:TWELVEDATA_REQUESTS_PER_MINUTE) { $env:TWELVEDATA_REQUESTS_PER_MINUTE='8' }; $env:DATABASE_URL='sqlite:///outputs/paper_auto_us.db'; $env:ENTRY_WINDOW_START='09:45'; $env:ENTRY_WINDOW_END='15:30'; $env:MAX_POSITION_QUANTITY='20'; $env:MAX_ORDER_NOTIONAL='5000'; $env:KILL_SWITCH_AUTO='true'; $env:API_TOKEN_FILE='secrets\\local_dashboard.secret'; $env:AI_BASE_URL='http://127.0.0.1:11434/v1'; $env:AI_MODEL='qwen3:8b'; $env:AI_API_KEY_FILE='secrets\\ollama_local_api_key.txt'; $env:AI_TIMEOUT_SECONDS='120'; $env:AI_CONTEXT_WINDOW_TOKENS='8192'; & '${command:python.interpreterPath}' 'scripts\\ensure_local_ollama.py' --base-url $env:AI_BASE_URL --model $env:AI_MODEL; if (Test-Path Env:AI_API_KEY) { Remove-Item Env:AI_API_KEY }; $env:PAPER_AUTO_LOOP='true'; $env:PAPER_AUTO_LOOP_MARKET='US'; $env:PAPER_AUTO_LOOP_INTERVAL_MINUTES='30'; $env:PAPER_AUTO_LOOP_TOP_N='8'; $env:PAPER_MONITOR_INTERVAL_SECONDS='60'; $env:PAPER_EOD_FLATTEN_MINUTES='10'; $env:PAPER_DISCOVERY_ENABLED='true'; $env:PAPER_DISCOVERY_HOLD_MINUTES='30'; $env:AUTOMATIC_EVIDENCE_MAX_AGE_DAYS='90'; $env:PAPER_EXPLORATORY_AUTO_ENTRIES='true'; $env:PROJECT_PYTHON='${command:python.interpreterPath}'; $quotaEnv = & $env:PROJECT_PYTHON 'scripts\\prepare_twelvedata_quota.py' --market US --emit-env; if ($LASTEXITCODE -ne 0) { throw 'Twelve Data quota preflight failed.' }; foreach ($quotaSetting in $quotaEnv) { $quotaPair = $quotaSetting -split '=', 2; if ($quotaPair.Length -ne 2 -or $quotaPair[0] -notmatch '^TWELVEDATA_') { throw 'Invalid quota preflight output; API not started.' }; [Environment]::SetEnvironmentVariable($quotaPair[0], $quotaPair[1], 'Process') }; Write-Host 'Twelve Data quota preflight passed; runtime allocation loaded.' & '${command:python.interpreterPath}' -m uvicorn stockmarket.api.bootstrap:create_app_from_env --factory --host 127.0.0.1 --port 8000 --workers 1",
-			"isBackground": true,
-			"problemMatcher": []
-		},
-		{
-			"label": "Start platform PAPER dashboard",
-			"type": "shell",
-			"command": "$env:PYTHONPATH='src'; $env:API_BASE_URL='http://127.0.0.1:8000'; $env:API_BASE_URL_US='http://127.0.0.1:8000'; $env:API_BASE_URL_IN='http://127.0.0.1:8001'; $env:API_TOKEN_FILE='secrets\\local_dashboard.secret'; & '${command:python.interpreterPath}' -m streamlit run dashboard_app.py --server.address 127.0.0.1 --server.port 8501 --server.headless true",
-			"isBackground": true,
-			"problemMatcher": []
-		}
-	]
+    "version":  "2.0.0",
+    "tasks":  [
+                  {
+                      "label":  "Start Personal Research API",
+                      "type":  "shell",
+                      "command":  "$env:PYTHONPATH=\u0027src\u0027; $env:APP_ENV=\u0027development\u0027; $env:TRADING_MODE=\u0027paper\u0027; $env:ENABLE_LIVE_TRADING=\u0027false\u0027; $env:PERSONAL_RESEARCH=\u0027true\u0027; $env:INSTRUMENT_BOOTSTRAP=\u0027development\u0027; $env:MARKETS=\u0027IN\u0027; $env:BASE_CURRENCY=\u0027INR\u0027; $env:DATA_PROVIDER=\u0027yahoo\u0027; $env:DATA_PROVIDER_IN=\u0027yahoo\u0027; $env:DATABASE_URL=\u0027sqlite:///outputs/paper_india.db\u0027; $env:ENTRY_WINDOW_START=\u002709:45\u0027; $env:ENTRY_WINDOW_END=\u002715:00\u0027; $env:MAX_POSITION_QUANTITY=\u002720\u0027; $env:MAX_ORDER_NOTIONAL=\u002725000\u0027; $env:API_TOKEN_FILE=\u0027secrets\\local_dashboard.secret\u0027; $env:AI_BASE_URL=\u0027https://api.openai.com/v1\u0027; $env:AI_MODEL=\u0027gpt-6-luna\u0027; $env:AI_API_KEY_FILE=\u0027secrets\\New_apikEY\u0027; $env:AI_TIMEOUT_SECONDS=\u0027120\u0027; $env:AI_CONTEXT_WINDOW_TOKENS=\u002732768\u0027; $env:AI_MAX_OUTPUT_TOKENS=\u00272048\u0027; $env:AI_TOKEN_BUDGET=\u0027150000\u0027; \u0026 \u0027.\\.venv-dev\\Scripts\\python.exe\u0027 \u0027scripts\\ensure_openai_model.py\u0027 --base-url $env:AI_BASE_URL --model $env:AI_MODEL --api-key-file $env:AI_API_KEY_FILE; if (Test-Path Env:AI_API_KEY) { Remove-Item Env:AI_API_KEY }; \u0026 \u0027.\\.venv-dev\\Scripts\\python.exe\u0027 -m uvicorn stockmarket.api.bootstrap:create_app_from_env --factory --host 127.0.0.1 --port 8001 --workers 1",
+                      "isBackground":  true,
+                      "problemMatcher":  [
+
+                                         ]
+                  },
+                  {
+                      "label":  "Start US Paper Auto-Loop API",
+                      "type":  "shell",
+                      "options":  {
+                                      "env":  {
+                                                  "AUTO_MIGRATE":  "false",
+                                                  "MAX_OPEN_POSITIONS":  "1",
+                                                  "MAX_TRADES_PER_DAY":  "2",
+                                                  "MAX_ORDER_NOTIONAL":  "5000",
+                                                  "MAX_POSITION_QUANTITY":  "20",
+                                                  "RISK_PER_TRADE_PCT":  "0.0025",
+                                                  "MAX_DAILY_LOSS_PCT":  "0.01",
+                                                  "MAX_DRAWDOWN_PCT":  "0.05",
+                                                  "MAX_POSITION_NOTIONAL_PCT":  "0.1",
+                                                  "MAX_TOTAL_NOTIONAL_PCT":  "0.1",
+                                                  "AUTONOMOUS_RESEARCH_SETTINGS":  "{\"max_candidates\":25,\"max_concurrency\":2}",
+                                                  "PAPER_AUTO_LOOP_UNIVERSE":  "US_ALL",
+                                                  "SCANNER_UNIVERSES":  "[{\"universe_id\":\"US_ALL\",\"name\":\"All registered US instruments\",\"markets\":[\"US\"],\"asset_classes\":[\"EQUITY\",\"ETF\"]},{\"universe_id\":\"US_PAPER_LEARNING\",\"name\":\"US PAPER learning set: broad-market ETFs and diverse large-cap equities\",\"markets\":[\"US\"],\"asset_classes\":[\"EQUITY\",\"ETF\"],\"instrument_ids\":[\"ARCX:SPY\",\"XNAS:QQQ\",\"XNAS:AAPL\",\"XNAS:AMZN\",\"XNYS:JPM\",\"XNYS:JNJ\",\"XNYS:XOM\",\"XNYS:CAT\"]}]",
+                                                  "TWELVEDATA_REQUESTS_PER_MINUTE_US":  "8",
+                                                  "TWELVEDATA_DAILY_CREDITS_US":  "800",
+                                                  "TWELVEDATA_SAFETY_RESERVE_PCT_US":  "30",
+                                                  "TWELVEDATA_US_ALLOCATION_CONFIRMED":  "false",
+                                                  "TWELVEDATA_DAILY_USED_BASELINE_US":  "",
+                                                  "TWELVEDATA_QUOTA_EVIDENCE_AT_US":  "",
+                                                  "AI_MAX_INPUT_CHARS":  "16000",
+                                                  "CANDIDATE_RESEARCH_SETTINGS":  "{\"news_max_items\":5,\"max_candidates\":25,\"max_concurrency\":2}",
+                                                  "NEWS_PROVIDER":  "finnhub",
+                                                  "FINNHUB_API_KEY_FILE":  "secrets\\finhub-api-key",
+                                                  "FINNHUB_API_KEY":  "",
+                                                  "RESEARCH_SESSIONS":  "{\"US\":{\"opening_range_minutes\":15,\"entry_cutoff\":\"15:30\",\"square_off\":\"15:50\",\"late_entry_start\":\"12:00\"}}"
+                                              }
+                                  },
+                      "command":  "$env:PYTHONPATH=\u0027src\u0027; $env:APP_ENV=\u0027development\u0027; $env:TRADING_MODE=\u0027paper\u0027; $env:ENABLE_LIVE_TRADING=\u0027false\u0027; $env:PERSONAL_RESEARCH=\u0027false\u0027; $env:INSTRUMENT_BOOTSTRAP=\u0027none\u0027; $env:INSTRUMENT_MASTER_FILE=\u0027config\\instruments_us_paper.json\u0027; $env:MARKETS=\u0027US\u0027; $env:BASE_CURRENCY=\u0027USD\u0027; $env:DATA_PROVIDER=\u0027twelvedata\u0027; $env:TWELVEDATA_API_KEY_FILE=\u0027secrets\\twelvedata_api_key.txt\u0027; if (-not $env:TWELVEDATA_REQUESTS_PER_MINUTE) { $env:TWELVEDATA_REQUESTS_PER_MINUTE=\u00278\u0027 }; $env:DATABASE_URL=\u0027sqlite:///outputs/paper_auto_us.db\u0027; $env:ENTRY_WINDOW_START=\u002709:45\u0027; $env:ENTRY_WINDOW_END=\u002715:30\u0027; $env:MAX_POSITION_QUANTITY=\u002720\u0027; $env:MAX_ORDER_NOTIONAL=\u00275000\u0027; $env:KILL_SWITCH_AUTO=\u0027true\u0027; $env:API_TOKEN_FILE=\u0027secrets\\local_dashboard.secret\u0027; $env:AI_BASE_URL=\u0027https://api.openai.com/v1\u0027; $env:AI_MODEL=\u0027gpt-6-luna\u0027; $env:AI_API_KEY_FILE=\u0027secrets\\New_apikEY\u0027; $env:AI_TIMEOUT_SECONDS=\u0027120\u0027; $env:AI_CONTEXT_WINDOW_TOKENS=\u002732768\u0027; $env:AI_MAX_OUTPUT_TOKENS=\u00272048\u0027; $env:AI_TOKEN_BUDGET=\u0027150000\u0027; \u0026 \u0027.\\.venv-dev\\Scripts\\python.exe\u0027 \u0027scripts\\ensure_openai_model.py\u0027 --base-url $env:AI_BASE_URL --model $env:AI_MODEL --api-key-file $env:AI_API_KEY_FILE; if (Test-Path Env:AI_API_KEY) { Remove-Item Env:AI_API_KEY }; $env:PAPER_AUTO_LOOP=\u0027true\u0027; $env:PAPER_AUTO_LOOP_MARKET=\u0027US\u0027; $env:PAPER_AUTO_LOOP_INTERVAL_MINUTES=\u002730\u0027; $env:PAPER_AUTO_LOOP_TOP_N=\u002725\u0027; $env:PAPER_MONITOR_INTERVAL_SECONDS=\u002760\u0027; $env:PAPER_EOD_FLATTEN_MINUTES=\u002710\u0027; $env:PAPER_DISCOVERY_ENABLED=\u0027true\u0027; $env:PAPER_DISCOVERY_HOLD_MINUTES=\u002730\u0027; $env:AUTOMATIC_EVIDENCE_MAX_AGE_DAYS=\u002790\u0027; $env:PAPER_EXPLORATORY_AUTO_ENTRIES=\u0027true\u0027; $env:PROJECT_PYTHON=\u0027.\\.venv-dev\\Scripts\\python.exe\u0027; $quotaEnv = \u0026 $env:PROJECT_PYTHON \u0027scripts\\prepare_twelvedata_quota.py\u0027 --market US --emit-env; if ($LASTEXITCODE -ne 0) { throw \u0027Twelve Data quota preflight failed.\u0027 }; foreach ($quotaSetting in $quotaEnv) { $quotaPair = $quotaSetting -split \u0027=\u0027, 2; if ($quotaPair.Length -ne 2 -or $quotaPair[0] -notmatch \u0027^TWELVEDATA_\u0027) { throw \u0027Invalid quota preflight output; API not started.\u0027 }; [Environment]::SetEnvironmentVariable($quotaPair[0], $quotaPair[1], \u0027Process\u0027) }; Write-Host \u0027Twelve Data quota preflight passed; runtime allocation loaded.\u0027; \u0026 \u0027.\\.venv-dev\\Scripts\\python.exe\u0027 -m uvicorn stockmarket.api.bootstrap:create_app_from_env --factory --host 127.0.0.1 --port 8000 --workers 1",
+                      "isBackground":  true,
+                      "problemMatcher":  [
+
+                                         ]
+                  },
+                  {
+                      "label":  "Start existing US paper account (no universe import)",
+                      "type":  "shell",
+                      "options":  {
+                                      "env":  {
+                                                  "AUTO_MIGRATE":  "false",
+                                                  "MAX_OPEN_POSITIONS":  "1",
+                                                  "MAX_TRADES_PER_DAY":  "2",
+                                                  "MAX_ORDER_NOTIONAL":  "5000",
+                                                  "MAX_POSITION_QUANTITY":  "20",
+                                                  "RISK_PER_TRADE_PCT":  "0.0025",
+                                                  "MAX_DAILY_LOSS_PCT":  "0.01",
+                                                  "MAX_DRAWDOWN_PCT":  "0.05",
+                                                  "MAX_POSITION_NOTIONAL_PCT":  "0.1",
+                                                  "MAX_TOTAL_NOTIONAL_PCT":  "0.1",
+                                                  "AUTONOMOUS_RESEARCH_SETTINGS":  "{\"max_candidates\":25,\"max_concurrency\":2}",
+                                                  "PAPER_AUTO_LOOP_UNIVERSE":  "US_ALL",
+                                                  "SCANNER_UNIVERSES":  "[{\"universe_id\":\"US_ALL\",\"name\":\"All registered US instruments\",\"markets\":[\"US\"],\"asset_classes\":[\"EQUITY\",\"ETF\"]},{\"universe_id\":\"US_PAPER_LEARNING\",\"name\":\"US PAPER learning set: broad-market ETFs and diverse large-cap equities\",\"markets\":[\"US\"],\"asset_classes\":[\"EQUITY\",\"ETF\"],\"instrument_ids\":[\"ARCX:SPY\",\"XNAS:QQQ\",\"XNAS:AAPL\",\"XNAS:AMZN\",\"XNYS:JPM\",\"XNYS:JNJ\",\"XNYS:XOM\",\"XNYS:CAT\"]}]",
+                                                  "TWELVEDATA_REQUESTS_PER_MINUTE_US":  "8",
+                                                  "TWELVEDATA_DAILY_CREDITS_US":  "800",
+                                                  "TWELVEDATA_SAFETY_RESERVE_PCT_US":  "30",
+                                                  "TWELVEDATA_US_ALLOCATION_CONFIRMED":  "false",
+                                                  "TWELVEDATA_DAILY_USED_BASELINE_US":  "",
+                                                  "TWELVEDATA_QUOTA_EVIDENCE_AT_US":  "",
+                                                  "AI_MAX_INPUT_CHARS":  "16000",
+                                                  "CANDIDATE_RESEARCH_SETTINGS":  "{\"news_max_items\":5,\"max_candidates\":25,\"max_concurrency\":2}",
+                                                  "NEWS_PROVIDER":  "finnhub",
+                                                  "FINNHUB_API_KEY_FILE":  "secrets\\finhub-api-key",
+                                                  "FINNHUB_API_KEY":  "",
+                                                  "RESEARCH_SESSIONS":  "{\"US\":{\"opening_range_minutes\":15,\"entry_cutoff\":\"15:30\",\"square_off\":\"15:50\",\"late_entry_start\":\"12:00\"}}"
+                                              }
+                                  },
+                      "command":  "$env:PYTHONPATH=\u0027src\u0027; $env:APP_ENV=\u0027development\u0027; $env:TRADING_MODE=\u0027paper\u0027; $env:ENABLE_LIVE_TRADING=\u0027false\u0027; $env:PERSONAL_RESEARCH=\u0027false\u0027; $env:INSTRUMENT_BOOTSTRAP=\u0027none\u0027; $env:INSTRUMENT_MASTER_FILE=\u0027\u0027; $env:MARKETS=\u0027US\u0027; $env:BASE_CURRENCY=\u0027USD\u0027; $env:DATA_PROVIDER=\u0027twelvedata\u0027; $env:TWELVEDATA_API_KEY_FILE=\u0027secrets\\twelvedata_api_key.txt\u0027; if (-not $env:TWELVEDATA_REQUESTS_PER_MINUTE) { $env:TWELVEDATA_REQUESTS_PER_MINUTE=\u00278\u0027 }; $env:DATABASE_URL=\u0027sqlite:///outputs/paper_auto_us.db\u0027; $env:ENTRY_WINDOW_START=\u002709:45\u0027; $env:ENTRY_WINDOW_END=\u002715:30\u0027; $env:MAX_POSITION_QUANTITY=\u002720\u0027; $env:MAX_ORDER_NOTIONAL=\u00275000\u0027; $env:KILL_SWITCH_AUTO=\u0027true\u0027; $env:API_TOKEN_FILE=\u0027secrets\\local_dashboard.secret\u0027; $env:AI_BASE_URL=\u0027https://api.openai.com/v1\u0027; $env:AI_MODEL=\u0027gpt-6-luna\u0027; $env:AI_API_KEY_FILE=\u0027secrets\\New_apikEY\u0027; $env:AI_TIMEOUT_SECONDS=\u0027120\u0027; $env:AI_CONTEXT_WINDOW_TOKENS=\u002732768\u0027; $env:AI_MAX_OUTPUT_TOKENS=\u00272048\u0027; $env:AI_TOKEN_BUDGET=\u0027150000\u0027; \u0026 \u0027.\\.venv-dev\\Scripts\\python.exe\u0027 \u0027scripts\\ensure_openai_model.py\u0027 --base-url $env:AI_BASE_URL --model $env:AI_MODEL --api-key-file $env:AI_API_KEY_FILE; if (Test-Path Env:AI_API_KEY) { Remove-Item Env:AI_API_KEY }; $env:PAPER_AUTO_LOOP=\u0027true\u0027; $env:PAPER_AUTO_LOOP_MARKET=\u0027US\u0027; $env:PAPER_AUTO_LOOP_INTERVAL_MINUTES=\u002730\u0027; $env:PAPER_AUTO_LOOP_TOP_N=\u002725\u0027; $env:PAPER_MONITOR_INTERVAL_SECONDS=\u002760\u0027; $env:PAPER_EOD_FLATTEN_MINUTES=\u002710\u0027; $env:PAPER_DISCOVERY_ENABLED=\u0027true\u0027; $env:PAPER_DISCOVERY_HOLD_MINUTES=\u002730\u0027; $env:AUTOMATIC_EVIDENCE_MAX_AGE_DAYS=\u002790\u0027; $env:PAPER_EXPLORATORY_AUTO_ENTRIES=\u0027true\u0027; $env:PROJECT_PYTHON=\u0027.\\.venv-dev\\Scripts\\python.exe\u0027; $quotaEnv = \u0026 $env:PROJECT_PYTHON \u0027scripts\\prepare_twelvedata_quota.py\u0027 --market US --emit-env; if ($LASTEXITCODE -ne 0) { throw \u0027Twelve Data quota preflight failed.\u0027 }; foreach ($quotaSetting in $quotaEnv) { $quotaPair = $quotaSetting -split \u0027=\u0027, 2; if ($quotaPair.Length -ne 2 -or $quotaPair[0] -notmatch \u0027^TWELVEDATA_\u0027) { throw \u0027Invalid quota preflight output; API not started.\u0027 }; [Environment]::SetEnvironmentVariable($quotaPair[0], $quotaPair[1], \u0027Process\u0027) }; Write-Host \u0027Twelve Data quota preflight passed; runtime allocation loaded.\u0027; \u0026 \u0027.\\.venv-dev\\Scripts\\python.exe\u0027 -m uvicorn stockmarket.api.bootstrap:create_app_from_env --factory --host 127.0.0.1 --port 8000 --workers 1",
+                      "isBackground":  true,
+                      "problemMatcher":  [
+
+                                         ]
+                  },
+                  {
+                      "label":  "Start platform PAPER dashboard",
+                      "type":  "shell",
+                      "command":  "$env:PYTHONPATH=\u0027src\u0027; $env:API_BASE_URL=\u0027http://127.0.0.1:8000\u0027; $env:API_BASE_URL_US=\u0027http://127.0.0.1:8000\u0027; $env:API_BASE_URL_IN=\u0027http://127.0.0.1:8001\u0027; $env:API_TOKEN_FILE=\u0027secrets\\local_dashboard.secret\u0027; \u0026 \u0027.\\.venv-dev\\Scripts\\python.exe\u0027 -m streamlit run dashboard_app.py --server.address 127.0.0.1 --server.port 8501 --server.headless true",
+                      "isBackground":  true,
+                      "problemMatcher":  [
+
+                                         ]
+                  }
+              ]
 }

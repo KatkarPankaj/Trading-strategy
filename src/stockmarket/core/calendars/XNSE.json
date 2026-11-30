@@ -1,5 +1,7 @@
 {
-  "years": [2026],
+  "years": [
+    2026
+  ],
   "holidays": [
     "2026-01-15",
     "2026-01-26",
@@ -19,18 +21,54 @@
     "2026-12-25"
   ],
   "early_closes": {},
-  "special_sessions": {},
+  "special_sessions": {
+    "2026-11-08": [
+      [
+        "14:20",
+        "15:40"
+      ]
+    ]
+  },
   "source": {
     "url": "https://www.nseindia.com/resources/exchange-communication-holidays",
     "section": "Holidays for the calendar year 2026 - Equities",
     "observed_at": "2026-10-30T05:20:27Z",
-    "status": "UNREVIEWED_OBSERVATION_ONLY",
+    "status": "OFFICIAL_CIRCULARS_REVIEWED",
     "pending_special_session_date": "2026-11-08",
-    "special_session_timing_status": "NOTIFIED_SUBSEQUENTLY_PER_SOURCE",
+    "special_session_timing_status": "VERIFIED_BY_NSE_CMTR_76941",
     "limitations": [
-      "No independent review or execution authorization.",
-      "No BSE or 2027 calendar coverage is inferred.",
-      "Special-session hours must be verified against a separate cash-equity publication."
+      "BSE and 2027 calendar coverage is not inferred.",
+      "Independent human/operator review is still required before any live use."
     ]
+  },
+  "review": {
+    "exchange": "XNSE",
+    "segment": "CASH_EQUITY",
+    "coverage_start": "2026-01-01",
+    "coverage_end": "2026-12-31",
+    "reviewed_at": "2026-11-27T07:21:00.263888+00:00",
+    "retrieved_at": "2026-11-27T07:21:00.263888+00:00",
+    "expires_on": "2026-12-31",
+    "sources": [
+      {
+        "url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+        "artifact": "evidence/NSE_CMTR71775_2026_holidays.pdf",
+        "sha256": "aa97e0afc0ce394097f2fc62631c68e3c2e4c7c23541ed35f21d9fc06b0dcacb",
+        "publication": "NSE/CMTR/71775"
+      },
+      {
+        "url": "https://nsearchives.nseindia.com/content/circulars/CMTR72260.pdf",
+        "artifact": "evidence/NSE_CMTR72260_2026_jan15_holiday.pdf",
+        "sha256": "c5d32a838b46d5044717b830a4793479a51a40f8e4e19d3896c65682d15b6ebc",
+        "publication": "NSE/CMTR/72260"
+      },
+      {
+        "url": "https://nsearchives.nseindia.com/content/circulars/CMTR76941.pdf",
+        "artifact": "evidence/NSE_CMTR76941_2026_muhurat.pdf",
+        "sha256": "ce94ee1c54d98eccdf3c30fa0673ae2b6a49ea4ed4a72fb83d826f4359f71d58",
+        "publication": "NSE/CMTR/76941"
+      }
+    ],
+    "validation_report": "evidence/XNSE_2026_validation.json"
   }
 }

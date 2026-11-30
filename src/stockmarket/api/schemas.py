@@ -382,6 +382,20 @@ class ProposalSubmitBody(BaseModel):
         return self
 
 
+class IndiaLiveApprovalDecisionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    operator: str = Field(min_length=1, max_length=64)
+    note: str = Field(min_length=1, max_length=500)
+
+    @field_validator("operator", "note")
+    @classmethod
+    def non_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("value must not be blank")
+        return value
+
+
 class ResumeBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

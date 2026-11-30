@@ -57,6 +57,7 @@ class BrokerOrderStatus:
     filled_quantity: int
     average_fill_price: float | None
     error: str | None = None
+    broker_state: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

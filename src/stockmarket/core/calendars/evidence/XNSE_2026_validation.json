@@ -1,0 +1,96 @@
+{
+  "date_evidence": {
+    "2026-01-15": {
+      "locator": "NSE/CMTR/72260: operative paragraph notifying 15-Jan-2026 as a CM trading holiday.",
+      "source_sha256": "c5d32a838b46d5044717b830a4793479a51a40f8e4e19d3896c65682d15b6ebc"
+    },
+    "2026-01-26": {
+      "locator": "NSE/CMTR/71775: Trading holidays 2026 table, row 2, date 2026-01-26.",
+      "source_sha256": "aa97e0afc0ce394097f2fc62631c68e3c2e4c7c23541ed35f21d9fc06b0dcacb"
+    },
+    "2026-03-03": {
+      "locator": "NSE/CMTR/71775: Trading holidays 2026 table, row 3, date 2026-03-03.",
+      "source_sha256": "aa97e0afc0ce394097f2fc62631c68e3c2e4c7c23541ed35f21d9fc06b0dcacb"
+    },
+    "2026-03-26": {
+      "locator": "NSE/CMTR/71775: Trading holidays 2026 table, row 4, date 2026-03-26.",
+      "source_sha256": "aa97e0afc0ce394097f2fc62631c68e3c2e4c7c23541ed35f21d9fc06b0dcacb"
+    },
+    "2026-03-31": {
+      "locator": "NSE/CMTR/71775: Trading holidays 2026 table, row 5, date 2026-03-31.",
+      "source_sha256": "aa97e0afc0ce394097f2fc62631c68e3c2e4c7c23541ed35f21d9fc06b0dcacb"
+    },
+    "2026-04-03": {
+      "locator": "NSE/CMTR/71775: Trading holidays 2026 table, row 6, date 2026-04-03.",
+      "source_sha256": "aa97e0afc0ce394097f2fc62631c68e3c2e4c7c23541ed35f21d9fc06b0dcacb"
+    },
+    "2026-04-14": {
+      "locator": "NSE/CMTR/71775: Trading holidays 2026 table, row 7, date 2026-04-14.",
+      "source_sha256": "aa97e0afc0ce394097f2fc62631c68e3c2e4c7c23541ed35f21d9fc06b0dcacb"
+    },
+    "2026-05-01": {
+      "locator": "NSE/CMTR/71775: Trading holidays 2026 table, row 8, date 2026-05-01.",
+      "source_sha256": "aa97e0afc0ce394097f2fc62631c68e3c2e4c7c23541ed35f21d9fc06b0dcacb"
+    },
+    "2026-05-28": {
+      "locator": "NSE/CMTR/71775: Trading holidays 2026 table, row 9, date 2026-05-28.",
+      "source_sha256": "aa97e0afc0ce394097f2fc62631c68e3c2e4c7c23541ed35f21d9fc06b0dcacb"
+    },
+    "2026-06-26": {
+      "locator": "NSE/CMTR/71775: Trading holidays 2026 table, row 10, date 2026-06-26.",
+      "source_sha256": "aa97e0afc0ce394097f2fc62631c68e3c2e4c7c23541ed35f21d9fc06b0dcacb"
+    },
+    "2026-09-14": {
+      "locator": "NSE/CMTR/71775: Trading holidays 2026 table, row 11, date 2026-09-14.",
+      "source_sha256": "aa97e0afc0ce394097f2fc62631c68e3c2e4c7c23541ed35f21d9fc06b0dcacb"
+    },
+    "2026-10-02": {
+      "locator": "NSE/CMTR/71775: Trading holidays 2026 table, row 12, date 2026-10-02.",
+      "source_sha256": "aa97e0afc0ce394097f2fc62631c68e3c2e4c7c23541ed35f21d9fc06b0dcacb"
+    },
+    "2026-10-20": {
+      "locator": "NSE/CMTR/71775: Trading holidays 2026 table, row 13, date 2026-10-20.",
+      "source_sha256": "aa97e0afc0ce394097f2fc62631c68e3c2e4c7c23541ed35f21d9fc06b0dcacb"
+    },
+    "2026-11-08": {
+      "locator": "NSE/CMTR/76941: Diwali Muhurat Trading Session table, Normal Market CTS 14:20-15:40 IST.",
+      "source_sha256": "ce94ee1c54d98eccdf3c30fa0673ae2b6a49ea4ed4a72fb83d826f4359f71d58"
+    },
+    "2026-11-10": {
+      "locator": "NSE/CMTR/71775: Trading holidays 2026 table, row 14, date 2026-11-10.",
+      "source_sha256": "aa97e0afc0ce394097f2fc62631c68e3c2e4c7c23541ed35f21d9fc06b0dcacb"
+    },
+    "2026-11-24": {
+      "locator": "NSE/CMTR/71775: Trading holidays 2026 table, row 15, date 2026-11-24.",
+      "source_sha256": "aa97e0afc0ce394097f2fc62631c68e3c2e4c7c23541ed35f21d9fc06b0dcacb"
+    },
+    "2026-12-25": {
+      "locator": "NSE/CMTR/71775: Trading holidays 2026 table, row 16, date 2026-12-25.",
+      "source_sha256": "aa97e0afc0ce394097f2fc62631c68e3c2e4c7c23541ed35f21d9fc06b0dcacb"
+    }
+  },
+  "method": "Compared every listed holiday with NSE CMTR/71775, the added Jan 15 holiday with NSE CMTR/72260, and the Nov 8 cash-equity special session with NSE CMTR/76941. Verified source file SHA-256 values before calendar coverage was marked reviewed.",
+  "reviewed_at": "2026-11-27T07:21:00.263888+00:00",
+  "reviewer": "Codex source cross-check (automated; no independent human sign-off)",
+  "schedule_sha256": "896185c079d18d969d88f41041fb2738fb7adb896eb9b34475d63d4f33296e4b",
+  "status": "REVIEWED",
+  "verified_dates": [
+    "2026-01-15",
+    "2026-01-26",
+    "2026-03-03",
+    "2026-03-26",
+    "2026-03-31",
+    "2026-04-03",
+    "2026-04-14",
+    "2026-05-01",
+    "2026-05-28",
+    "2026-06-26",
+    "2026-09-14",
+    "2026-10-02",
+    "2026-10-20",
+    "2026-11-08",
+    "2026-11-10",
+    "2026-11-24",
+    "2026-12-25"
+  ]
+}

@@ -43,9 +43,10 @@ execution and should be accompanied by a documented evidence policy review.
 
 ## Research the full verified universe
 
-The autonomous research and paper-cycle APIs, CLI, and US worker now default to
-all eligible instruments in the configured universe. `PAPER_AUTO_LOOP_TOP_N`
-and `--top` remain optional ways to request a smaller research subset. Do not
+The autonomous research and paper-cycle APIs and CLI default to all eligible
+instruments. The automatic paper worker defaults to the AI shortlist size (up
+to 25) through `PAPER_AUTO_LOOP_TOP_N`; set a smaller value to reduce per-cycle
+data use. `--top` remains an optional way to request a smaller research subset. Do not
 set `AUTONOMOUS_RESEARCH_SETTINGS.max_candidates` or
 `CANDIDATE_RESEARCH_SETTINGS.max_candidates` unless an intentional research
 ceiling is required. Research concurrency remains bounded by existing settings;
@@ -499,22 +500,21 @@ registry, or explicit research market-session map. Consequently `POST
 /research` remains unavailable (503) until configured. Configure an
 OpenAI-compatible endpoint with `AI_BASE_URL` (base URL ending in `/v1` where
 applicable), `AI_MODEL`, and `AI_API_KEY` or `AI_API_KEY_FILE`. The US automatic
-paper profile and India personal-research profile use local Ollama inference at
-`http://127.0.0.1:11434/v1` with `qwen3:8b`; their ignored key file contains
-the placeholder `ollama`, which Ollama ignores. Install Ollama and pull the
-model before enabling AI research. Their launch tasks fail early if Ollama does
-not expose the configured model from `/v1/models`. There is no cloud AI fallback:
-when the local endpoint/model is unavailable, AI research fails closed. Market and news feeds
-remain separate external providers. Paper trade outcomes are included as AI
-assessment context, but the model is not automatically fine-tuned or updated
-from trades. The laptop profile caps model context at 8,192 tokens. Automatic
-paper entries require the local model to appear in Ollama's `/v1/models` list;
-the API health and paper-loop status report a missing or unreachable model and
-keep entries paused until it responds. HTTP is accepted only for loopback
+paper profile and India personal-research profile use OpenAI at
+`https://api.openai.com/v1`, model `gpt-6-luna`, with the ignored key file
+`secrets/New_apikEY`. The launch tasks verify the key and model through the
+non-billable `/models` endpoint before starting; they never display the key.
+They cap model usage at 150,000 tokens per process and the serialized request
+at 32,768 tokens. GPT-6 Luna's current standard rates are $0.10 per million
+input tokens and $0.50 per million output tokens; actual usage depends on the
+requests and model output. See the [OpenAI API pricing page](https://developers.openai.com/api/docs/pricing).
+Market and news feeds remain separate external providers. Paper trade outcomes
+are included as AI assessment context, but the model is not automatically
+fine-tuned or updated from trades. HTTP is accepted only for loopback
 development.
 For `api.openai.com`, advisory requests use strict JSON Schema structured
 outputs derived from the task's Pydantic schema. Use a model supporting
-structured outputs (local Ollama deployments should use a model tested with this JSON contract). All object fields
+structured outputs (other deployments should use a model tested with this JSON contract). All object fields
 are required on the wire; nullable fields may be null. Local validation still
 checks ranges, identities, citations and cross-field rules. Unsupported models
 fail closed; requests never silently retry using weaker JSON mode.
@@ -536,8 +536,10 @@ does not trigger an automatic retry. Check run/order status before resubmitting.
 Optional cost controls: `AI_MAX_RETRIES` (0-3, default 0) retries only
 timeouts and HTTP 408/429/5xx; `AI_TOKEN_BUDGET` caps per-process token use
 and fails closed with `AI_BUDGET_EXHAUSTED` (it resets on restart);
-`AI_MAX_OUTPUT_TOKENS` (1-32768, default 4096) is sent as `max_tokens`, which some reasoning
-models reject. Each persisted assessment records `ai_usage` (calls, attempts,
+`AI_MAX_OUTPUT_TOKENS` (1-32768, default 4096) is sent as
+`max_completion_tokens` for OpenAI and `max_tokens` for other compatible providers.
+GPT-6 Luna uses `reasoning_effort=none` for this structured, high-volume ranking
+task. Each persisted assessment records `ai_usage` (calls, attempts,
 prompt/completion counts, and whether counts were estimated).
 `AI_CONTEXT_WINDOW_TOKENS` (1-1048576, default 32768) is a conservative
 application cap, not automatic detection of the selected model's actual window.
@@ -612,6 +614,16 @@ credits. Ledger corruption, lock failure or backward clock movement is an
 explicit unavailable condition, not an empty budget. Health/status reads use
 read-only ledger transactions and do not call the provider or refresh prices.
 All participating US workers must use the same persistent sidecar path.
+
+Quota evidence is refreshed at worker startup by the launcher preflight. If
+the worker remains running across UTC midnight, the first subsequent US
+monitoring quote refreshes `/api_usage` before attempting the quote, then
+updates its in-memory daily baseline from provider usage minus this shared
+ledger's current-day charges. The check uses one API credit. To limit spend and
+retries, refresh attempts are bounded to three per UTC day with at least 15
+minutes between failed attempts; failures remain fail-closed and are visible
+under quota refresh status. This refresh does not restart the worker or clear a
+paper-loop failure stop.
 
 Existing-position/pending-order quotes have priority. Other reads must leave
 the current protected symbols' remaining-session and rolling-minute demand
@@ -910,7 +922,7 @@ startup `ConfigurationError`s. Defaults are off.
 | `PAPER_AUTO_LOOP_MARKET` | first of `MARKETS` | must be an enabled market |
 | `PAPER_AUTO_LOOP_UNIVERSE` | `<MARKET>_ALL` | scanner universe |
 | `PAPER_AUTO_LOOP_INTERVAL_MINUTES` | `15` | cadence, aligned to wall-clock slots |
-| `PAPER_AUTO_LOOP_TOP_N` | unset | all eligible instruments; optionally set a positive research subset |
+| `PAPER_AUTO_LOOP_TOP_N` | `25` | evaluate up to the AI shortlist size; set a lower positive value to reduce per-cycle data use |
 | `PAPER_EXPLORATORY_AUTO_ENTRIES` | `false` | `true` lets unvalidated strategies open PAPER positions automatically to observe P&L; all strategy, sizing, freshness, session, risk and exit gates still apply; cycles/decisions are labelled `EXPLORATORY_UNVALIDATED` and never count as validation (goal rule 5.1 exception) |
 | `AUTOMATIC_EVIDENCE_MAX_AGE_DAYS` | unset | 1-365, operator-chosen. Automatic selection may use only an `ACTIVE_FOR_PAPER` Strategy Lab version for that instrument that still passes `paper-review-v1` and whose holdout ended within this window. Unset keeps every automatic entry blocked (`NO_VALIDATED_STRATEGY`) |
 | `PAPER_DISCOVERY_ENABLED` | `false` | adaptive discovery: rank long-HOLD instruments after fresh scanner candidates; never authorizes an order |
@@ -958,7 +970,9 @@ even under operator pause, kill switch, capacity pause or exhausted trading
 failure count. The independent protective supervisor remains active. All
 provider work still respects the shared hard budget and existing-position
 reservation; unavailable allowance can prevent research too. Research failures
-are recorded separately from order-cycle failures. Actual PARTIAL/FAILED
+are recorded separately from order-cycle failures. Session shortlist provider
+failures can be retried up to two times with distinct persisted run keys; other
+terminal session results are reused. Actual PARTIAL/FAILED
 paper cycles retain existing failure accounting and startup recovery rules.
 Without an enabled independent supervisor, observed positions/orders defer
 session research rather than allowing AI calls to delay their exit checks.
@@ -998,8 +1012,10 @@ Each tick: outside the session it does nothing; in the last
 OrderManager); while entries are blocked it manages exits and permits scheduled
 read-only research/studies (`RESEARCH_ONLY`); otherwise it runs one paper cycle
 with the deterministic idempotency key
-`loop-<UNIVERSE>-<UTC slot>` so a restart within a slot cannot duplicate
-entries. The slot identifies the request, not the age of its evidence: new
+`loop-<UNIVERSE>-<market-local session slot>` so scan intervals align to the
+exchange's local open (including India :15 opens and US daylight-saving shifts)
+and a restart within a slot cannot duplicate entries. The slot identifies the
+request, not the age of its evidence: new
 cycles use the service's current clock, and retries retain the persisted
 research timestamp. This avoids stale research after host sleep without
 relaxing freshness checks. Signal generation, like personal research, excludes
@@ -1014,6 +1030,12 @@ the worker before closing its provider; a timed-out join is an explicit failure,
 not a reported successful stop. `GET /paper/loop` (bearer token) reports state,
 monitoring cadence, automatic-entry control, collection results, failure counts
 and per-cycle startup recovery failures.
+Tick/recovery failures are also stored in `system_events` with a redacted stable
+reason code, phase, exception type and optional cycle correlation. Authenticated
+`GET /system/events` exposes those records; exception text and provider secrets
+are not persisted. The Health view shows the latest code even after later idle
+ticks replace the last action. This diagnostic addition does not clear a halt or
+resume entries.
 
 Repeated ticks within a scan slot manage positions without repeating research.
 The 30-second monitoring interval allows a 30-minute scan schedule to reach the

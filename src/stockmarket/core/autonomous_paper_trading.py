@@ -88,11 +88,10 @@ class AutonomousPaperTradingService:
         with self._research_lock:
             run = self.research.session_run(
                 universe_id, market, validated_selection=not self.exploratory)
-            entry_evidence_fresh = (
-                self._now() - datetime.fromisoformat(run["as_of"])
-                <= self.signals.settings.max_opportunity_age)
-            if not evaluate_strategies and entry_evidence_fresh and any(
-                    item.get("stage") == "STRATEGY_SELECTED" for item in run.get("candidates", [])):
+            # A session shortlist is a research watchlist, not an entry price. Keep
+            # it for the exchange-local session; entry strategy and risk checks use
+            # newly fetched market data in the paper cycle below.
+            if not evaluate_strategies:
                 return run
             payload = dict(run["payload"])
             prior = payload.get("session_evaluation") or {}

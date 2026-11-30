@@ -365,6 +365,9 @@ def _overview(client: ApiClient, health: Any, activity: dict[str, Any] | None,
     portfolio = _safe(client, "/portfolio")
     positions = _safe(client, "/positions")
     readiness = _safe(client, "/paper/market-readiness") if worker == "IN" else None
+    india_live = _safe(client, "/india/live/readiness") if worker == "IN" else None
+    india_approvals = _safe(client, "/india/live/approvals") if worker == "IN" else None
+    india_execution = _safe(client, "/india/live/execution-history") if worker == "IN" else None
     if portfolio:
         currency = portfolio.get("base_currency", "")
         cards = st.columns(4)
@@ -389,7 +392,7 @@ def _overview(client: ApiClient, health: Any, activity: dict[str, Any] | None,
             if loop.get("entry_pause_reason"):
                 st.warning(f"Entries paused: {loop['entry_pause_reason']}")
     with right:
-        st.subheader("India paper readiness" if worker == "IN" else "What to do next")
+        st.subheader("India execution readiness" if worker == "IN" else "What to do next")
         if worker == "IN" and readiness:
             st.write(f"**Status:** {readiness.get('india_status', 'UNKNOWN')}")
             blockers = sorted({
@@ -402,6 +405,18 @@ def _overview(client: ApiClient, health: Any, activity: dict[str, Any] | None,
                     st.markdown(f"- `{blocker}`")
             elif not personal:
                 st.success("Market prerequisites passed. Each order still needs fresh quote and risk checks.")
+            if india_live:
+                st.divider()
+                st.write(f"**India mode:** {india_live.get('mode', 'PAPER')}")
+                if india_live.get("live_trading_enabled"):
+                    st.error("Live execution is not declared ready. Keep entries paused until all blockers are resolved.")
+                else:
+                    st.info("LIVE_TRADING_ENABLED is false. This configuration cannot submit a real order.")
+                for blocker in india_live.get("blockers", []):
+                    st.markdown(f"- {blocker}")
+                st.caption("Pilot limits (when separately implemented and approved): ₹10,000 capital, "
+                           "₹2,000 max position, 1 position, 3 trades/day, ₹100 daily loss, "
+                           "₹500 cumulative loss. Long-only cash equities.")
         else:
             st.info("Research is advisory. A signal is not an order; paper orders require risk approval.")
     with st.expander("Detailed health and readiness"):
@@ -409,6 +424,186 @@ def _overview(client: ApiClient, health: Any, activity: dict[str, Any] | None,
             _table(views.health_checks(health))
         if readiness:
             st.json(readiness)
+    if worker == "IN":
+        st.subheader("India manual entry approvals")
+        if not india_approvals or not india_approvals.get("configured"):
+            st.info("Manual approvals need an isolated LIVE_MANUAL ledger and an injected execution service. "
+                    "Production trading remains blocked by disabled live flags and readiness gates.")
+        else:
+            pending = [row for row in india_approvals.get("approvals", [])
+                       if row.get("status") == "PENDING"]
+            _table(views.frame([{
+                "approval_id": row.get("approval_id"), "symbol": row.get("symbol"),
+                "side": row.get("side"), "quantity": row.get("quantity"),
+                "order_type": row.get("order_type"), "entry": row.get("limit_price"),
+                "stop_loss": row.get("risk_snapshot", {}).get("stop_loss"),
+                "target": row.get("risk_snapshot", {}).get("target"),
+                "estimated_charges": row.get("risk_snapshot", {}).get("estimated_charges"),
+                "strategy_version": row.get("strategy_version"), "status": row.get("status"),
+                "created_at": row.get("created_at"), "expires_at": row.get("expires_at"),
+            } for row in pending]), "No India entry is waiting for approval.")
+            operator = st.text_input("Approving operator", key="india_live_operator")
+            decision_note = st.text_input("Decision note", key="india_live_approval_note")
+            for row in pending:
+                with st.container(border=True):
+                    st.write(f"**{row.get('symbol')}** · {row.get('side')} · "
+                             f"{row.get('quantity')} shares · ₹{row.get('limit_price')}")
+                    st.caption(f"Candidate {row.get('candidate_id')} · proposal {row.get('proposal_id')}")
+                    approve_col, reject_col = st.columns(2)
+                    if approve_col.button("Approve entry", key=f"approve_{row['approval_id']}"):
+                        if not operator.strip() or not decision_note.strip():
+                            st.error("Enter your name and a decision note before approving.")
+                        else:
+                            try:
+                                result = client.post(
+                                    f"/india/live/approvals/{quote(row['approval_id'], safe='')}/approve",
+                                    {"operator": operator, "note": decision_note})
+                                submission = result.get("order_submission")
+                                if isinstance(submission, dict) and submission.get("submitted"):
+                                    st.warning(
+                                        f"Order accepted by {submission.get('execution_environment', 'unknown')} adapter. "
+                                        "Acceptance is not a fill; verify broker status and protection.")
+                                else:
+                                    st.info("Approval recorded. No broker order was submitted.")
+                                st.json(result)
+                                st.rerun()
+                            except ApiError as exc:
+                                st.error(str(exc))
+                    if reject_col.button("Reject entry", key=f"reject_{row['approval_id']}"):
+                        if not operator.strip() or not decision_note.strip():
+                            st.error("Enter your name and a decision note before rejecting.")
+                        else:
+                            try:
+                                client.post(
+                                    f"/india/live/approvals/{quote(row['approval_id'], safe='')}/reject",
+                                    {"operator": operator, "note": decision_note})
+                                st.success("Approval rejected.")
+                                st.rerun()
+                            except ApiError as exc:
+                                st.error(str(exc))
+            controls = _safe(client, "/india/live/readiness")
+            if controls and controls.get("approval_decision_routes_wired"):
+                if st.button("Pause India live entries", key="india_live_pause"):
+                    try:
+                        client.post("/india/live/control/pause", {
+                            "operator": operator or "dashboard-user",
+                            "note": "dashboard emergency pause"})
+                        st.success("India live entries paused.")
+                        st.rerun()
+                    except ApiError as exc:
+                        st.error(str(exc))
+                if st.button("Disable India automated trading", key="india_live_disable_auto"):
+                    try:
+                        client.post("/india/live/control/automation/disable", {
+                            "operator": operator or "dashboard-user",
+                            "note": "dashboard automation disabled"})
+                        st.success("India automation disabled.")
+                        st.rerun()
+                    except ApiError as exc:
+                        st.error(str(exc))
+                if st.button("Cancel pending India entry orders", key="india_live_cancel_entries"):
+                    try:
+                        result = client.post("/india/live/control/cancel-pending-entries", {})
+                        st.warning("Cancellation requests sent. Check broker status; a request is not confirmation.")
+                        st.json(result)
+                        st.rerun()
+                    except ApiError as exc:
+                        st.error(str(exc))
+                emergency_confirmed = st.checkbox(
+                    "I understand this requests exits only for reconciled managed positions",
+                    key="india_live_emergency_confirm")
+                if st.button("Emergency exit managed India positions",
+                             key="india_live_emergency_exit", disabled=not emergency_confirmed):
+                    if not operator.strip() or not decision_note.strip():
+                        st.error("Enter your name and an emergency exit reason.")
+                    else:
+                        try:
+                            result = client.post("/india/live/control/emergency-exit", {
+                                "operator": operator, "note": decision_note})
+                            st.error("Emergency exit flow completed or escalated; verify every broker order and unresolved position.")
+                            st.json(result)
+                            st.rerun()
+                        except ApiError as exc:
+                            st.error(str(exc))
+
+        st.subheader("India live execution history")
+        if not india_execution or not india_execution.get("configured"):
+            st.info("No isolated India live ledger is configured. Paper history is shown in the paper trading views.")
+        else:
+            execution_environment = india_execution.get("execution_environment", "UNKNOWN")
+            if execution_environment == "MOCK":
+                st.warning("MOCK execution history: synthetic records, not Zerodha account activity.")
+            elif execution_environment == "SANDBOX":
+                st.info("Kite sandbox activity is simulated and is not a production account.")
+            elif execution_environment == "PRODUCTION":
+                st.error("Kite production account history. Accepted orders are not necessarily filled or protected.")
+            summary = india_execution.get("summary", {})
+            monitor = india_execution.get("monitor")
+            if monitor:
+                persisted = monitor.get("persisted_health") or {}
+                health = persisted.get("status", "NOT_YET_CHECKED")
+                (st.success if health == "HEALTHY" else st.error)(
+                    f"India protective monitor: {health} · "
+                    f"consecutive failures: {monitor.get('consecutive_failures', 0)}")
+                if monitor.get("last_result"):
+                    st.json(monitor["last_result"])
+            reconciliation = india_execution.get("reconciliation")
+            if reconciliation:
+                state = reconciliation.get("status", "UNKNOWN")
+                (st.success if state == "MATCHED" else st.error)(
+                    f"Broker reconciliation: {state} Â· {reconciliation.get('detail', '')}")
+            else:
+                st.warning("Broker reconciliation has not been recorded.")
+            metrics = st.columns(4)
+            metrics[0].metric("Live orders", summary.get("orders", 0))
+            metrics[1].metric("Broker fills", summary.get("fills", 0))
+            metrics[2].metric("Actual charges", f"₹{summary.get('actual_charges', 0):,.2f}")
+            metrics[3].metric("Realized net P&L", f"₹{summary.get('realized_net_pnl', 0):,.2f}")
+            st.caption(
+                f"Estimated charges: ₹{summary.get('estimated_charges', 0):,.2f} · "
+                f"fills awaiting charge confirmation: {summary.get('charges_pending_fills', 0)}")
+            st.caption(summary.get("pnl_basis", "Persisted execution ledger"))
+            pilot = india_execution.get("pilot_limits") or {}
+            usage = india_execution.get("pilot_usage") or {}
+            st.markdown("**India pilot risk limits**")
+            risk_cards = st.columns(4)
+            risk_cards[0].metric("Allocated capital", f"₹{pilot.get('capital_allocation_inr', 0):,.0f}")
+            risk_cards[1].metric("Per-position cap", f"₹{pilot.get('max_position_value_inr', 0):,.0f}")
+            risk_cards[2].metric("Simultaneous exposure", f"₹{pilot.get('max_simultaneous_exposure_inr', 0):,.0f}")
+            risk_cards[3].metric("Capital reserve", f"₹{pilot.get('minimum_capital_reserve_inr', 0):,.0f}")
+            risk_cards = st.columns(4)
+            risk_cards[0].metric("Concurrent positions", pilot.get("max_concurrent_positions", 0))
+            risk_cards[1].metric("Entries today", f"{usage.get('trades_today', 0)} / {pilot.get('max_trades_per_day', 0)}")
+            risk_cards[2].metric("Daily loss gate", f"₹{pilot.get('daily_loss_limit_inr', 0):,.0f}")
+            risk_cards[3].metric("Cumulative pilot loss", f"₹{pilot.get('cumulative_pilot_loss_limit_inr', 0):,.0f}")
+            st.caption(
+                f"Ledger losses today: ₹{usage.get('daily_realized_loss_inr', 0):,.2f} · "
+                f"recorded charges: ₹{usage.get('daily_charges_inr', 0):,.2f} · "
+                f"unconfirmed fills: {usage.get('charges_pending_fills', 0)}. "
+                "A fresh quote mark-to-market check is added before every entry; monitoring and exits continue at the loss gate.")
+            st.markdown("**Orders**")
+            _table(views.frame(india_execution.get("orders", [])), "No India live orders recorded.")
+            st.markdown("**Fills**")
+            _table(views.frame(india_execution.get("fills", [])), "No India live fills recorded.")
+            st.markdown("**Position episodes**")
+            _table(views.frame(india_execution.get("episodes", [])),
+                   "No India live position episodes recorded.")
+            st.markdown("**Protective and exit orders**")
+            _table(views.frame(india_execution.get("exit_orders", [])),
+                   "No India protective or exit orders recorded.")
+            st.markdown("**Exit coordination**")
+            _table(views.frame(india_execution.get("exit_coordination", [])),
+                   "No coordinated exit is active or recorded.")
+            st.markdown("**Monitoring alerts and decisions**")
+            _table(views.frame(india_execution.get("monitor_events", [])),
+                   "No India monitor alerts recorded.")
+            if execution_environment in {"MOCK", "SANDBOX", "PRODUCTION"} and st.button(
+                    "Refresh protective exit status", key="india_live_refresh_exits"):
+                try:
+                    st.json(client.post("/india/live/exits/refresh", {}))
+                    st.rerun()
+                except ApiError as exc:
+                    st.error(str(exc))
 
 
 def _market_watch(client: ApiClient) -> None:
@@ -633,13 +828,33 @@ def _recommendations(result: dict[str, Any]) -> None:
     if result.get("failure"):
         st.error(result["failure"])
     rows = result.get("recommendations", [])
-    _table(views.frame([{
-        "Rank": row["rank"], "Instrument": row["instrument_id"],
-        "Direction": row["direction"], "Score": row["score"],
-        "Strategy": row["strategy"], "Data": row["data_quality"],
-        "AI": row["ai_status"], "Risk flags": ", ".join(row["risk_flags"]),
-        "Reason": row["reason"],
-    } for row in rows]), "No eligible recommendations. See scanner diagnostics below.")
+    recommendation_rows = []
+    for row in rows:
+        preview = row.get("manual_execution_preview") or {}
+        recommendation_rows.append({
+            "Rank": row["rank"], "Instrument": row["instrument_id"],
+            "Direction": preview.get("direction", row["direction"]),
+            "Strategy": preview.get("strategy_decision", "-"),
+            "Entry trigger": preview.get("entry_trigger_price"),
+            "Stop": preview.get("stop_loss"), "Target": preview.get("profit_target"),
+            "Qty suggestion": preview.get("suggested_quantity"),
+            "Est. round-trip fees INR": preview.get("estimated_round_trip_charges_inr"),
+            "Net R:R estimate": preview.get("risk_reward_after_estimated_charges"),
+            "Expires": preview.get("signal_expires_at"),
+            "Data source": preview.get("data_source", row.get("data_quality")),
+            "Quote time": preview.get("quote_timestamp") or "No live quote",
+            "Status": preview.get("status", "RESEARCH_ONLY"),
+            "Score": row["score"], "AI": row["ai_status"],
+            "Risk flags": ", ".join(row["risk_flags"]), "Reason": row["reason"],
+        })
+    _table(views.frame(recommendation_rows),
+           "No eligible recommendations. See scanner diagnostics below.")
+    if result.get("market_context", {}).get("resolved_market") == "IN":
+        st.info(
+            "Research preview only: no order has been sent. The price timestamp is the "
+            "latest completed data bar, not a live Zerodha quote. Verify current Kite price, "
+            "session and costs before any manual action; shorts are disabled for the India pilot."
+        )
     for row in rows:
         with st.expander(f"{row['instrument_id']} - signal, prices, AI, regime and evidence"):
             st.json(row)
@@ -1173,6 +1388,17 @@ def _health(health: Any, activity: dict[str, Any] | None = None,
         if loop.get("state") == "STOPPED_AFTER_FAILURES":
             st.error("Automatic entries halted after repeated failures; protective exits remain enabled. "
                      "Resolve failures before restarting the API.")
+        if loop.get("last_failure"):
+            failure = loop["last_failure"]
+            st.error(f"Latest paper-loop failure: {failure.get('reason_code')} during "
+                     f"{failure.get('phase')} at {failure.get('at')}. Details are redacted.")
+        failures = _safe(client, "/system/events", limit=100) if client is not None else None
+        if failures and failures.get("events"):
+            recent = [row for row in failures["events"]
+                      if row.get("component") == "paper_loop" or row.get("severity") == "ERROR"]
+            if recent:
+                st.subheader("Persisted system and paper-loop errors")
+                _table(views.frame(recent))
         for failure in loop.get("recovery_failures", []):
             st.error(f"Cycle {failure['run_id']}: {failure['error']}")
         if client is not None and loop.get("state") != "DISABLED":

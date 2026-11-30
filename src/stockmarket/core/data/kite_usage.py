@@ -1,4 +1,4 @@
-"""Fail-closed application budget for future Kite REST integration.
+"""Fail-closed application budget for Kite REST requests.
 
 The ledger counts tracked REST request attempts, not provider billing credits. No API calls are
 made by this module; callers must reserve before each request and complete the ticket afterwards.
@@ -17,6 +17,7 @@ from ..persistence.repositories import KiteUsageRepository
 
 _CATEGORIES = frozenset({
     "authentication", "instrument_master", "quote", "historical", "recovery",
+    "account", "orders", "reconciliation",
 })
 _ESSENTIAL_CATEGORIES = frozenset({"authentication", "recovery"})
 _HISTORICAL_PREFIX = "/instruments/historical/"
@@ -215,8 +216,8 @@ class KiteUsageController:
             raise TypeError("category, method, endpoint and purpose must be strings")
         if category not in _CATEGORIES:
             raise ValueError(f"category must be one of {sorted(_CATEGORIES)}")
-        if method not in {"GET", "POST"}:
-            raise ValueError("Kite data usage tracker permits GET and authentication POST only")
+        if method not in {"GET", "POST", "PUT", "DELETE"}:
+            raise ValueError("Kite request method is not supported")
         if category == "authentication":
             if method != "POST" or endpoint != "/session/token":
                 raise ValueError("authentication may only use POST /session/token")
@@ -235,6 +236,27 @@ class KiteUsageController:
             ) else ""
             if method != "GET" or len(path.split("/")) != 2 or not all(path.split("/")):
                 raise ValueError("historical category may only use GET historical-candle endpoints")
+        elif category == "account":
+            if method != "GET" or endpoint not in {"/user/margins/equity", "/user/profile"}:
+                raise ValueError("account category may only read profile and equity margins")
+        elif category == "orders":
+            if endpoint == "/orders":
+                valid = method == "GET"
+            elif endpoint == "/orders/regular":
+                valid = method == "POST"
+            elif endpoint.startswith("/orders/"):
+                suffix = endpoint.removeprefix("/orders/")
+                order_id = suffix.removeprefix("regular/")
+                valid = method in {"PUT", "DELETE", "GET"} and order_id.isdigit()
+            else:
+                valid = False
+            if not valid:
+                raise ValueError("orders category may only use documented order lifecycle endpoints")
+        elif category == "reconciliation":
+            if method != "GET" or endpoint not in {
+                "/portfolio/positions", "/orders", "/trades", "/user/profile",
+            } and not (endpoint.startswith("/orders/") and endpoint.count("/") == 2):
+                raise ValueError("reconciliation category may only read orders, trades, positions, or profile")
         if category in _ESSENTIAL_CATEGORIES and not essential:
             raise ValueError("authentication and recovery requests must be marked essential")
         if essential and category not in _ESSENTIAL_CATEGORIES:

@@ -7,7 +7,7 @@ import json
 import logging
 import threading
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
 from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
@@ -151,7 +151,7 @@ class AutonomousResearchService:
         return None if row is None else self._response(row)
 
     def session_run(self, universe_id: str, market: str, *, validated_selection: bool) -> dict[str, Any]:
-        """One market-local daily shortlist; restart does not silently retry an AI/provider failure."""
+        """Run one market-local shortlist, with bounded retries for AI/provider failures."""
         with self._session_lock:
             now = self._now()
             definition, members = self.scanner.get_universe(universe_id)
@@ -159,26 +159,50 @@ class AutonomousResearchService:
                 raise AutonomousResearchError("session shortlist requires an independent single-market universe")
             day = now.astimezone(ZoneInfo(self.markets.get(market).timezone)).date().isoformat()
             key = "session-" + hashlib.sha256(f"{universe_id}:{market}:{day}".encode()).hexdigest()
-            existing = self.repository.get_by_key(key)
-            if existing is not None:
+            expected_scope = "VALIDATED_AUTOMATIC" if validated_selection else "EXPERIMENTAL_RESEARCH"
+            latest = None
+            # The original attempt plus two bounded retries. Retries get unique
+            # idempotency keys so a persisted AI outage cannot poison the session.
+            for attempt in range(3):
+                attempt_key = key if attempt == 0 else f"{key}-retry-{attempt}"
+                existing = self.repository.get_by_key(attempt_key)
+                if existing is None:
+                    return self.run(
+                        universe_id, idempotency_key=attempt_key,
+                        validated_selection=validated_selection,
+                        as_of=now, session_shortlist=True)
+                latest = existing
                 request = existing["payload"].get("request") or {}
-                if request.get("selection_scope") != (
-                        "VALIDATED_AUTOMATIC" if validated_selection else "EXPERIMENTAL_RESEARCH") \
-                        or request.get("scanner_fingerprint") != self.scanner.configuration_fingerprint \
-                        or request.get("research_fingerprint") != self.candidate_research.configuration_fingerprint \
-                        or request.get("assessment_fingerprint") != self.candidate_assessment.configuration_fingerprint:
-                    raise IdempotencyConflict(
-                        "session shortlist configuration changed; controlled refresh required")
-                return self._response(existing)
-            return self.run(
-                universe_id, idempotency_key=key, validated_selection=validated_selection,
-                session_shortlist=True)
+                configuration_matches = (
+                    request.get("selection_scope") == expected_scope
+                    and request.get("scanner_fingerprint") == self.scanner.configuration_fingerprint
+                    and request.get("research_fingerprint") == self.candidate_research.configuration_fingerprint
+                    and request.get("assessment_fingerprint") == self.candidate_assessment.configuration_fingerprint
+                )
+                # Configuration changes start a fresh attempt immediately. AI
+                # failures retry at most twice more, with spacing so bad provider
+                # windows cannot repeatedly consume market-data quota.
+                reason = (existing.get("payload") or {}).get("completion_reason")
+                if not configuration_matches:
+                    retryable = True
+                elif reason in {"AI_UNAVAILABLE", "AI_INVALID"}:
+                    created = datetime.fromisoformat(str(existing["created_at"]))
+                    retryable = now - created >= timedelta(minutes=15)
+                else:
+                    retryable = False
+                if not retryable or attempt == 2 or existing.get("status") in {"RUNNING", "RECOVERING"}:
+                    return self._response(existing)
+            return self._response(latest)
 
     def get_session_run(self, universe_id: str, market: str) -> dict[str, Any] | None:
         day = self._now().astimezone(ZoneInfo(self.markets.get(market).timezone)).date().isoformat()
         key = "session-" + hashlib.sha256(f"{universe_id}:{market}:{day}".encode()).hexdigest()
-        row = self.repository.get_by_key(key)
-        return self._response(row) if row is not None else None
+        for attempt in reversed(range(3)):
+            attempt_key = key if attempt == 0 else f"{key}-retry-{attempt}"
+            row = self.repository.get_by_key(attempt_key)
+            if row is not None:
+                return self._response(row)
+        return None
 
     def run(
         self,
@@ -304,13 +328,21 @@ class AutonomousResearchService:
             scoped = scoped_by_market.get(code, [])
             if not scoped:
                 raise AutonomousResearchError(f"no instruments are registered for {code}")
+            exchange_covered = getattr(market, "is_exchange_covered", None)
+            if not callable(exchange_covered):
+                # Preserve compatibility with simple test/extension registries that
+                # implement the older market-wide coverage contract only.
+                exchange_covered = lambda day, _exchange: market.is_covered(day)
             uncovered = sorted({item.exchange for item in scoped
-                                if not market.is_exchange_covered(local_date, item.exchange)})
+                                if not exchange_covered(local_date, item.exchange)})
             if uncovered:
                 raise AutonomousResearchError(
                     f"market calendar does not cover {code} exchanges: {', '.join(uncovered)}")
+            calendar_for = getattr(market, "calendar_for", None)
+            if not callable(calendar_for):
+                calendar_for = lambda _exchange: market.calendar
             closed = sorted({item.exchange for item in scoped
-                             if not market.calendar_for(item.exchange).is_trading_day(local_date)})
+                             if not calendar_for(item.exchange).is_trading_day(local_date)})
             if len(closed) == len({item.exchange for item in scoped}):
                 raise AutonomousResearchError(
                     f"as_of falls on a non-trading day for {code}: {', '.join(closed)}")

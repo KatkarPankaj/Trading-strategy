@@ -1,5 +1,7 @@
 -r requirements.txt
+pytest==8.3.4
 httpx==0.28.1
+httpx2==2.16.2
 
 # Security and static analysis (run in CI, Phase 26)
 bandit==1.8.3

@@ -112,15 +112,15 @@ class IndiaExchangeCalendarTests(unittest.TestCase):
         self.assertEqual(len(nse.holidays), 16)
         self.assertEqual(len(bse.holidays), 16)
         self.assertEqual(nse.holidays, bse.holidays)
-        for calendar in (nse, bse):
-            self.assertTrue(calendar.review_required)
-            self.assertFalse(calendar.is_covered(date(2026, 10, 30)))
-            self.assertFalse(calendar.is_trading_day(date(2026, 10, 30)))
-            self.assertEqual(
-                calendar.special_sessions,
-                {},
-                "Do not infer Muhurat timings from an announcement without hours.",
-            )
+        self.assertTrue(nse.review_required)
+        self.assertTrue(nse.is_covered(date(2026, 10, 20)))
+        self.assertFalse(nse.is_trading_day(date(2026, 10, 20)))
+        self.assertIn(date(2026, 11, 8), nse.special_sessions)
+        self.assertEqual(nse.special_sessions[date(2026, 11, 8)], ((time(14, 20), time(15, 40)),))
+        self.assertTrue(bse.review_required)
+        self.assertFalse(bse.is_covered(date(2026, 10, 20)))
+        self.assertFalse(bse.is_trading_day(date(2026, 10, 20)))
+        self.assertEqual(bse.special_sessions, {})
 
     def test_missing_nse_calendar_keeps_india_closed(self):
         with tempfile.TemporaryDirectory() as directory:

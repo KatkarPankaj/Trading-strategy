@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
@@ -86,12 +86,14 @@ class USMonitoringFeed(MarketDataProvider):
         self, provider: MarketDataProvider, instruments: Mapping[str, Instrument], *,
         markets: MarketRegistry, settings: USMonitoringSettings, max_age: timedelta,
         interval_seconds: float, clock: Callable[[], datetime],
+        quota_refresh: Callable[[], Mapping[str, Any]] | None = None,
     ) -> None:
         self._p = provider
         self.name = provider.name
         self.instruments = instruments
         self.markets = markets
         self.settings = settings
+        self.quota_refresh = quota_refresh
         self.max_age = max_age
         self.interval_seconds = interval_seconds
         self.clock = clock
@@ -117,6 +119,13 @@ class USMonitoringFeed(MarketDataProvider):
                                 tuple[pd.DataFrame, float]] = OrderedDict()
         self._last_success: datetime | None = None
         self._last_failure: str | None = None
+        self._quota_refresh_lock = Lock()
+        self._quota_refresh_day: str | None = None
+        self._quota_refresh_attempts = 0
+        self._quota_refresh_last_attempt: datetime | None = None
+        self._quota_refresh_last_success: datetime | None = None
+        self._quota_refresh_last_error: str | None = None
+        self._quota_refresh_retry_after = 0.0
 
     def provider_name_for(self, instrument: Instrument) -> str:
         return expected_provider_name(self._p, instrument)
@@ -163,6 +172,57 @@ class USMonitoringFeed(MarketDataProvider):
             self.settings.allocation_confirmed and self.settings.baseline_known and at is not None
             and at <= now and at.astimezone(timezone.utc).date() == now.astimezone(timezone.utc).date())
 
+    def _refresh_quota_if_stale(self) -> None:
+        """Refresh the one-day quota snapshot before a quote, with bounded retries."""
+        now = self.clock()
+        if self._quota_confirmed(now):
+            return
+        if self.quota_refresh is None or not self.settings.allocation_confirmed:
+            raise DataUnavailable("US_QUOTA_OR_ISOLATED_ALLOCATION_UNCONFIRMED")
+        day = now.astimezone(timezone.utc).date().isoformat()
+        with self._quota_refresh_lock:
+            now = self.clock()
+            if self._quota_confirmed(now):
+                return
+            if self._quota_refresh_day != day:
+                self._quota_refresh_day = day
+                self._quota_refresh_attempts = 0
+                self._quota_refresh_retry_after = 0.0
+            if self._quota_refresh_attempts >= 3 or time.monotonic() < self._quota_refresh_retry_after:
+                raise DataUnavailable("US_QUOTA_EVIDENCE_STALE")
+            self._quota_refresh_attempts += 1
+            self._quota_refresh_last_attempt = now
+            try:
+                payload = self.quota_refresh()
+                minute_limit = int(payload["plan_limit"])
+                daily_limit = int(payload["plan_daily_limit"])
+                daily_usage = int(payload["daily_usage"])
+                raw_timestamp = payload["timestamp"]
+                observed = datetime.fromisoformat(str(raw_timestamp).replace("Z", "+00:00"))
+                if observed.tzinfo is None or observed.utcoffset() is None:
+                    observed = observed.replace(tzinfo=timezone.utc)
+                if minute_limit < self.settings.minute_limit + 1 or daily_limit <= 679 \
+                        or daily_usage < 0 or daily_usage > daily_limit \
+                        or abs((now - observed.astimezone(timezone.utc)).total_seconds()) > 120:
+                    raise ValueError("Twelve Data quota snapshot is stale or below the configured minimum")
+                _, local_daily = self.budget.usage()
+                baseline = max(0, daily_usage - local_daily)
+                self.settings = replace(
+                    self.settings, daily_limit=min(self.settings.daily_limit, daily_limit),
+                    daily_baseline=baseline, baseline_known=True,
+                    evidence_at=observed.astimezone(timezone.utc),
+                    evidence_source="Twelve Data /api_usage plus shared local ledger")
+                self._quota_refresh_last_success = observed.astimezone(timezone.utc)
+                self._quota_refresh_last_error = None
+            except Exception as exc:  # noqa: BLE001 - fail closed; never retain provider response text
+                code = getattr(exc, "code", None)
+                self._quota_refresh_last_error = (
+                    code if isinstance(code, str) and code.isascii()
+                    and code.replace("_", "").isalnum() and len(code) <= 80
+                    else type(exc).__name__.upper())
+                self._quota_refresh_retry_after = time.monotonic() + 900
+                raise DataUnavailable("US_QUOTA_EVIDENCE_REFRESH_FAILED") from None
+
     def _required(self) -> set[str]:
         try:
             return self.required()
@@ -205,10 +265,10 @@ class USMonitoringFeed(MarketDataProvider):
                 except DataQualityError:
                     pass  # Expired cache is not a fallback; attempt a new provider read.
             try:
+                self._refresh_quota_if_stale()
                 required = self._required()
                 monitoring = instrument.instrument_id in required
-                if (not required and instrument.instrument_id == self.continuity_instrument_id
-                        and self._quota_confirmed(self.clock())):
+                if not required and instrument.instrument_id == self.continuity_instrument_id:
                     monitoring = True
                 self._reserve(monitoring=monitoring)
                 quote = self._checked_quote(instrument, self._p.get_quote(instrument))
@@ -390,6 +450,14 @@ class USMonitoringFeed(MarketDataProvider):
                       "minute_credits_remaining": (
                           self.settings.minute_limit - minute_used
                           if self._quota_confirmed(now) and minute_used is not None else None),
+                      "refresh_attempts_today": self._quota_refresh_attempts,
+                      "refresh_last_attempt_at": (
+                          self._quota_refresh_last_attempt.isoformat()
+                          if self._quota_refresh_last_attempt else None),
+                      "refresh_last_success_at": (
+                          self._quota_refresh_last_success.isoformat()
+                          if self._quota_refresh_last_success else None),
+                      "refresh_last_error": self._quota_refresh_last_error,
                       "local_policy_daily_headroom": daily_remaining,
                       "scope": "Shared US/India local ledger; external provider clients are covered only by the latest usage baseline"},
             "estimate": {

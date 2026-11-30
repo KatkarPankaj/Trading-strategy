@@ -18,14 +18,13 @@
 paper** trading when all independent gates permit it. Starting services does not
 override a pause, failed recovery, stale data or risk rejection. A `PARTIAL`
 recovery keeps new entries blocked and requires investigation, not bypassing.
-The paper tasks use the local Ollama model configured by `AI_BASE_URL` and
-`AI_MODEL` (currently `qwen3:8b`); there is no cloud fallback. API tasks check
-that Ollama exposes the configured model before startup, and the trading loop
-blocks entries when inference is unhealthy. The dashboard can connect to
-separate US and India API endpoints; its **Market API context** selector picks
-an API endpoint, not the Market Watch market. India remains personal research
-only and cannot execute paper orders with the current task and readiness
-configuration.
+The current tasks use the configured OpenAI-compatible endpoint and model after
+checking that the configured model is available. They do not use local Ollama.
+The dashboard can connect to separate US and India API endpoints; its **Market
+API context** selector picks an API endpoint, not the Market Watch market. India
+is research-only: its current task does not run the paper loop, and India
+execution readiness checks block orders until its market data, calendar,
+instrument mapping and INR funding are verified.
 
 See [the complete startup procedure](#windows-start-the-current-us-paper-trading-dashboard)
 for credential checks, port checks, database precautions and API health commands.
@@ -42,8 +41,9 @@ validated provider and instrument-mapping evidence. The two workers must remain
 on distinct API endpoints and databases.
 
 An open market does not by itself start a worker or authorize an entry. The US
-worker builds a session shortlist of up to 25 names, while each 30-minute paper
-cycle is capped at eight candidates, one open position and two entries per day.
+worker builds a session shortlist of up to 25 names, and each 30-minute paper
+cycle can evaluate up to 25 candidates, subject to configured provider and
+research limits. The current task limits the account to one open position.
 New entries are STOP orders at the strategy trigger price and wait for a fresh
 quote to cross it; triggered orders can slip past the trigger. Unfilled entries
 are cancelled before the end-of-day flatten. The loop can remain idle when no candidate passes its
@@ -165,10 +165,24 @@ mode is disabled, using separately verified instrument metadata.
 
 ## Setup
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 ```
+
+Use the project interpreter directly (`.venv\Scripts\python.exe`) in VS Code tasks and
+terminals. The repository's `pytest.ini` adds `src` to the import path, so tests can be
+run with `.venv\Scripts\python.exe -m pytest` without setting `PYTHONPATH` manually.
+If a Python update or uninstall makes the existing environment stale, from the repository
+root run the repair script (it upgrades the venv in place and restores dev dependencies;
+it does not remove the environment):
+
+```powershell
+.\scripts\repair_venv.ps1
+```
+
+If `py -3.11` reports that Python 3.11 is not installed, install Python 3.11 with the
+official Windows installer and enable the Python launcher, then rerun the repair commands.
+Do not delete `.venv` while a project worker is running.
 
 ## Configure
 Create `config.json` from the template and adjust values.
@@ -325,7 +339,7 @@ Troubleshooting:
 | `pending migrations [...]` | Stop startup attempts and obtain approval for backup/verification/migration; preserve existing cash and history. |
 | `RESEARCH_SESSIONS` missing/invalid | Launch the complete VS Code task, including `options.env`, not a copied partial command. |
 | `news_max_items must be an integer between 1 and 20` | Set `CANDIDATE_RESEARCH_SETTINGS.news_max_items` within 1–20; the US task uses five recent news items per candidate to fit its AI request budget. This is not the researched-stock count. |
-| `No Python at ...` when a task starts | Check that `.venv/pyvenv.cfg` points to an existing Python 3.11 installation and that VS Code selected `.venv\Scripts\python.exe`. Restricted automation shells may not be allowed to execute the base interpreter; use the normal VS Code task terminal or restore that access before restarting a worker. |
+| `No Python at ...` when a task starts | From a normal VS Code PowerShell terminal at the repo root, run `py -3.11 -m venv --upgrade .venv`, then `.venv\Scripts\python.exe -m pip install -r requirements-dev.txt`. If the launcher cannot find 3.11, install Python 3.11 first. Verify with `.venv\Scripts\python.exe --version`; VS Code is already configured to select this project interpreter. Restricted automation shells may block access to the base interpreter even when it exists; verify in the normal VS Code terminal. |
 | `AI_INVALID`: snapshot context exceeds the configured AI input limit | Review the reported character count and limit. Keep the US task's five-item news budget with `AI_MAX_INPUT_CHARS=16000`; oversized contexts remain rejected, not truncated. Restart requires separate controlled approval; do not activate the staged universe to fix this. |
 | Python interpreter placeholder or module not found | Select the correct interpreter; verify dependencies in that environment. |
 | Address/worker ownership already in use | Inspect the existing PID and reuse the service; do not start a second worker or kill an unknown process. |
@@ -333,21 +347,22 @@ Troubleshooting:
 
 The current US learning task opts into a 30-minute automatic cycle and
 `PAPER_EXPLORATORY_AUTO_ENTRIES=true`: exploratory strategies are **not validated
-performance certifications**. It allows one open position and at most two
-entries per day, with a $5,000 order-notional cap and 0.25% risk per trade.
+performance certifications**. It allows one open position, with a $5,000
+order-notional cap and the configured per-trade risk limit.
 This task is not dashboard-only. Risk, quote, session, instrument, AI, quota,
 and paper-execution gates still apply; starting it neither guarantees an order
-nor overrides persisted safety controls. It uses local Ollama `qwen3:8b`, with
-no cloud fallback. India execution remains a separate readiness task.
+nor overrides persisted safety controls. It uses the configured
+OpenAI-compatible endpoint and model. India execution remains blocked pending
+verified market-specific data and account readiness.
 
 ### US research universe and daily paper-trade policy
 
 Both US API tasks target the existing `outputs/paper_auto_us.db` account and
 use the same bounded learning profile. The auto-loop task loads the configured
 US paper master; the existing-account task leaves the persisted instrument
-registry unchanged. Both run paper-only with no live broker, local AI, quota
-preflight, 30-minute research cycles, one-position maximum, two trades/day,
-and the same risk limits. Never start another worker while port 8000 or the
+registry unchanged. Both run paper-only with no live broker, the configured
+OpenAI-compatible research model, Twelve Data quota preflight, 30-minute
+research cycles, one-position maximum, and the same risk limits. Never start another worker while port 8000 or the
 database worker lease is owned. Verify open positions, pending orders, recovery,
 protective monitoring, quota evidence and the persisted entry pause before a
 controlled restart. Do not clear a pause or bypass any gate to obtain trades.
@@ -359,7 +374,7 @@ The configured [US paper master](config/instruments_us_paper.json) contains
 30 instruments (28 equities and two ETFs), retaining the original ten.
 Both US launch tasks use the 30-symbol `US_ALL` research universe and cap the
 session shortlist at 25 candidates. The automatic paper execution cycle still
-uses `PAPER_AUTO_LOOP_TOP_N=8`, so at most eight candidates are evaluated for
+uses `PAPER_AUTO_LOOP_TOP_N=25`, so up to the full AI shortlist is evaluated for
 execution per 30-minute cycle. Strategy confirmation alone never authorizes an
 order. Runtime capacity checks may block entries when the wider research
 universe exceeds provider headroom.

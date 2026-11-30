@@ -103,14 +103,36 @@ class AdvisoryAI:
 
     def complete(self, system, user):
         self.users.append(user)
-        if len(self.users) % 2 == 0:
-            return json.dumps(strategy_response())
-        payload = json.loads(user.split("<untrusted>\n", 1)[1].split("\n</untrusted>", 1)[0])
-        return json.dumps(assessment_response(
-            instrument_id=payload["instrument_id"], snapshot_id=payload["snapshot_id"],
-            directional_bias=self.bias,
-            key_evidence=[item["evidence_id"] for item in payload["evidence"] if item["component"] == "strategy"],
-        ))
+        try:
+            untrusted = user.split("<untrusted>\n", 1)[1].split("\n</untrusted>", 1)[0]
+            shortlist = json.loads(untrusted)
+        except (TypeError, json.JSONDecodeError):
+            shortlist = None
+            untrusted = None
+        if isinstance(shortlist, dict) and isinstance(shortlist.get("candidates"), list) \
+                and "market" in shortlist and "session" in shortlist:
+            ranked = []
+            for rank, item in enumerate(shortlist["candidates"][:25], start=1):
+                citations = [evidence["id"] for evidence in item.get("evidence", [])]
+                if citations:
+                    ranked.append({
+                        "instrument_id": item["instrument_id"], "rank": rank,
+                        "directional_bias": self.bias, "evidence_ids": citations[:5],
+                        "rationale": "Synthetic fixture ranking from cited evidence.",
+                    })
+            return json.dumps({
+                "market": shortlist["market"], "session": shortlist["session"],
+                "candidates": ranked, "data_gaps": [],
+            })
+        payload = json.loads(untrusted)
+        if "snapshot_id" in payload:
+            return json.dumps(assessment_response(
+                instrument_id=payload["instrument_id"], snapshot_id=payload["snapshot_id"],
+                directional_bias=self.bias,
+                key_evidence=[item["evidence_id"] for item in payload["evidence"]
+                              if item["component"] == "strategy"],
+            ))
+        return json.dumps(strategy_response())
 
 
 class InstrumentMasterTests(unittest.TestCase):
@@ -228,6 +250,26 @@ class PersonalResearchTests(unittest.TestCase):
         self.assertEqual(self.store.db.query("SELECT COUNT(*) AS n FROM orders")[0]["n"], 0)
         self.assertEqual(self.store.db.query("SELECT COUNT(*) AS n FROM fills")[0]["n"], 0)
 
+    def test_india_manual_preview_is_capped_costed_and_never_an_order(self):
+        row = {
+            "market": "IN", "direction": "BUY", "data_source": "fixture-provider",
+            "latest_bar": AS_OF.isoformat(), "reason": "synthetic strategy reason",
+            "strategy_signal": {"side": "BUY", "entry_price": 1000.0,
+                "stop_loss": 980.0, "take_profit": 1040.0,
+                "timestamp": AS_OF.isoformat()},
+        }
+
+        preview = PersonalResearchService._india_manual_preview(row, AS_OF)
+
+        self.assertEqual(preview["status"], "MANUAL_REVIEW_ONLY_NO_ORDER_SUBMITTED")
+        self.assertEqual(preview["suggested_quantity"], 5)
+        self.assertEqual(preview["position_notional_inr"], 5000.0)
+        self.assertGreater(preview["estimated_round_trip_charges_inr"], 0)
+        self.assertIsNotNone(preview["risk_reward_after_estimated_charges"])
+        self.assertEqual(preview["data_source"], "fixture-provider")
+        self.assertIsNone(preview["quote_timestamp"])
+        self.assertEqual(preview["execution"], "NOT_SUBMITTED")
+
     def test_strategy_and_research_work_without_ai_final_recommendation_withheld(self):
         result = self.run_research()
         row = result["recommendations"][0]
@@ -249,9 +291,9 @@ class PersonalResearchTests(unittest.TestCase):
         self.assertEqual(row["ai_status"], "COMPLETE", row.get("ai_assessment"))
         self.assertTrue(0 < row["score"] <= 100)
         self.assertEqual(row["ai_assessment"]["model_version"], "fixture-only-v1")
-        self.assertIn("deterministic_strategy", provider.users[0])
+        self.assertIn("registered_strategies", provider.users[-1])
         self.assertEqual(self.store.personal_research.get(result["run_id"]), result)
-        self.assertEqual(len(provider.users), 2)
+        self.assertEqual(len(provider.users), 3)
         self.assert_no_orders()
 
     def test_ai_cannot_override_hold_or_reverse_buy(self):
@@ -261,7 +303,7 @@ class PersonalResearchTests(unittest.TestCase):
         row = result["recommendations"][0]
         self.assertEqual(row["strategy_signal"]["side"], "HOLD")
         self.assertEqual(row["direction"], "AVOID")
-        self.assertEqual(len(provider.users), 2)
+        self.assertEqual(len(provider.users), 3)
         self.assert_no_orders()
 
     def test_long_valid_ai_explanation_does_not_overflow_strategy_selection(self):
@@ -282,8 +324,8 @@ class PersonalResearchTests(unittest.TestCase):
         row = result["recommendations"][0]
         self.assertEqual(row["ai_status"], "COMPLETE", row["ai_assessment"].get("error"))
         self.assertEqual(row["ai_assessment"]["explanation"], explanation)
-        self.assertEqual(len(provider.users), 2)
-        request = provider.users[1].split("<untrusted>\n", 1)[1].split("\n</untrusted>", 1)[0]
+        self.assertEqual(len(provider.users), 3)
+        request = provider.users[-1].split("<untrusted>\n", 1)[1].split("\n</untrusted>", 1)[0]
         self.assertLessEqual(len(request), self.service.assessment.analyst.max_input_chars)
         selection = json.loads(request)["research"]
         self.assertNotIn("explanation", selection["ai_assessment"])
@@ -300,7 +342,8 @@ class PersonalResearchTests(unittest.TestCase):
 
         def complete(system, user):
             response = json.loads(original(system, user))
-            response["risk_flags"] = [f"Risk {index}: " + "x" * 190 for index in range(20)]
+            if "snapshot_id" in response:
+                response["risk_flags"] = [f"Risk {index}: " + "x" * 290 for index in range(10)]
             return json.dumps(response)
 
         with patch.object(provider, "complete", side_effect=complete):
@@ -309,7 +352,7 @@ class PersonalResearchTests(unittest.TestCase):
         row = result["recommendations"][0]
         self.assertEqual((row["ai_status"], row["direction"]), ("AI_INVALID", "AVOID"))
         self.assertIn("strategy-selection context exceeds", row["ai_assessment"]["error"])
-        self.assertEqual(len(provider.users), 1)
+        self.assertEqual(len(provider.users), 2)
         self.assert_no_orders()
 
     def test_disagreeing_ai_withholds_buy(self):
@@ -344,7 +387,7 @@ class PersonalResearchTests(unittest.TestCase):
         self.raw.empty = True
         result = self.run_research()
         self.assertEqual(result["status"], "FAILED")
-        self.assertIn("NO_ELIGIBLE_CANDIDATES", result["failure"])
+        self.assertTrue(result["failure"].startswith("SCANNER_FAILED:"))
         self.assert_no_orders()
 
     def test_duplicate_replay_after_restart_and_conflict(self):
@@ -359,9 +402,9 @@ class PersonalResearchTests(unittest.TestCase):
             restarted.run("US_ALL", "test", top_n=2)
         self.assert_no_orders()
 
-    def test_uncovered_india_calendar_is_unsupported_not_a_successful_empty_scan(self):
+    def test_unreviewed_bse_calendar_is_unsupported_not_a_successful_empty_scan(self):
         instrument = self.markets.get("IN").instrument(
-            "SBIN", mic="XNSE", asset_class=AssetClass.EQUITY, tick_size=0.05)
+            "SBIN", mic="XBOM", asset_class=AssetClass.EQUITY, tick_size=0.05)
         instruments = {instrument.instrument_id: instrument}
         scanner = MarketScanner(
             self.data, RegistryUniverseProvider(instruments, ("IN",)), self.markets,
@@ -370,11 +413,11 @@ class PersonalResearchTests(unittest.TestCase):
             self.store, scanner, self.data, instruments, self.markets,
             self.strategies, {}, self.research, None, clock=lambda: AS_OF)
         result = service.run("IN_ALL", "unsupported", top_n=1, as_of=AS_OF)
-        self.assertEqual(result["status"], "FAILED")
+        self.assertEqual(result["status"], "PARTIAL")
         diagnostic = result["diagnostics"][0]
         self.assertEqual(diagnostic["ohlcv_status"], "UNSUPPORTED")
         self.assertFalse(diagnostic["calendar_covered"])
-        self.assertEqual(diagnostic["provider_status"], "NOT_FETCHED")
+        self.assertEqual(diagnostic["provider_status"], "OK")
         self.assertEqual(self.strategy.received, [])
         self.assert_no_orders()
 

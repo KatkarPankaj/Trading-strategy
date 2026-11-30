@@ -65,6 +65,7 @@ class PaperTradingLoop:
         reconcile_evidence: Callable[[], Any] | None = None,
         entries_enabled: bool = True,
         record_control: Callable[[bool, str, str], None] | None = None,
+        record_failure: Callable[[dict[str, Any]], None] | None = None,
         protective_monitor: Any = None,
     ) -> None:
         if positions.trading.mode is not TradingMode.PAPER:
@@ -78,6 +79,7 @@ class PaperTradingLoop:
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.reconcile_evidence = reconcile_evidence
         self.record_control = record_control
+        self.record_failure = record_failure
         self.protective_monitor = protective_monitor
         self.monitoring_capacity: Any = None
         self.entry_readiness_check: Callable[[], str | None] | None = None
@@ -96,18 +98,31 @@ class PaperTradingLoop:
         self._ticks = 0
         self._recovered: list[str] = []
         self._recovery_failures: list[dict[str, str]] = []
+        self._last_failure: dict[str, Any] | None = None
+        self._failure_history: list[dict[str, Any]] = []
         self.wait_poll_seconds = 30.0
 
     # --- deterministic scheduling primitives -------------------------------------------
     def bucket(self, at: datetime) -> datetime:
         self._aware(at)
-        at = at.astimezone(timezone.utc)
-        minutes = at.hour * 60 + at.minute
-        floored = minutes - minutes % self.settings.interval_minutes
-        return at.replace(hour=floored // 60, minute=floored % 60, second=0, microsecond=0)
+        market = self.markets.get(self.settings.market)
+        zone = ZoneInfo(market.timezone)
+        local = at.astimezone(zone)
+        calendar = market.calendar
+        # Anchor scan slots to this exchange's local session open. UTC-aligned
+        # slots shift against the session when a market's UTC offset changes
+        # (US daylight saving) or its open is not on a UTC interval boundary
+        # (India opens at :15). Special sessions may use a different opening.
+        sessions = calendar.special_sessions.get(local.date())
+        session_open = sessions[0][0] if sessions else calendar.open_time
+        opened = datetime.combine(local.date(), session_open, tzinfo=zone)
+        elapsed_minutes = math.floor((local - opened).total_seconds() / 60)
+        floored = elapsed_minutes - elapsed_minutes % self.settings.interval_minutes
+        return opened + timedelta(minutes=floored)
 
     def idempotency_key(self, bucket: datetime) -> str:
-        return f"loop-{self.settings.universe_id}-{bucket.strftime('%Y%m%dT%H%M')}"
+        utc_bucket = bucket.astimezone(timezone.utc)
+        return f"loop-{self.settings.universe_id}-{utc_bucket.strftime('%Y%m%dT%H%M')}"
 
     def _close_at(self, now: datetime) -> datetime:
         market = self.markets.get(self.settings.market)
@@ -135,6 +150,7 @@ class PaperTradingLoop:
                 recovered.append(run["run_id"])
             except Exception as exc:  # noqa: BLE001 - reported and counted, the loop keeps its fail-closed limits
                 _log.exception("paper loop could not recover cycle %s", run["run_id"])
+                self._record_failure(exc, phase="RECOVERY", at=self.clock(), run_id=run["run_id"])
                 self._recovery_failures.append({
                     "run_id": run["run_id"], "error": f"{type(exc).__name__}: {exc}"})
                 self._failures += 1
@@ -158,7 +174,7 @@ class PaperTradingLoop:
                 self._aware(now)
                 if not self.markets.is_regular_session(market, now):
                     result = {"action": "MARKET_CLOSED"}
-                elif getattr(self.cycles, "session_shortlists", False):
+                elif getattr(self.cycles, "session_shortlists", False) is True:
                     result = self._session_tick(now)
                 elif self.protective_monitor is not None and self.protective_monitor.enabled:
                     monitor = self.protective_monitor
@@ -234,6 +250,7 @@ class PaperTradingLoop:
             except Exception as exc:  # noqa: BLE001 - counted; repeated failures stop the loop
                 self._failures += 1
                 _log.exception("paper loop tick failed")
+                self._record_failure(exc, phase="TICK", at=now, run_id=self._last_scan_run)
                 result = {"action": "FAILED", "error": f"{type(exc).__name__}: {exc}"}
                 if self._failures >= self.settings.max_consecutive_failures:
                     self._state = "STOPPED_AFTER_FAILURES"
@@ -270,20 +287,26 @@ class PaperTradingLoop:
             return {"action": "RESEARCH_ONLY", "research": deferred,
                     "reason": capacity_blocker, "supervisor": protection}
         blocked = self.entry_blocker()
-        if key != self._last_research_key:
+        # An in-flight shortlist is asynchronous and may take longer than one
+        # polling bucket. Re-read its persisted status on each tick until done;
+        # otherwise SCANNING could be left unobserved for the rest of the day.
+        if key != self._last_research_key or (
+                self._last_research is not None
+                and self._last_research.get("status") not in {"RESEARCH_COMPLETE"}):
             self._last_research_key = key
             try:
                 research = self.cycles.research_session(
                     self.settings.universe_id, self.settings.market,
-                    evaluation_key=key, evaluate_strategies=blocked is not None)
+                    evaluation_key=key, evaluate_strategies=False)
+                shortlist = research["payload"].get("shortlist") or {}
                 self._last_research = {
                     "run_id": research["run_id"],
-                    "status": ((research["payload"].get("shortlist") or {}).get(
-                        "status", "RESEARCH_FAILED") if research["status"] in {"COMPLETE", "PARTIAL"}
+                    "status": (shortlist.get("status", "RESEARCH_FAILED")
+                        if research["status"] in {"COMPLETE", "PARTIAL"}
                         else "RESEARCH_FAILED"),
+                    "candidate_count": len(shortlist.get("candidates") or []),
                     "failure": research["payload"].get("failure"),
-                    "research_only": (research["payload"].get("session_evaluation") or {}).get(
-                        "cycle_id") == key,
+                    "research_only": False,
                     "at": self.clock().isoformat(),
                 }
             except Exception as exc:
@@ -292,12 +315,9 @@ class PaperTradingLoop:
                     "status": "RESEARCH_FAILED", "error": f"{type(exc).__name__}: {exc}",
                     "at": self.clock().isoformat()}
         if blocked or self._last_research is None \
-                or self._last_research.get("research_only") \
                 or self._last_research.get("status") != "RESEARCH_COMPLETE":
             return {"action": "RESEARCH_ONLY", "research": self._last_research,
-                    "reason": blocked or ("RESEARCH_ONLY_REQUIRES_FRESH_ENTRY_REVALIDATION"
-                                         if self._last_research and self._last_research.get("research_only")
-                                         else "SESSION_RESEARCH_NOT_READY"), "supervisor": protection}
+                    "reason": blocked or "SESSION_RESEARCH_NOT_READY", "supervisor": protection}
         # Re-read controls after research; elapsed time and concurrent feed state can change admission.
         blocked = self.entry_blocker()
         if blocked:
@@ -336,6 +356,28 @@ class PaperTradingLoop:
         if failed:
             raise RuntimeError(f"paper position monitoring failed: {failed}")
 
+    def _record_failure(
+        self, error: Exception, *, phase: str, at: datetime, run_id: str | None = None,
+    ) -> None:
+        """Retain and persist a redacted, stable failure summary; never persist exception text."""
+        code = getattr(error, "code", None)
+        if not isinstance(code, str) or not code or len(code) > 80 \
+                or not all(char.isascii() and (char.isupper() or char.isdigit() or char == "_")
+                           for char in code):
+            code = type(error).__name__.upper()
+        event = {
+            "at": at.isoformat(), "phase": phase, "reason_code": code,
+            "exception_type": type(error).__name__, "run_id": run_id,
+        }
+        self._last_failure = event
+        self._failure_history.append(event)
+        self._failure_history = self._failure_history[-20:]
+        if self.record_failure is not None:
+            try:
+                self.record_failure(dict(event))
+            except Exception:  # persistence failure must not mask the original safety halt
+                _log.exception("paper loop failure event could not be persisted")
+
     def set_entries_enabled(self, enabled: bool, *, operator: str, reason: str) -> dict[str, Any]:
         if not isinstance(enabled, bool) or not operator.strip() or not reason.strip():
             raise ValueError("entry control requires a boolean, operator and reason")
@@ -366,7 +408,9 @@ class PaperTradingLoop:
             blockers.append("OPERATOR_PAUSED_ENTRIES")
         if self._state == "STOPPED_AFTER_FAILURES":
             blockers.append("STOPPED_AFTER_FAILURES")
-        gate_reason = self.gate.blocked_reason()
+        blocked_reason = getattr(self.gate, "blocked_reason", None)
+        gate_reason = (blocked_reason() if callable(blocked_reason) else
+                       "RISK_GATE_HALTED" if getattr(self.gate, "halted", True) else None)
         if gate_reason:
             blockers.append(gate_reason)
         capacity_reason = ("US_MONITORING_CAPACITY: " + "; ".join(capacity["blockers"])
@@ -424,8 +468,9 @@ class PaperTradingLoop:
     def _run(self) -> None:
         try:
             self.recover_unfinished()
-        except Exception:
+        except Exception as exc:
             _log.exception("paper loop startup evidence reconciliation failed")
+            self._record_failure(exc, phase="STARTUP_RECOVERY", at=self.clock())
             self._state = "STOPPED_AFTER_FAILURES"
             self._failures += 1
         if self.protective_monitor is not None:
@@ -473,6 +518,8 @@ class PaperTradingLoop:
             "research_schedule": "ONCE_PER_MARKET_SESSION" if getattr(
                 self.cycles, "session_shortlists", False) else "PER_ENTRY_CYCLE",
             "recovery_failures": list(self._recovery_failures),
+            "last_failure": dict(self._last_failure) if self._last_failure else None,
+            "recent_failures": list(self._failure_history),
         }
 
     @staticmethod

@@ -76,7 +76,7 @@ class MarketProfileTests(unittest.TestCase):
         self.assertEqual(context["resolution_reason"], "NO_ACTIVE_SESSION_DEFAULT")
         self.service.default_market = "US"
         context = self.service.status(as_of=at("2026-10-10T12:00:00"))
-        self.assertEqual(context["status"], "CLOSED")
+        self.assertEqual(context["status"], "HOLIDAY")
 
     def test_manual_selection_never_changes_when_other_market_opens(self):
         for timestamp in ("2026-10-08T10:00:00", "2026-10-08T18:00:00"):

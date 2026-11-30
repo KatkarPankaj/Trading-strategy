@@ -20,13 +20,16 @@ class PaperMvpReliabilityTests(TestCase):
         ctx = f.context(auto_loop=True)
         client = f.client(ctx)
         self.assertEqual(ctx.paper_loop.tick()["action"], "CYCLE")
-        decision = f.store.prospective.decisions()[0]
+        decision = next(
+            row for row in f.store.prospective.decisions()
+            if ctx.prospective.observation(row["decision_id"])["status"]
+            == "FILLED_AWAITING_CLOSED_OUTCOME")
         self.assertEqual(ctx.prospective.observation(decision["decision_id"])["status"],
                          "FILLED_AWAITING_CLOSED_OUTCOME")
         f.clock.at += timedelta(minutes=1)
         f.data.price = 100
         monitored = ctx.paper_loop.tick()
-        self.assertEqual(monitored["action"], "MONITOR")
+        self.assertEqual(monitored["action"], "EXITS_ONLY")
         self.assertEqual(monitored["result"]["positions"][0]["trigger_reason"], "STOP_LOSS")
         observation = ctx.prospective.observation(decision["decision_id"])
         self.assertEqual(observation["status"], "LABELED_CLOSED_EPISODE")
@@ -60,7 +63,7 @@ class PaperMvpReliabilityTests(TestCase):
         restarted = f.context(auto_loop=True)
         self.assertFalse(restarted.paper_loop.status()["operator_entries_enabled"])
         self.assertEqual(restarted.paper_loop.recover_unfinished(), [])
-        self.assertEqual(restarted.paper_loop.tick()["action"], "EXITS_ONLY")
+        self.assertEqual(restarted.paper_loop.tick()["action"], "RESEARCH_ONLY")
         self.assertEqual(f.store.orders.all(), [])
         restarted.kill_switch.trigger(
             "test", "risk gate remains authoritative", source="manual", actor="operator")
@@ -68,7 +71,7 @@ class PaperMvpReliabilityTests(TestCase):
         response = new_client.post(path, headers=fixtures.HEADERS, json=dict(body, entries_enabled=True))
         self.assertEqual(response.status_code, 200, response.text)
         self.assertTrue(restarted.paper_loop.gate.halted)
-        self.assertEqual(restarted.paper_loop.tick()["action"], "EXITS_ONLY")
+        self.assertEqual(restarted.paper_loop.tick()["action"], "RESEARCH_ONLY")
         self.assertEqual(f.store.orders.all(), [])
 
     def test_pending_partial_entry_completes_before_stop_monitoring(self):

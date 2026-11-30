@@ -1,4 +1,4 @@
-"""Wires settings into a running API: paper trading only, since no live broker adapter exists yet."""
+"""Wires settings into the API; live broker dependencies are injection-only and gated."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ from ..core.paper_lifecycle import (
 )
 from ..core.autonomous_paper_trading import AutonomousPaperTradingService
 from ..core.ai.openai_compatible import OpenAICompatibleProvider
-from ..core.persistence import SchemaOutOfDate, SQLiteDatabase, Store, open_store
+from ..core.persistence import SchemaOutOfDate, SQLiteDatabase, Store, open_store, open_database
 from ..core.persistence.repositories import to_json
 from ..core.recovery import RecoveryManager, rebuild_portfolio, reconcile_positions
 from ..core.risk import RiskEngine, RiskLimits
@@ -59,6 +59,12 @@ from ..core.market_watch import MarketWatch
 from ..core.data.factory import market_provider_env
 from ..core.data import DataPolicy, ResilientProvider, create_market_data_provider, quote_source
 from ..core.data.provider import MarketDataProvider
+from ..core.data.kite_instruments import KiteInstrumentMasterCache
+from ..core.data.kite_client import KiteConnectClient
+from ..core.data.kite_broker import KiteBrokerAdapter
+from ..core.data.kite_stream import KiteStreamingClient
+from ..core.data.kite_usage import KiteUsageController, KiteUsagePolicy
+from ..core.data.nifty50_universe import import_nifty50_csv, build_nifty50_universe
 from ..core.data.routing import RoutedMarketDataProvider
 from ..core.data.twelvedata import TwelveDataProvider
 from ..core.data.twelvedata_budget import TwelveDataBudget
@@ -86,6 +92,10 @@ from ..core.adaptive_discovery import AdaptiveDiscoverySettings, parse_discovery
 from ..core.paper_loop import PaperLoopSettings, PaperTradingLoop
 from ..core.paper_worker import PaperWorkerLease
 from ..core.india_readiness import IndiaPaperReadiness
+from ..core.india_live import IndiaExecutionMode, IndiaExecutionSettings
+from ..core.india_live_ledger import IndiaLiveLedger
+from ..core.india_live_execution import IndiaLiveExecutionService
+from ..core.india_live_monitor import IndiaLiveMonitor
 from ..core.protective_monitor import ProtectiveMonitor, ProtectiveMonitorSettings
 from ..core.outcome_feedback import OutcomeFeedbackService
 from ..core.strategy_lab import StrategyLabService
@@ -291,6 +301,7 @@ def build_context(
     research_sessions: Mapping[str, MarketSession] | None = None,
     clock: Callable[[], datetime] | None = None,
     market_data_provider: MarketDataProvider | None = None,
+    india_live_broker: Any = None,
 ) -> ApiContext:
     leases: list[PaperWorkerLease] = []
     complete = False
@@ -299,7 +310,8 @@ def build_context(
             settings, env, store=store, market_stats=market_stats, sector_of=sector_of,
             research_analyst=research_analyst, research_strategies=research_strategies,
             research_sessions=research_sessions, clock=clock,
-            market_data_provider=market_data_provider, worker_leases=leases)
+            market_data_provider=market_data_provider,
+            india_live_broker=india_live_broker, worker_leases=leases)
         context.worker_lease = leases[0] if leases else None
         if not context.personal_research_mode and context.store.audit.latest(("PAPER_WORKER_BOUND",)) is None:
             source = os.environ if env is None else env
@@ -330,6 +342,7 @@ def _build_context(
     research_sessions: Mapping[str, MarketSession] | None = None,
     clock: Callable[[], datetime] | None = None,
     market_data_provider: MarketDataProvider | None = None,
+    india_live_broker: Any = None,
     worker_leases: list[PaperWorkerLease],
 ) -> ApiContext:
     """`market_stats` supplies liquidity, slippage and correlation per instrument; without it, entries are rejected (fail closed).
@@ -525,6 +538,8 @@ def _build_context(
     discovery = bootstrap_instruments(store, registry, research_markets, env)
     instruments = {r["instrument_id"]: instrument_from_row(
         r) for r in store.instruments.list()}
+    nifty50_definition = _configured_nifty50_universe(
+        env, registry, research_markets, store, instruments, discovery)
     if not personal_research_mode:
         binding = {"market": execution_market, "base_currency": settings.base_currency,
                    "starting_cash": float(env.get("PAPER_STARTING_CASH") or 100000)}
@@ -555,9 +570,16 @@ def _build_context(
                     set(research_markets)):
                 raise ValueError(
                     f"universe {definition.universe_id!r} contains a market not enabled in MARKETS")
+        if nifty50_definition is not None:
+            if any(item.universe_id.upper() == "IN_NIFTY50" for item in definitions):
+                raise ConfigurationError(["IN_NIFTY50 is generated from verified local source files; remove its duplicate SCANNER_UNIVERSES entry"])
+            definitions = (*definitions, nifty50_definition)
         universe_provider = StaticUniverseProvider(definitions, instruments)
     else:
         universe_provider = RegistryUniverseProvider(instruments, research_markets)
+        if nifty50_definition is not None:
+            universe_provider = StaticUniverseProvider(
+                (*universe_provider.list_universes(), nifty50_definition), instruments)
         if discovery["development_only"]:
             universe_provider = StaticUniverseProvider(
                 tuple(universe_provider.list_universes()) + tuple(
@@ -648,7 +670,8 @@ def _build_context(
                 max_age=timedelta(seconds=settings.max_market_data_age_seconds),
                 interval_seconds=_protective_monitor_settings(
                     env, int(env.get("PAPER_MONITOR_INTERVAL_SECONDS") or 30)).interval_seconds,
-                clock=now)
+                clock=now,
+                quota_refresh=lambda: us_raw.get_api_usage(timeout=2.0))
             raw_market_data = us_monitoring
         except (TypeError, ValueError) as exc:
             raise ConfigurationError([f"invalid US data-capacity setting: {exc}"]) from exc
@@ -1013,6 +1036,15 @@ def _build_context(
                 {"reason": reason, "at": now(), "exits_remain_enabled": True})
 
         paper_loop.record_control = record_loop_control
+
+        def record_loop_failure(event: dict[str, Any]) -> None:
+            store.system_events.record(
+                "paper_loop", "ERROR",
+                f"PAPER_LOOP_{event['phase']}_{event['reason_code']}",
+                timestamp=datetime.fromisoformat(event["at"]),
+                correlation_id=event.get("run_id"), payload=event)
+
+        paper_loop.record_failure = record_loop_failure
         protective_monitor = paper_loop.protective_monitor
         if protective_monitor is not None:
             def paper_entry_blocker() -> str | None:
@@ -1143,6 +1175,67 @@ def _build_context(
         raise
     market_watch = MarketWatch(instruments, registry, store.watchlist, watch_providers,
                                max_age=watch_ages, clock=now)
+    india_execution_settings = IndiaExecutionSettings.from_env(env)
+    india_live_ledger = None
+    if india_execution_settings.mode.value != "PAPER":
+        live_db_setting = india_execution_settings.live_database
+        live_db_url = live_db_setting if "://" in live_db_setting else f"sqlite:///{live_db_setting}"
+        india_live_db = open_database(live_db_url)
+        try:
+            india_live_ledger = IndiaLiveLedger(
+                india_live_db, clock=now,
+                data_retention_permitted=(
+                    india_execution_settings.data_retention_permission_confirmed))
+        except Exception:
+            india_live_db.close()
+            raise
+    india_live_executor = None
+    india_live_monitor = None
+    if india_live_broker is None and _env_bool(env, "KITE_BROKER_ENABLED", False):
+        if india_execution_settings.mode is not IndiaExecutionMode.LIVE_MANUAL:
+            raise ConfigurationError("KITE_BROKER_ENABLED requires INDIA_EXECUTION_MODE=LIVE_MANUAL")
+        if india_live_ledger is None:
+            raise ConfigurationError("KITE_BROKER_ENABLED requires the isolated India live ledger")
+        if "IN" not in settings.markets:
+            raise ConfigurationError("KITE_BROKER_ENABLED requires IN in MARKETS")
+        environment = env.get("KITE_ENVIRONMENT", "production").strip().lower()
+        if environment == "sandbox" and not _env_bool(env, "KITE_SANDBOX_TESTING_ENABLED", False):
+            raise ConfigurationError("KITE_ENVIRONMENT=sandbox requires KITE_SANDBOX_TESTING_ENABLED=true")
+        if environment == "production" and not _env_bool(
+                env, "KITE_LIVE_MARKET_DATA_PERMISSION_CONFIRMED", False):
+            raise ConfigurationError(
+                "Kite production streaming requires confirmed market-data permission")
+        india_live_broker = _kite_broker_from_env(
+            env, store, registry, instruments, india_execution_settings)
+    if india_live_broker is not None:
+        if india_execution_settings.mode is not IndiaExecutionMode.LIVE_MANUAL:
+            raise ConfigurationError("injected India broker is supported only in LIVE_MANUAL mode")
+        if india_live_ledger is None:
+            raise ConfigurationError("an injected India broker requires an isolated live ledger")
+        try:
+            monitor_interval = float(env.get("INDIA_LIVE_MONITOR_INTERVAL_SECONDS", "5"))
+            entry_monitor_interval = float(env.get(
+                "INDIA_LIVE_ENTRY_MONITOR_INTERVAL_SECONDS", "10"))
+            reconciliation_interval = float(env.get(
+                "INDIA_LIVE_RECONCILIATION_INTERVAL_SECONDS", "60"))
+            monitor_backoff = float(env.get("INDIA_LIVE_MONITOR_MAX_BACKOFF_SECONDS", "900"))
+        except (TypeError, ValueError) as exc:
+            raise ConfigurationError(f"invalid India live monitor settings: {exc}") from None
+        india_live_executor = IndiaLiveExecutionService(
+            settings=india_execution_settings, ledger=india_live_ledger,
+            broker=india_live_broker, clock=now,
+            max_monitor_age=timedelta(seconds=monitor_interval * 1.5),
+            max_reconciliation_age=timedelta(
+                seconds=max(90, reconciliation_interval * 1.5)),
+            markets=registry)
+        try:
+            india_live_monitor = IndiaLiveMonitor(
+                india_live_executor, interval_seconds=monitor_interval,
+                entry_interval_seconds=entry_monitor_interval,
+                reconciliation_interval_seconds=reconciliation_interval,
+                max_backoff_seconds=monitor_backoff)
+        except (TypeError, ValueError) as exc:
+            raise ConfigurationError(f"invalid India live monitor settings: {exc}") from None
     return ApiContext(settings=settings, paper=paper, live=None, store=store, health=health,
                       market_watch=market_watch,
                       api_token=token, gate=gate, recovery=recovery, markets=registry, readiness=checker,
@@ -1166,10 +1259,133 @@ def _build_context(
                       paper_loop=paper_loop,
                       monitoring_capacity=us_monitoring if paper_loop is not None else None,
                       india_readiness=india_readiness,
+                      india_execution_settings=india_execution_settings,
+                      india_live_ledger=india_live_ledger,
+                      india_live_executor=india_live_executor,
+                      india_live_monitor=india_live_monitor,
                       auto_monitor_interval=auto_monitor_interval,
                       outcome_feedback=outcome_feedback,
                       strategy_ranking=strategy_ranking if strategy_lab is not None else None,
                       strategy_lab=strategy_lab)
+
+
+def _env_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
+    value = str(env.get(name, str(default))).strip().lower()
+    if value not in {"true", "false"}:
+        raise ConfigurationError([f"{name} must be true or false"])
+    return value == "true"
+
+
+def _kite_broker_from_env(env: Mapping[str, str], store: Store, registry: Any,
+                          instruments: Mapping[str, Instrument],
+                          india_settings: IndiaExecutionSettings) -> KiteBrokerAdapter:
+    """Construct the broker graph without authenticating or making a network request."""
+    master_path = (env.get("INDIA_KITE_INSTRUMENT_MASTER_FILE") or "").strip()
+    expected_hash = (env.get("INDIA_KITE_INSTRUMENT_MASTER_SHA256") or "").strip().lower()
+    expected_universe = (env.get("INDIA_NIFTY50_CONSTITUENTS_SHA256") or "").strip().lower()
+    constituents_path = (env.get("INDIA_NIFTY50_CONSTITUENTS_FILE") or "").strip()
+    if not master_path or not expected_hash or not constituents_path or not expected_universe:
+        raise ConfigurationError(
+            "Kite bootstrap requires the reviewed local Nifty 50 and Kite instrument CSVs with SHA-256 values")
+    try:
+        master_bytes = Path(master_path).read_bytes()
+    except OSError:
+        raise ConfigurationError("Kite instrument master file could not be read") from None
+    import hashlib
+    if hashlib.sha256(master_bytes).hexdigest() != expected_hash:
+        raise ConfigurationError("Kite instrument master checksum changed after Nifty mapping validation")
+    try:
+        records = KiteInstrumentMasterCache._parse(master_bytes)
+        mapping = {instrument_id: KiteInstrumentMasterCache.find(
+            records, "NSE", instrument.symbol)
+            for instrument_id, instrument in instruments.items()
+            if instrument.market == "IN" and instrument.exchange == "XNSE"}
+    except (ValueError, RuntimeError):
+        raise ConfigurationError("Kite master could not be joined to reviewed Nifty instruments") from None
+    if len(mapping) != 50:
+        raise ConfigurationError("Kite broker requires exactly 50 reviewed Nifty 50 instruments")
+    client = KiteConnectClient.from_env(
+        env, KiteUsageController(store.kite_usage, KiteUsagePolicy.from_env(env)))
+
+    def market_status(code: str) -> MarketStatus:
+        if code != "IN":
+            raise ValueError("Kite broker only supports India")
+        checked = datetime.now(timezone.utc)
+        local = checked.astimezone(ZoneInfo("Asia/Kolkata"))
+        market = registry.get("IN")
+        if not market.is_exchange_covered(local.date(), "XNSE"):
+            return MarketStatus("IN", False, checked, "CALENDAR_UNCOVERED")
+        phase = market.phase(checked, "XNSE")
+        return MarketStatus("IN", phase is SessionPhase.REGULAR, checked, phase.value)
+
+    adapter_ref: dict[str, KiteBrokerAdapter] = {}
+    stream = KiteStreamingClient(
+        url_factory=lambda: client.websocket_url(
+            user_id=adapter_ref["broker"].user_id),
+        instrument_tokens={record.instrument_token for record in mapping.values()})
+    broker = KiteBrokerAdapter(
+        client, mapping, market_status=market_status,
+        max_position_value_inr=india_settings.pilot_limits.max_position_value_inr,
+        stream=stream, streaming_required=True)
+    adapter_ref["broker"] = broker
+    return broker
+
+
+def _configured_nifty50_universe(
+    env: Mapping[str, str], registry: Any, research_markets: tuple[str, ...],
+    store: Store, instruments: dict[str, Instrument], discovery: dict[str, Any],
+) -> UniverseDefinition | None:
+    """Load only operator-reviewed local NSE constituents and Kite master snapshots."""
+    constituents_path = (env.get("INDIA_NIFTY50_CONSTITUENTS_FILE") or "").strip()
+    master_path = (env.get("INDIA_KITE_INSTRUMENT_MASTER_FILE") or "").strip()
+    expected_constituents = (env.get("INDIA_NIFTY50_CONSTITUENTS_SHA256") or "").strip().lower()
+    expected_master = (env.get("INDIA_KITE_INSTRUMENT_MASTER_SHA256") or "").strip().lower()
+    configured = (constituents_path, master_path, expected_constituents, expected_master)
+    if not any(configured):
+        return None
+    if not all(configured):
+        raise ConfigurationError([
+            "Nifty 50 setup requires both local CSV paths and their independently reviewed SHA-256 values"])
+    if "IN" not in research_markets:
+        raise ConfigurationError(["Nifty 50 files are configured, but IN is not enabled in MARKETS"])
+    from hashlib import sha256
+    try:
+        constituent_bytes = Path(constituents_path).read_bytes()
+        master_bytes = Path(master_path).read_bytes()
+    except OSError as exc:
+        raise ConfigurationError([f"could not read configured Nifty/Kite CSV file: {exc}"]) from exc
+    if len(constituent_bytes) > 2_000_000 or len(master_bytes) > 64 * 1024 * 1024:
+        raise ConfigurationError(["configured Nifty/Kite CSV file exceeds the supported size limit"])
+    actual_constituents = sha256(constituent_bytes).hexdigest()
+    actual_master = sha256(master_bytes).hexdigest()
+    if actual_constituents != expected_constituents or actual_master != expected_master:
+        raise ConfigurationError(["configured Nifty/Kite CSV SHA-256 does not match the reviewed value"])
+    try:
+        kite_rows = KiteInstrumentMasterCache._parse(master_bytes)
+        imported = import_nifty50_csv(constituent_bytes, kite_rows)
+        definition, selected = build_nifty50_universe(imported, registry.get("IN"))
+    except (ValueError, RuntimeError) as exc:
+        raise ConfigurationError([f"Nifty 50 import rejected: {exc}"]) from exc
+    with store.db.transaction():
+        for instrument in selected:
+            existing = store.instruments.get(instrument.instrument_id)
+            if existing is not None:
+                saved = instrument_from_row(existing)
+                if (saved.exchange, saved.market, saved.currency, saved.tick_size, saved.lot_size) != (
+                        instrument.exchange, instrument.market, instrument.currency,
+                        instrument.tick_size, instrument.lot_size):
+                    raise ConfigurationError([
+                        f"registered instrument mapping conflicts with reviewed Nifty source: {instrument.instrument_id}"])
+            else:
+                store.instruments.save(instrument)
+            instruments[instrument.instrument_id] = instrument
+    discovery["india_nifty50"] = {
+        "status": "LOADED_REVIEWED_LOCAL_FILES", "members": len(selected),
+        "constituents_sha256": actual_constituents,
+        "kite_master_sha256": actual_master,
+        "source": "operator-provided local NSE and Kite CSV snapshots",
+    }
+    return definition
 
 
 def _protective_monitor_settings(env: Mapping[str, str], interval: int) -> ProtectiveMonitorSettings:
@@ -1264,7 +1480,11 @@ def _paper_loop_from_env(
         raise ConfigurationError(errors)
     try:
         raw_top_n = (env.get("PAPER_AUTO_LOOP_TOP_N") or "").strip()
-        top_n = int(raw_top_n) if raw_top_n else None
+        # Review up to the AI shortlist size by default. The configured service
+        # ceiling and market-data capacity checks still apply; small universes
+        # (such as the current India set) naturally yield fewer candidates.
+        top_n = int(raw_top_n) if raw_top_n else min(
+            25, cycles.max_candidates or 25)
         if top_n is not None and (
                 top_n < 1 or cycles.max_candidates is not None
                 and top_n > cycles.max_candidates):

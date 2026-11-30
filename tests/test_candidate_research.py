@@ -338,7 +338,9 @@ class CandidateResearchTests(unittest.TestCase):
             "APP_ENV": "development",
             "MAX_TRADES_PER_DAY": task["options"]["env"]["MAX_TRADES_PER_DAY"],
         })
-        self.assertEqual(configured.risk, replace(baseline.risk, max_trades_per_day=50))
+        self.assertEqual(configured.risk, replace(
+            baseline.risk,
+            max_trades_per_day=int(task["options"]["env"]["MAX_TRADES_PER_DAY"])))
 
     def test_historical_news_requires_an_archive_capable_provider(self):
         provider = StaticNewsProvider()

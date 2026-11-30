@@ -158,6 +158,21 @@ class TwelveDataProvider(MarketDataProvider):
         phase = self._markets.phase(market, now)
         return MarketStatus(market.upper(), phase.value == "REGULAR", now, phase.value)
 
+    def get_api_usage(self, *, timeout: float = 2.0) -> Mapping[str, Any]:
+        """Fetch the account quota snapshot without putting the key in the URL."""
+        self._throttle()
+        request = Request(
+            "https://api.twelvedata.com/api_usage",
+            headers={"Accept": "application/json", "Authorization": f"apikey {self._api_key}"})
+        try:
+            with urlopen(request, timeout=min(self._timeout, timeout)) as response:
+                payload = json.loads(response.read(64 * 1024).decode("utf-8"))
+        except (HTTPError, URLError, TimeoutError, OSError, UnicodeError, json.JSONDecodeError):
+            raise DataUnavailable("TWELVEDATA_QUOTA_REFRESH_FAILED") from None
+        if not isinstance(payload, dict) or payload.get("status") == "error":
+            raise DataUnavailable("TWELVEDATA_QUOTA_REFRESH_REJECTED")
+        return payload
+
     # ---- internals ----
     def _throttle(self) -> None:
         # Report an exhausted budget as RateLimited instead of sleeping here: a sleep inside a

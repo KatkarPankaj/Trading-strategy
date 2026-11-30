@@ -91,7 +91,7 @@ class PaperEndToEndTests(unittest.TestCase):
         self.assertIn("$env:INSTRUMENT_BOOTSTRAP='none';", task["command"])
         self.assertIn("$env:ENABLE_LIVE_TRADING='false';", task["command"])
         self.assertEqual(options["AUTO_MIGRATE"], "false")
-        self.assertEqual(options["MAX_TRADES_PER_DAY"], "10")
+        self.assertEqual(options["MAX_TRADES_PER_DAY"], "2")
         self.assertEqual(json.loads(options["CANDIDATE_RESEARCH_SETTINGS"])["news_max_items"], 5)
         self.store.audit.append(
             "fixture", "PAPER_LOOP_ENTRIES_PAUSED", "paper-loop", "automatic-entries",
@@ -101,7 +101,8 @@ class PaperEndToEndTests(unittest.TestCase):
             "INSTRUMENT_MASTER_FILE": "", "INSTRUMENT_BOOTSTRAP": "none",
         })
         self.assertEqual(set(ctx.instruments), {self.instrument_id})
-        self.assertEqual(ctx.settings.risk.max_trades_per_day, 10)
+        self.assertEqual(ctx.settings.risk.max_trades_per_day,
+                         int(options["MAX_TRADES_PER_DAY"]))
         self.assertEqual(ctx.settings.risk.max_open_positions, 5)
         self.assertFalse(ctx.paper_loop.status()["operator_entries_enabled"])
         monitor = ctx.paper_loop.protective_monitor
@@ -118,7 +119,7 @@ class PaperEndToEndTests(unittest.TestCase):
         ctx = self.context(auto_loop=True, extra_env={"PAPER_AUTO_LOOP_TOP_N": ""})
         self.assertIsNone(ctx.autonomous_research.settings.max_candidates)
         self.assertIsNone(ctx.autonomous_paper_trading.max_candidates)
-        self.assertIsNone(ctx.paper_loop.settings.top_n)
+        self.assertEqual(ctx.paper_loop.settings.top_n, 25)
         capped = self.context(auto_loop=True, extra_env={
             "PAPER_AUTO_LOOP_TOP_N": "25",
             "AUTONOMOUS_RESEARCH_SETTINGS": '{"max_candidates":25}',
@@ -138,11 +139,12 @@ class PaperEndToEndTests(unittest.TestCase):
             "MAX_TRADES_PER_DAY": task["options"]["env"]["MAX_TRADES_PER_DAY"],
         })
         self.assertEqual(len(ctx.instruments), 30)
-        self.assertEqual(ctx.settings.risk.max_trades_per_day, 50)
+        self.assertEqual(ctx.settings.risk.max_trades_per_day,
+                         int(task["options"]["env"]["MAX_TRADES_PER_DAY"]))
         self.assertEqual(ctx.settings.risk.max_open_positions, 5)
         self.assertIsNone(ctx.autonomous_research.settings.max_candidates)
         self.assertIsNone(ctx.autonomous_paper_trading.max_candidates)
-        self.assertIsNone(ctx.paper_loop.settings.top_n)
+        self.assertEqual(ctx.paper_loop.settings.top_n, 25)
         self.assertIsNone(ctx.live)
         self.assertEqual(ctx.mode, "PAPER")
 
@@ -190,7 +192,7 @@ class PaperEndToEndTests(unittest.TestCase):
         self.assertEqual(assessment["status"], "NO_VALIDATED_STRATEGY")
         self.assertIn("orb_vwap=NOT_A_QUALIFIED_LAB_VERSION", assessment["error"])
         self.assertIsNone(assessment["recommended_strategy"])
-        self.assertEqual(len(self.ai.users), 0)
+        self.assertEqual(len(self.ai.users), 1)
         self.assertEqual(self.store.orders.all(), [])
         self.assertEqual(self.store.fills.all(), [])
         self.assertEqual(self.store.signals.recent(), [])
@@ -261,7 +263,7 @@ class PaperEndToEndTests(unittest.TestCase):
         for candidate in cycle["candidates"]:
             self.assertEqual(candidate["payload"]["research_assessment"]["status"],
                              "NO_VALIDATED_STRATEGY")
-        self.assertEqual(len(self.ai.users), 0)
+        self.assertEqual(len(self.ai.users), 1)
         self.assertEqual(self.store.orders.all(), [])
         self.assertEqual(self.store.fills.all(), [])
 
@@ -420,7 +422,8 @@ class PaperEndToEndTests(unittest.TestCase):
         self.assertEqual(opened["cash"]["USD"], STARTING_CASH - quantity * price)
         self.assertEqual(opened["positions"], [(self.instrument_id, "LONG", quantity)])
         self.assertEqual(len(opened["fills"]), 1)
-        self.assertEqual(ctx.paper_loop.tick()["run_id"], tick["run_id"])
+        repeated = ctx.paper_loop.tick()
+        self.assertEqual(repeated["action"], "EXITS_ONLY")
         self.assertEqual(self.state(client), opened)
 
         self.clock.at += timedelta(minutes=1)
@@ -576,7 +579,8 @@ class PaperEndToEndTests(unittest.TestCase):
     def test_actual_loop_ai_budget_exhaustion_never_creates_fallback_trade(self):
         ctx = self.context(auto_loop=True, token_budget=1)
         tick = ctx.paper_loop.tick()
-        self.assertEqual((tick["action"], tick.get("status")), ("CYCLE", "COMPLETE"), tick)
+        self.assertEqual(tick["action"], "RESEARCH_ONLY")
+        self.assertEqual(tick["research"]["status"], "AI_UNAVAILABLE")
         self.assertEqual(self.ai.users, [])
         self.assert_untouched(self.client(ctx), audit_orders=())
 

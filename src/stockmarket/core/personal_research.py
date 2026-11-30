@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
+import os
 from datetime import datetime, timedelta, timezone
 from threading import RLock
 from typing import Any, Callable, Mapping
@@ -16,6 +18,8 @@ from .candidate_research import CandidateResearchService
 from .data.provider import DataProviderError, DataQualityError, expected_provider_name, interval_delta
 from .data.quality import completed_intraday_bars, validate_bars, validate_quote
 from .data.resilient import ResilientProvider
+from .execution import PaperAction, estimate_paper_charges
+from .india_live import IndiaPilotLimits
 from .market_session import MarketSession
 from .market_profiles import MarketProfileService
 from .markets import MarketRegistry, SessionPhase
@@ -246,6 +250,8 @@ class PersonalResearchService:
         all_rows.sort(key=lambda row: (-row.get("score", 0), row["instrument_id"]))
         for rank, row in enumerate(all_rows, 1):
             row["rank"] = rank
+            if row.get("market") == "IN":
+                row["manual_execution_preview"] = self._india_manual_preview(row, timestamp)
         result["batches"] = [{
             "batch": index + 1,
             "scan_id": (batch.get("scan") or {}).get("scan_id"),
@@ -287,6 +293,78 @@ class PersonalResearchService:
         for key in ("research_run", "ai_shortlist"):
             if last.get(key) is not None:
                 result[key] = last[key]
+
+    @staticmethod
+    def _india_manual_preview(row: Mapping[str, Any], as_of: datetime) -> dict[str, Any]:
+        """Attach a non-order Indian recommendation ticket using current pilot limits.
+
+        Costs use the application's paper accounting schedule and are indicative only;
+        this preview is not an order and must not be treated as Zerodha's tariff.
+        """
+        signal = row.get("strategy_signal") or {}
+        side = str(signal.get("side") or "HOLD").upper()
+        entry = signal.get("entry_price")
+        stop = signal.get("stop_loss")
+        target = signal.get("take_profit")
+        limits = IndiaPilotLimits.from_env(os.environ)
+        timestamp = signal.get("timestamp") or row.get("latest_bar") or as_of.isoformat()
+        try:
+            signal_as_of = datetime.fromisoformat(str(timestamp))
+            if signal_as_of.tzinfo is None or signal_as_of.utcoffset() is None:
+                signal_as_of = as_of
+        except ValueError:
+            signal_as_of = as_of
+        try:
+            entry_value = float(entry)
+            stop_value = float(stop)
+            target_value = float(target)
+            valid_prices = all(math.isfinite(value) and value > 0
+                               for value in (entry_value, stop_value, target_value))
+        except (TypeError, ValueError):
+            valid_prices = False
+            entry_value = stop_value = target_value = 0.0
+        quantity = 0
+        charges = None
+        reward_risk = None
+        if valid_prices and side == "BUY" and row.get("direction") == "BUY":
+            budget = min(limits.max_position_value_inr, limits.max_simultaneous_exposure_inr,
+                         limits.capital_allocation_inr - limits.minimum_capital_reserve_inr)
+            quantity = max(0, int(budget // entry_value))
+            if quantity:
+                entry_cost = estimate_paper_charges(PaperAction.BUY, quantity * entry_value)
+                exit_cost = estimate_paper_charges(PaperAction.SELL, quantity * target_value)
+                charges = round(entry_cost + exit_cost, 2)
+                risk = (entry_value - stop_value) * quantity + charges
+                reward = (target_value - entry_value) * quantity - charges
+                if risk > 0:
+                    reward_risk = round(reward / risk, 3)
+        if side == "SELL":
+            status = "SHORT_RESEARCH_ONLY_DISABLED_FOR_INDIA_PILOT"
+        elif side == "BUY" and row.get("direction") == "BUY" and quantity > 0:
+            status = "MANUAL_REVIEW_ONLY_NO_ORDER_SUBMITTED"
+        elif side == "HOLD":
+            status = "HOLD_NO_ENTRY"
+        else:
+            status = "STRATEGY_OR_AI_DID_NOT_APPROVE_ENTRY"
+        return {
+            "status": status, "execution": "NOT_SUBMITTED",
+            "direction": row.get("direction", "AVOID"),
+            "strategy_decision": side, "entry_trigger_price": entry_value if valid_prices else None,
+            "stop_loss": stop_value if valid_prices else None,
+            "profit_target": target_value if valid_prices else None,
+            "suggested_quantity": quantity,
+            "position_notional_inr": round(quantity * entry_value, 2) if quantity else 0.0,
+            "estimated_round_trip_charges_inr": charges,
+            "charge_estimate_basis": "paper schedule; verify current Zerodha charges",
+            "risk_reward_after_estimated_charges": reward_risk,
+            "signal_as_of": signal_as_of.isoformat(),
+            "signal_expires_at": (signal_as_of + timedelta(minutes=5)).isoformat(),
+            "data_source": row.get("data_source", "UNKNOWN"),
+            "quote_timestamp": None,
+            "latest_bar_timestamp": row.get("latest_bar"),
+            "reason": row.get("reason", ""),
+            "research_only": True,
+        }
 
     def _evaluate_batch(
         self, result: dict[str, Any], timestamp: datetime, strategy_name: str,
@@ -332,6 +410,7 @@ class PersonalResearchService:
                 "ai_status": "CONFIGURATION_MISSING" if self.assessment is None else "NOT_ASSESSED",
                 "as_of": timestamp.isoformat(), "data_quality": "UNKNOWN",
                 "execution": "NOT_SUBMITTED", "risk_flags": [],
+                "data_source": self.data.name,
                 "reason": "NO_SIGNAL", "evidence": None, "market_regime": None,
             }
 
@@ -424,6 +503,19 @@ class PersonalResearchService:
                 row.update(
                     strategy_signal=plain(signal), data_quality="PASS",
                     reason="; ".join(signal.reasons), latest_bar=bars.index[-1].isoformat())
+                if isinstance(row.get("evidence"), dict):
+                    row["evidence"].setdefault("evidence", []).append({
+                        "evidence_id": f"strategy:{signal.instrument_id}:{signal.timestamp.isoformat()}",
+                        "component": "strategy", "as_of": signal.timestamp.isoformat(),
+                        "observed_at": bars.index[-1].isoformat(),
+                        "source": strategy_name, "quality": "VALID",
+                        "payload": {
+                            "side": signal.side.value, "entry_price": signal.entry_price,
+                            "stop_loss": signal.stop_loss, "take_profit": signal.take_profit,
+                            "reasons": list(signal.reasons),
+                        },
+                        "provenance": {"strategy_version": row["strategy_version"]},
+                    })
                 regime = MarketRegimeEvaluator(RegimeConfig(
                     interval=interval, max_bar_age=step * 2)).evaluate(
                         instrument, bars, as_of=timestamp)

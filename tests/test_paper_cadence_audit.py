@@ -97,7 +97,7 @@ class PaperCadenceAuditTests(unittest.TestCase):
         quote_calls = quotes.call_count
         bar_calls = bars.call_count
         self.assertEqual(quote_calls, 3)
-        self.assertEqual(bar_calls, 3)
+        self.assertEqual(bar_calls, 4)
         print(
             f"offline E2E cycle data-adapter calls: quote={quote_calls}, bars={bar_calls}; "
             "mock fixture calls only (not HTTP attempts or provider credits)"

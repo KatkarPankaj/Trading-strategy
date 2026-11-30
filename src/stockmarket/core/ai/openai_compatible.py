@@ -53,6 +53,7 @@ class OpenAICompatibleProvider:
             raise ValueError("AI context window tokens must be from 1 to 1048576")
 
         self.name = "openai_compatible"
+        self._openai = parsed.hostname == "api.openai.com"
         self._endpoint = base_url.rstrip("/") + "/chat/completions"
         self._model = model.strip()
         self._api_key = api_key
@@ -61,7 +62,7 @@ class OpenAICompatibleProvider:
         self._context_window_tokens = context_window_tokens
         if self._max_output_tokens >= context_window_tokens:
             raise ValueError("AI output budget must be smaller than the context window")
-        self._structured_outputs = parsed.hostname == "api.openai.com"
+        self._structured_outputs = self._openai
         self._local = parsed.hostname in _LOCAL_HOSTS
         self._models_endpoint = base_url.rstrip("/") + "/models"
         self._health_lock = threading.Lock()
@@ -131,7 +132,7 @@ class OpenAICompatibleProvider:
         return len(body), self._max_output_tokens
 
     def _body(self, system: str, user: str, response_format: dict[str, Any]) -> bytes:
-        return json.dumps({
+        payload = {
             "model": self._model,
             "messages": [
                 {"role": "system", "content": system},
@@ -139,8 +140,16 @@ class OpenAICompatibleProvider:
             ],
             "temperature": 0,
             "response_format": response_format,
-            "max_tokens": self._max_output_tokens,
-        }).encode("utf-8")
+        }
+        if self._openai:
+            # Current OpenAI chat models use max_completion_tokens; GPT-6 Luna
+            # supports a no-reasoning mode for this bounded structured scoring task.
+            payload["max_completion_tokens"] = self._max_output_tokens
+            if self._model == "gpt-6-luna":
+                payload["reasoning_effort"] = "none"
+        else:
+            payload["max_tokens"] = self._max_output_tokens
+        return json.dumps(payload).encode("utf-8")
 
     def _check_request_budget(self, body: bytes) -> None:
         # Serialized UTF-8 bytes conservatively bound input tokens, including both schemas

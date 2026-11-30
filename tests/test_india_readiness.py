@@ -77,7 +77,11 @@ class IndiaCalendarSafetyTests(TestCase):
         self.assertFalse(calendar.is_covered(date(2027, 1, 4)))
         self.assertEqual(calendar.special_sessions, {})
         self.assertFalse(calendar.is_trading_day(date(2026, 11, 8)))
-        self.assertFalse(india.exchange_calendars["XNSE"].is_covered(date(2026, 10, 30)))
+        nse_calendar = india.exchange_calendars["XNSE"]
+        self.assertTrue(nse_calendar.is_covered(date(2026, 10, 30)))
+        self.assertTrue(nse_calendar.is_trading_day(date(2026, 11, 8)))
+        self.assertFalse(india.exchange_calendars["XBOM"].is_covered(date(2026, 10, 30)))
+        self.assertEqual(nse_calendar.close_time_on(date(2026, 11, 8)), time(15, 40))
 
     def test_reviewed_fixture_regular_holiday_weekend_and_special_intervals(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -245,7 +249,7 @@ class IndiaReadinessTests(TestCase):
         self.assertTrue(row["checks"]["observation_enabled"])
         self.assertTrue(row["checks"]["funding_currency_validated"])
         self.assertTrue(row["checks"]["paper_recovery_complete"])
-        self.assertFalse(row["checks"]["calendar_verified"])
+        self.assertTrue(row["checks"]["calendar_verified"])
         self.assertFalse(row["checks"]["instrument_mapping_verified"])
         self.assertFalse(row["checks"]["provider_validated"])
         self.assertFalse(row["execution_eligible"])
@@ -377,7 +381,8 @@ class IndiaBootstrapTests(TestCase):
         ticket = OrderTicket(self.india.instrument_id, OrderSide.BUY, 1, OrderType.MARKET, "fixture")
         result = ctx.paper.submit(ticket)
         self.assertEqual(result.risk.status, RiskDecisionStatus.REJECTED)
-        self.assertIn("INDIA_CALENDAR", result.risk.reason)
+        self.assertTrue(any(blocker in result.risk.reason for blocker in (
+            "INDIA_CALENDAR", "INDIA_MAPPING_NOT_INDEPENDENTLY_VERIFIED")))
         self.assertEqual(result.order.status, OrderStatus.REJECTED)
         ctx.paper.quotes.assert_not_called()
         self.assertEqual(self.db.query("SELECT COUNT(*) AS n FROM fills")[0]["n"], 0)
@@ -481,7 +486,8 @@ class WorkerOwnershipTests(TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "paper.db")
             code = (
-                "import sys; from stockmarket.core.paper_worker import PaperWorkerLease; "
+                "import os,sys; sys.path.insert(0, os.path.join(os.getcwd(), 'src')); "
+                "from stockmarket.core.paper_worker import PaperWorkerLease; "
                 "lease=PaperWorkerLease(sys.argv[1]); print('OWNED',flush=True); sys.stdin.readline()"
             )
             process = subprocess.Popen([sys.executable, "-c", code, path],

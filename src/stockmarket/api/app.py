@@ -63,6 +63,8 @@ from ..core.strategy_comparison import StrategyComparisonService
 from ..core.prospective_evidence import ProspectiveEvidenceService
 from ..core.outcome_feedback import OutcomeFeedbackService
 from ..core.data.provider import DataProviderError
+from ..core.india_live import IndiaExecutionSettings
+from ..core.india_live_ledger import IndiaLiveLedgerError
 from ..core.settings import AppSettings
 from ..core.strategy_pipeline import StrategyResearchPipeline
 from ..core.trading_service import (
@@ -86,6 +88,7 @@ from .schemas import (
     OpportunityRunBody,
     OrderBody,
     ProposalSubmitBody,
+    IndiaLiveApprovalDecisionBody,
     ResearchRunBody,
     ResumeBody,
     PaperLoopControlBody,
@@ -135,6 +138,10 @@ class ApiContext:
     prospective: ProspectiveEvidenceService | None = None
     market_watch: MarketWatch | None = None
     india_readiness: Any = None
+    india_execution_settings: IndiaExecutionSettings | None = None
+    india_live_ledger: Any = None
+    india_live_executor: Any = None
+    india_live_monitor: Any = None
     worker_lease: Any = None
     auto_monitor_interval: float | None = None
 
@@ -159,6 +166,14 @@ def create_app(ctx: ApiContext) -> FastAPI:
     def shutdown_paper_services() -> None:
         if ctx.paper_loop is not None:
             ctx.paper_loop.stop()
+        if ctx.india_live_monitor is not None:
+            stopped = ctx.india_live_monitor.stop()
+            if not stopped:
+                raise RuntimeError("India monitor did not stop; live ledger remains open")
+        if ctx.india_live_executor is not None:
+            disconnect = getattr(ctx.india_live_executor.broker, "disconnect", None)
+            if callable(disconnect):
+                disconnect()
         if ctx.monitor is not None:
             ctx.monitor.stop()
         if ctx.market_data is not None:
@@ -167,6 +182,8 @@ def create_app(ctx: ApiContext) -> FastAPI:
             ctx.market_watch.close()
         if ctx.worker_lease is not None:
             ctx.worker_lease.close()
+        if ctx.india_live_ledger is not None:
+            ctx.india_live_ledger.db.close()
 
     app.router.add_event_handler("shutdown", shutdown_paper_services)
     if ctx.auto_monitor_interval is not None:
@@ -175,6 +192,18 @@ def create_app(ctx: ApiContext) -> FastAPI:
         if ctx.mode != TradingMode.PAPER.value or ctx.live is not None:
             raise RuntimeError("the paper loop may only run with PAPER execution")
         app.router.add_event_handler("startup", ctx.paper_loop.start)
+    if ctx.india_live_monitor is not None:
+        def connect_india_live_services() -> None:
+            broker = ctx.india_live_executor.broker
+            connect = getattr(broker, "connect", None)
+            if callable(connect) and not getattr(broker, "is_connected", False):
+                connect()
+            start_streaming = getattr(broker, "start_streaming", None)
+            if callable(start_streaming) and not start_streaming(timeout=15.0):
+                raise RuntimeError("KITE_STREAM_STARTUP_FAILED; India entries remain blocked")
+
+        app.router.add_event_handler("startup", connect_india_live_services)
+        app.router.add_event_handler("startup", ctx.india_live_monitor.start)
 
     @app.middleware("http")
     async def show_mode(request: Request, call_next):  # the trading mode is never hidden
@@ -279,7 +308,8 @@ def create_app(ctx: ApiContext) -> FastAPI:
         if ctx.markets is not None:
             for market in ctx.settings.markets:
                 mic = None
-                if worker and worker.get("execution_market") == market and worker.get("india"):
+                if (market == "IN" and worker
+                        and worker.get("execution_market") == market and worker.get("india")):
                     mic = worker["india"][0]["instrument_id"].split(":", 1)[0]
                 sessions[market] = ctx.markets.get(market).phase(at, mic).value
         report["paper_worker"] = worker
@@ -1379,6 +1409,16 @@ def create_app(ctx: ApiContext) -> FastAPI:
         return _plain({"chain_intact": not problems, "problems": problems,
                        "entries": list(reversed(entries[-limit:]))})
 
+    @app.get("/system/events", dependencies=[Depends(auth)])
+    def system_events(limit: int = Query(default=100, ge=1, le=1000)) -> dict[str, Any]:
+        rows = ctx.store.system_events.recent(limit)
+        for row in rows:
+            try:
+                row["payload"] = json.loads(row.get("payload") or "{}")
+            except (TypeError, ValueError):
+                row["payload"] = {"status": "INVALID_EVENT_PAYLOAD"}
+        return _plain({"events": rows})
+
     @app.get("/recovery", dependencies=[Depends(auth)])
     def recovery_status() -> dict[str, Any]:
         return {"trading_mode": ctx.mode, "halted": bool(ctx.gate and ctx.gate.halted),
@@ -1446,6 +1486,284 @@ def create_app(ctx: ApiContext) -> FastAPI:
         report = ctx.readiness.run()
         return _plain({"trading_mode": ctx.mode, "ready": report.ready, "checked_at": report.checked_at,
                        "checks": report.checks})
+
+    @app.get("/india/live/readiness", dependencies=[Depends(auth)])
+    def india_live_readiness() -> dict[str, Any]:
+        config = ctx.india_execution_settings or IndiaExecutionSettings()
+        ledger = ctx.india_live_ledger
+        controls = ledger.control() if ledger is not None else None
+        reconciliation = ledger.reconciliation() if ledger is not None else None
+        executor = ctx.india_live_executor
+        blockers = list(config.readiness_blockers())
+        if executor is None:
+            blockers.append("no India execution adapter is injected; production/sandbox adapter factory is not configured")
+        monitor = ctx.india_live_monitor.status() if ctx.india_live_monitor is not None else None
+        monitor_health = ledger.monitor_health() if ledger is not None else None
+        if monitor is None:
+            blockers.append("independent India position/protective-order monitor is not configured")
+        elif not monitor_health or monitor_health.get("status") != "HEALTHY":
+            blockers.append("India protective monitoring has no recent healthy cycle")
+        if ctx.trade_proposals is None or executor is None:
+            blockers.append("candidate-to-strategy-to-manual-approval pipeline is not configured")
+        blockers.extend([
+            "broker completed-order/fill/charge reconciliation is not yet complete; unresolved or pending charges must be operator reviewed",
+            "stop-limit trigger/gap failures fail closed and require operator intervention",
+            "current Kite market-data entitlement and exchange calendar/session factory need operator verification",
+        ])
+        if config.eod_exit_minutes and ctx.markets is None:
+            blockers.append("EOD exit policy is configured without a reviewed exchange calendar")
+        if not config.data_retention_permission_confirmed:
+            blockers.append("Kite data retention permission is unconfirmed")
+        if not config.external_ai_data_permission_confirmed:
+            blockers.append("permission for external AI to receive Kite-derived data is unconfirmed")
+        if ledger is None:
+            blockers.append("separate India live database is not configured for this mode")
+        if reconciliation is None or reconciliation.get("status") != "MATCHED":
+            blockers.append("a successful broker-to-ledger reconciliation is required")
+        return {
+            "market": "IN", "mode": config.mode.value,
+            "live_trading_enabled": config.live_trading_enabled,
+            "live_auto_enabled": config.live_auto_enabled,
+            "entries_paused": controls["entries_paused"] if controls else config.entries_paused,
+            "automated_enabled": controls["automated_enabled"] if controls else False,
+            "ready": False, "broker_adapter_wired": executor is not None,
+            "broker_adapter_implemented": True,
+            "execution_environment": executor.execution_environment if executor is not None else None,
+            "approval_decision_routes_wired": ledger is not None,
+            "approval_generation_wired": bool(executor is not None and ctx.trade_proposals is not None),
+            "positions_reconciled": bool(reconciliation and reconciliation.get("status") == "MATCHED"),
+            "reconciliation": reconciliation,
+            "exit_policies": {
+                "max_holding_minutes": config.max_holding_minutes,
+                "eod_exit_minutes_before_reviewed_close": config.eod_exit_minutes,
+            },
+            "monitor": monitor,
+            "blockers": blockers,
+            "pilot_limits": {
+                "capital_allocation_inr": config.pilot_limits.capital_allocation_inr,
+                "max_position_value_inr": config.pilot_limits.max_position_value_inr,
+                "max_concurrent_positions": config.pilot_limits.max_concurrent_positions,
+                "max_trades_per_day": config.pilot_limits.max_trades_per_day,
+                "daily_loss_limit_inr": config.pilot_limits.daily_loss_limit_inr,
+                "max_simultaneous_exposure_inr": config.pilot_limits.max_simultaneous_exposure_inr,
+                "minimum_capital_reserve_inr": config.pilot_limits.minimum_capital_reserve_inr,
+                "cumulative_pilot_loss_limit_inr": config.pilot_limits.cumulative_loss_limit_inr,
+                "leverage": config.pilot_limits.allow_leverage,
+                "derivatives": config.pilot_limits.allow_derivatives,
+                "short_selling": config.pilot_limits.allow_short_selling,
+            },
+        }
+
+    @app.get("/india/live/approvals", dependencies=[Depends(auth)])
+    def india_live_approvals(status: str | None = Query(default=None),
+                             limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
+        if ctx.india_live_ledger is None:
+            return {"configured": False, "approvals": []}
+        try:
+            rows = ctx.india_live_ledger.approvals(status=status, limit=limit)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"configured": True, "approvals": rows}
+
+    @app.post("/india/live/approvals/from-research/{run_id}/{candidate_id}",
+              dependencies=[Depends(auth)])
+    def queue_india_live_approval(run_id: str, candidate_id: str,
+                                  body: TradeProposalRiskBody) -> dict[str, Any]:
+        """Reuse persisted AI research, deterministic strategy and risk before live pilot limits."""
+        if ctx.india_execution_settings is None \
+                or ctx.india_execution_settings.mode.value != "LIVE_MANUAL":
+            raise HTTPException(403, "India approval queue is available only in LIVE_MANUAL mode")
+        if ctx.india_live_executor is None or ctx.india_live_ledger is None:
+            raise HTTPException(503, "India manual execution dependencies are not injected")
+        if ctx.trade_proposals is None:
+            raise HTTPException(503, "existing strategy and risk pipeline is not configured")
+        try:
+            evaluation = ctx.trade_proposals.evaluate(
+                run_id, candidate_id, evaluation_as_of=body.evaluation_as_of)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        proposal = evaluation.get("trade_proposal")
+        if evaluation.get("status") != "RISK_APPROVED" or not isinstance(proposal, Mapping):
+            return {"evaluation": _plain(evaluation), "approval": None,
+                    "status": evaluation.get("status", "REJECTED"),
+                    "reason": evaluation.get("rejection_reason") or evaluation.get("reason")}
+        try:
+            approval = ctx.india_live_executor.queue_approved_strategy_proposal(
+                run_id=run_id, candidate_id=candidate_id, proposal=proposal)
+        except Exception as exc:
+            return {"evaluation": _plain(evaluation), "approval": None,
+                    "status": "LIVE_PILOT_REJECTED", "reason": str(exc)[:300]}
+        return {"evaluation": _plain(evaluation), "approval": approval,
+                "status": "PENDING_MANUAL_APPROVAL", "order_submission": "NOT_SUBMITTED"}
+
+    @app.get("/india/live/execution-history", dependencies=[Depends(auth)])
+    def india_live_execution_history(limit: int = Query(default=200, ge=1, le=1000)) -> dict[str, Any]:
+        if ctx.india_live_ledger is None:
+            return {"configured": False, "orders": [], "fills": [], "summary": None}
+        limits = ctx.india_execution_settings.pilot_limits \
+            if ctx.india_execution_settings is not None else None
+        return {"configured": True,
+                "orders": ctx.india_live_ledger.orders(limit=limit),
+                "fills": ctx.india_live_ledger.fills(limit=min(limit, 1000)),
+                "episodes": ctx.india_live_ledger.episodes(limit=min(limit, 1000)),
+                "exit_orders": ctx.india_live_ledger.exit_orders(),
+                "exit_coordination": ctx.india_live_ledger.exit_coordinations(limit=min(limit, 1000)),
+                "reconciliation": ctx.india_live_ledger.reconciliation(),
+                "monitor_events": ctx.india_live_ledger.monitor_events(limit=min(limit, 1000)),
+                "summary": ctx.india_live_ledger.execution_summary(),
+                "pilot_usage": ctx.india_live_ledger.pilot_usage(),
+                "pilot_limits": ({
+                    "capital_allocation_inr": limits.capital_allocation_inr,
+                    "max_position_value_inr": limits.max_position_value_inr,
+                    "max_concurrent_positions": limits.max_concurrent_positions,
+                    "max_trades_per_day": limits.max_trades_per_day,
+                    "daily_loss_limit_inr": limits.daily_loss_limit_inr,
+                    "max_simultaneous_exposure_inr": limits.max_simultaneous_exposure_inr,
+                    "minimum_capital_reserve_inr": limits.minimum_capital_reserve_inr,
+                    "cumulative_pilot_loss_limit_inr": limits.cumulative_loss_limit_inr,
+                    "leverage": limits.allow_leverage,
+                    "derivatives": limits.allow_derivatives,
+                    "short_selling": limits.allow_short_selling,
+                } if limits is not None else None),
+                "monitor": (ctx.india_live_monitor.status()
+                            if ctx.india_live_monitor is not None else None),
+                "execution_environment": (
+                    ctx.india_live_executor.execution_environment
+                    if ctx.india_live_executor is not None else "LEDGER_ONLY")}
+
+    @app.post("/india/live/approvals/{approval_id}/approve", dependencies=[Depends(auth)])
+    def approve_india_live_entry(approval_id: str,
+                                 body: IndiaLiveApprovalDecisionBody) -> dict[str, Any]:
+        if ctx.india_execution_settings is None \
+                or ctx.india_execution_settings.mode.value != "LIVE_MANUAL":
+            raise HTTPException(403, "manual India approval is available only in LIVE_MANUAL mode")
+        if ctx.india_live_ledger is None:
+            raise HTTPException(503, "separate India live approval ledger is not configured")
+        try:
+            approval = ctx.india_live_ledger.decide_approval(
+                approval_id, approve=True, actor=body.operator, note=body.note)
+        except KeyError as exc:
+            raise HTTPException(404, "approval not found") from exc
+        except IndiaLiveLedgerError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if ctx.india_live_executor is not None:
+            try:
+                execution = ctx.india_live_executor.submit_approved_entry(approval_id)
+            except Exception as exc:
+                raise HTTPException(409, str(exc)[:500]) from exc
+            return {"approval": approval, "order_submission": execution}
+        return {"approval": approval, "order_submission": "NOT_SUBMITTED",
+                "reason": "LIVE_TRADING_ENABLED is false or the live execution path is not wired"}
+
+    @app.post("/india/live/approvals/{approval_id}/reject", dependencies=[Depends(auth)])
+    def reject_india_live_entry(approval_id: str,
+                                body: IndiaLiveApprovalDecisionBody) -> dict[str, Any]:
+        if ctx.india_execution_settings is None \
+                or ctx.india_execution_settings.mode.value != "LIVE_MANUAL":
+            raise HTTPException(403, "manual India approval is available only in LIVE_MANUAL mode")
+        if ctx.india_live_ledger is None:
+            raise HTTPException(503, "separate India live approval ledger is not configured")
+        try:
+            approval = ctx.india_live_ledger.decide_approval(
+                approval_id, approve=False, actor=body.operator, note=body.note)
+        except KeyError as exc:
+            raise HTTPException(404, "approval not found") from exc
+        except IndiaLiveLedgerError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"approval": approval, "order_submission": "NOT_SUBMITTED"}
+
+    @app.post("/india/live/orders/reconcile-unknown", dependencies=[Depends(auth)])
+    def reconcile_india_live_unknown_orders() -> dict[str, Any]:
+        if ctx.india_live_executor is None:
+            raise HTTPException(503, "India execution service is not injected")
+        try:
+            return ctx.india_live_executor.reconcile_unknown_submissions()
+        except Exception as exc:
+            raise HTTPException(409, str(exc)[:300]) from exc
+
+    @app.post("/india/live/orders/{client_order_id}/refresh", dependencies=[Depends(auth)])
+    def refresh_india_live_order(client_order_id: str) -> dict[str, Any]:
+        if ctx.india_live_executor is None:
+            raise HTTPException(503, "India execution service is not injected")
+        try:
+            return ctx.india_live_executor.refresh_order(client_order_id)
+        except KeyError as exc:
+            raise HTTPException(404, "India live order not found") from exc
+        except Exception as exc:
+            raise HTTPException(409, str(exc)[:300]) from exc
+
+    @app.post("/india/live/exits/refresh", dependencies=[Depends(auth)])
+    def refresh_india_live_exits() -> dict[str, Any]:
+        if ctx.india_live_executor is None:
+            raise HTTPException(503, "India execution service is not injected")
+        try:
+            return ctx.india_live_executor.refresh_protective_exits()
+        except Exception as exc:
+            raise HTTPException(409, str(exc)[:300]) from exc
+
+    @app.post("/india/live/monitor/run-once", dependencies=[Depends(auth)])
+    def india_live_monitor_once() -> dict[str, Any]:
+        if ctx.india_live_monitor is None:
+            raise HTTPException(503, "independent India monitor is not configured")
+        try:
+            return ctx.india_live_monitor.run_once()
+        except Exception as exc:
+            raise HTTPException(409, str(exc)[:300]) from exc
+
+    @app.post("/india/live/reconciliation/run", dependencies=[Depends(auth)])
+    def reconcile_india_live_account() -> dict[str, Any]:
+        if ctx.india_live_executor is None:
+            raise HTTPException(503, "India execution service is not injected")
+        try:
+            return ctx.india_live_executor.reconcile_account_state()
+        except Exception as exc:
+            raise HTTPException(409, str(exc)[:300]) from exc
+
+    @app.post("/india/live/control/pause", dependencies=[Depends(auth)])
+    def pause_india_live_entries(body: IndiaLiveApprovalDecisionBody) -> dict[str, Any]:
+        if ctx.india_live_ledger is None:
+            raise HTTPException(503, "separate India live control ledger is not configured")
+        return ctx.india_live_ledger.pause_entries(actor=body.operator, note=body.note)
+
+    @app.post("/india/live/control/automation/disable", dependencies=[Depends(auth)])
+    def disable_india_automation(body: IndiaLiveApprovalDecisionBody) -> dict[str, Any]:
+        if ctx.india_live_ledger is None:
+            raise HTTPException(503, "separate India live control ledger is not configured")
+        return ctx.india_live_ledger.disable_automation(actor=body.operator, note=body.note)
+
+    @app.post("/india/live/control/cancel-pending-entries", dependencies=[Depends(auth)])
+    def cancel_india_live_pending_entries() -> dict[str, Any]:
+        if ctx.india_live_executor is None:
+            raise HTTPException(503, "India execution service is not injected")
+        try:
+            return ctx.india_live_executor.cancel_pending_entry_orders()
+        except Exception as exc:
+            raise HTTPException(409, str(exc)[:300]) from exc
+
+    @app.post("/india/live/control/emergency-exit", dependencies=[Depends(auth)])
+    def emergency_india_live_exit(body: IndiaLiveApprovalDecisionBody) -> dict[str, Any]:
+        if ctx.india_live_ledger is None or ctx.india_live_executor is None:
+            raise HTTPException(503, "India live execution dependencies are not injected")
+        try:
+            ctx.india_live_ledger.pause_entries(actor=body.operator,
+                note=body.note or "emergency exit requested")
+            cancellations = ctx.india_live_executor.cancel_pending_entry_orders()
+            exits = []
+            for episode in ctx.india_live_ledger.episodes(status="OPEN"):
+                try:
+                    exits.append(ctx.india_live_executor.coordinate_exit(
+                        episode["episode_id"], reason="EMERGENCY"))
+                except Exception as exc:
+                    exits.append({"episode_id": episode["episode_id"],
+                                  "status": "ESCALATED", "blocker": str(exc)[:300]})
+            return {"entries_paused": True, "entry_cancellations": cancellations,
+                    "managed_position_exits": exits,
+                    "unresolved_exposure": [item for item in exits
+                        if item.get("status") != "ACTIVE"]}
+        except Exception as exc:
+            raise HTTPException(409, str(exc)[:300]) from exc
 
     @app.post("/live/orders", dependencies=[Depends(auth)])
     def live_order(body: OrderBody, service: TradingService = Depends(live_guard)) -> dict[str, Any]:

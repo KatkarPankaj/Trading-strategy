@@ -318,8 +318,24 @@ class SignalGenerationService:
                 evaluation_as_of=evaluation_as_of,
                 started=started,
             )
-        opportunity_entry_ready = evaluation_as_of - opportunity_as_of <= self.settings.max_opportunity_age
         session_scope = request.get("session_shortlist") or {}
+        # A session shortlist can be several hours old by the time the strategy
+        # evaluates it. Its age is acceptable only as selection metadata for a
+        # shortlisted name on the same exchange-local date. Fresh OHLCV checks
+        # below still govern whether this signal can be actionable.
+        session_watchlist_member = False
+        watchlist_instrument = self.instruments.get(instrument_id)
+        if watchlist_instrument is not None \
+                and session_scope.get("market") == watchlist_instrument.market:
+            market = self.markets.get(watchlist_instrument.market)
+            local_day = evaluation_as_of.astimezone(ZoneInfo(market.timezone)).date().isoformat()
+            session_watchlist_member = (
+                session_scope.get("session") == local_day
+                and any(item.get("instrument_id") == instrument_id
+                        for item in (run_payload.get("shortlist") or {}).get("candidates", [])))
+        opportunity_entry_ready = (
+            evaluation_as_of - opportunity_as_of <= self.settings.max_opportunity_age
+            or session_watchlist_member)
         if research_only and (
                 not session_scope or not any(
                     item.get("instrument_id") == instrument_id

@@ -126,7 +126,8 @@ class KiteInstrumentMasterCache:
             raise KiteInstrumentMasterError("KITE_INSTRUMENT_MAPPING_AMBIGUOUS")
         return matches[0]
 
-    def _parse(self, raw_csv: bytes) -> tuple[KiteInstrumentRecord, ...]:
+    @staticmethod
+    def _parse(raw_csv: bytes) -> tuple[KiteInstrumentRecord, ...]:
         try:
             text = raw_csv.decode("utf-8-sig")
             reader = csv.DictReader(io.StringIO(text, newline=""))

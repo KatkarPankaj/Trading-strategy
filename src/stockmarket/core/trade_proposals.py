@@ -607,12 +607,22 @@ class TradeProposalService:
         if bar_interval >= timedelta(days=1):
             bar_interval = timedelta(0)  # only intraday bars complete within a session
         data_observed_at = min(data_timestamp + bar_interval, evaluated_at)
+        session_scope = request.get("session_shortlist") or {}
+        session_watchlist_member = False
+        if session_scope.get("market") == instrument.market:
+            session_day = evaluated_at.astimezone(ZoneInfo(
+                self.markets.get(instrument.market).timezone)).date().isoformat()
+            session_watchlist_member = (
+                session_scope.get("session") == session_day
+                and any(item.get("instrument_id") == instrument.instrument_id
+                        for item in (run_payload.get("shortlist") or {}).get("candidates", [])))
         if (evaluated_at - data_observed_at > min(
                 self.settings.max_market_data_age,
                 self.risk_engine.limits.max_market_data_age
                 if self.risk_engine.limits is not None
                 else self.settings.max_market_data_age)
-                or evaluated_at - opportunity_as_of > self.settings.max_opportunity_age):
+                or (evaluated_at - opportunity_as_of > self.settings.max_opportunity_age
+                    and not session_watchlist_member)):
             return None, "STALE_SIGNAL: signal market data or its opportunity snapshot is too old."
         if provenance.get("data_quality") != "VALID":
             return None, "INVALID_SIGNAL_DATA: signal generation did not record valid market data."
