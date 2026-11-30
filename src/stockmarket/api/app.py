@@ -1534,6 +1534,8 @@ def create_app(ctx: ApiContext) -> FastAPI:
                 blockers.append("Kite stream has no fresh market-data evidence")
             if executor.entry_charge_estimator is None:
                 blockers.append("India live entry charge estimator is not configured")
+            if executor.use_settlement_charges and not executor.settlement_tariff_confirmed:
+                blockers.append("Zerodha resident-retail tariff is unconfirmed")
             for check, description in (
                 (executor.check_monitor_readiness, "protective monitoring"),
                 (executor.check_reconciliation_readiness, "broker reconciliation"),
@@ -1703,20 +1705,19 @@ def create_app(ctx: ApiContext) -> FastAPI:
 
     @app.get("/india/live/execution-history", dependencies=[Depends(auth)])
     def india_live_execution_history(limit: int = Query(default=200, ge=1, le=1000)) -> dict[str, Any]:
-        if ctx.india_live_ledger is None:
+        ledger = ctx.india_live_ledger
+        if ledger is None:
             return {"configured": False, "orders": [], "fills": [], "summary": None}
         limits = ctx.india_execution_settings.pilot_limits \
             if ctx.india_execution_settings is not None else None
-        return {"configured": True,
-                "orders": ctx.india_live_ledger.orders(limit=limit),
-                "fills": ctx.india_live_ledger.fills(limit=min(limit, 1000)),
-                "episodes": ctx.india_live_ledger.episodes(limit=min(limit, 1000)),
-                "exit_orders": ctx.india_live_ledger.exit_orders(),
-                "exit_coordination": ctx.india_live_ledger.exit_coordinations(limit=min(limit, 1000)),
-                "reconciliation": ctx.india_live_ledger.reconciliation(),
-                "monitor_events": ctx.india_live_ledger.monitor_events(limit=min(limit, 1000)),
-                "summary": ctx.india_live_ledger.execution_summary(),
-                "pilot_usage": ctx.india_live_ledger.pilot_usage(),
+        with ledger.db.transaction():
+            history = {"orders": ledger.orders(limit=limit), "fills": ledger.fills(limit=limit),
+                       "episodes": ledger.episodes(limit=limit), "exit_orders": ledger.exit_orders(),
+                       "exit_coordination": ledger.exit_coordinations(limit=limit),
+                       "reconciliation": ledger.reconciliation(),
+                       "monitor_events": ledger.monitor_events(limit=limit),
+                       "summary": ledger.execution_summary(), "pilot_usage": ledger.pilot_usage()}
+        return {"configured": True, **history,
                 "pilot_limits": ({
                     "capital_allocation_inr": limits.capital_allocation_inr,
                     "max_position_value_inr": limits.max_position_value_inr,
@@ -1864,7 +1865,7 @@ def create_app(ctx: ApiContext) -> FastAPI:
             return {"entries_paused": True, "entry_cancellations": cancellations,
                     "managed_position_exits": exits,
                     "unresolved_exposure": [item for item in exits
-                        if item.get("status") != "ACTIVE"]}
+                        if item.get("status") != "COMPLETED"]}
         except Exception as exc:
             raise HTTPException(409, str(exc)[:300]) from exc
 

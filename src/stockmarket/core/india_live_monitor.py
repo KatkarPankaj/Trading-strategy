@@ -24,6 +24,7 @@ class IndiaLiveMonitor:
                  reconciliation_interval_seconds: float = 60,
                  active_position_retry_seconds: float = 5,
                  max_backoff_seconds: float = 900,
+                 machine_wide_lease: bool = False,
                  clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> None:
         for name, value, maximum in (("interval_seconds", interval_seconds, 60),
                                      ("entry_interval_seconds", entry_interval_seconds, 3600),
@@ -42,6 +43,7 @@ class IndiaLiveMonitor:
         self.active_position_retry_seconds = float(active_position_retry_seconds)
         self.max_backoff_seconds = float(max_backoff_seconds)
         self.clock = clock
+        self.machine_wide_lease = machine_wide_lease
         self._stop = threading.Event()
         self._flight = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -58,7 +60,7 @@ class IndiaLiveMonitor:
         path = getattr(self.executor.ledger.db, "path", None)
         if not isinstance(path, str) or path == ":memory:":
             raise RuntimeError("INDIA_MONITOR_REQUIRES_DEDICATED_FILE_DATABASE")
-        self._lease = PaperWorkerLease(path)
+        self._lease = PaperWorkerLease(path, machine_wide=self.machine_wide_lease)
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="india-live-position-monitor",
                                         daemon=True)

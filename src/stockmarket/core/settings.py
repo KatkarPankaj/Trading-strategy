@@ -34,6 +34,35 @@ _STRICT_ENVS = frozenset({Environment.STAGING, Environment.PRODUCTION})
 _LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 
+def india_local_production_paths(env: Mapping[str, str], primary_url: str) -> tuple[Path, Path]:
+    """Validate the explicit single-machine India production storage boundary."""
+    required = {"APP_ENV": "production", "MARKETS": "in", "BASE_CURRENCY": "inr",
+                "INDIA_EXECUTION_MODE": "live_manual", "TRADING_MODE": "paper"}
+    if any(env.get(key, "").strip().lower() != value for key, value in required.items()) or any(
+            env.get(key, "false").strip().lower() != "false"
+            for key in ("LIVE_AUTO_ENABLED", "ENABLE_LIVE_TRADING", "PAPER_AUTO_LOOP", "PERSONAL_RESEARCH")):
+        raise ValueError("local production storage requires dedicated India LIVE_MANUAL mode")
+    paths = []
+    for url in (primary_url, env.get("INDIA_LIVE_DATABASE_URL", "")):
+        raw = url.removeprefix("sqlite:///")
+        path = Path(raw)
+        if (raw == url or not path.is_absolute() or raw.startswith(("//", "\\\\"))
+                or "?" in raw or "#" in raw or not path.parent.is_dir()):
+            raise ValueError("India local production requires two absolute local SQLite file paths")
+        path = path.resolve()
+        if os.name == "nt":
+            from ctypes import windll
+
+            if windll.kernel32.GetDriveTypeW(str(path.anchor)) != 3:  # DRIVE_FIXED
+                raise ValueError("India production SQLite must reside on a fixed local drive")
+        if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
+            raise ValueError("India production SQLite requires a regular, unaliased database file")
+        paths.append(path)
+    if paths[0] == paths[1]:
+        raise ValueError("India production research and execution databases must be distinct")
+    return paths[0], paths[1]
+
+
 class ConfigurationError(Exception):
     """Carries every problem found, so one run reports all of them."""
 
@@ -192,11 +221,20 @@ def load_settings(
             r.errors.append(str(exc))
     database_url = r.text(
         "DATABASE_URL", None if strict else default_db, required=strict)
+    local_profile = (r.text("INDIA_LOCAL_PRODUCTION", "false") or "").lower()
+    if local_profile not in {"true", "false"}:
+        r.errors.append("INDIA_LOCAL_PRODUCTION must be true or false")
+    local_india = local_profile == "true"
+    if local_india and database_url:
+        try:
+            india_local_production_paths(values, database_url)
+        except (ValueError, OSError) as exc:
+            r.errors.append(str(exc))
     if database_url:
         scheme = urlparse(database_url).scheme
         if scheme not in ("sqlite", "postgresql", "postgres"):
             r.errors.append(f"DATABASE_URL has unsupported scheme {scheme!r}")
-        elif strict and scheme == "sqlite":
+        elif strict and scheme == "sqlite" and not local_india:
             r.errors.append(
                 f"DATABASE_URL must be PostgreSQL when APP_ENV={environment.value}")
 

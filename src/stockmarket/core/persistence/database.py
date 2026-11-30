@@ -54,11 +54,21 @@ class SQLiteDatabase(Database):
     def path(self) -> str:
         return self._path
 
-    def claim_paper_worker(self) -> PaperWorkerLease:
+    def claim_paper_worker(self, *, machine_wide: bool = False) -> PaperWorkerLease:
         with self._access("paper worker ownership"):
-            lease = PaperWorkerLease(self._path)
+            lease = PaperWorkerLease(self._path, machine_wide=machine_wide)
             self._paper_worker_lease = lease
             return lease
+
+    def require_durable_worker_storage(self) -> None:
+        """Require the local production durability settings on this connection."""
+        if self._path == ":memory:":
+            raise DatabaseError("durable worker storage requires a file")
+        self.execute("PRAGMA synchronous = FULL")
+        if (self.query("PRAGMA journal_mode")[0]["journal_mode"] != "wal"
+                or self.query("PRAGMA synchronous")[0]["synchronous"] < 2
+                or self.query("PRAGMA foreign_keys")[0]["foreign_keys"] != 1):
+            raise DatabaseError("durable worker storage requires WAL, FULL sync and foreign keys")
 
     def __init__(self, path: str = ":memory:", *, lock_timeout: float = 1.0,
                  busy_timeout: float = 1.0, statement_timeout: float = 1.0) -> None:

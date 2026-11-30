@@ -14,7 +14,7 @@ _owned_paths_lock = Lock()
 
 
 class PaperWorkerLease:
-    def __init__(self, database_path: str) -> None:
+    def __init__(self, database_path: str, *, machine_wide: bool = False) -> None:
         self._file: BinaryIO | None = None
         self._win_mutex = None
         self._win_kernel32 = None
@@ -34,6 +34,10 @@ class PaperWorkerLease:
                 handle.write(b"0")
                 handle.flush()
             handle.seek(0)
+            if os.name == "nt" and machine_wide:
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
             if os.name == "nt":
                 # A named mutex provides kernel-managed ownership and an explicit
                 # WAIT_ABANDONED recovery path when a Windows worker is terminated.

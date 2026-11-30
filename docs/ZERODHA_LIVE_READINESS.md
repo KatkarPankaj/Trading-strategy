@@ -5,12 +5,97 @@
 paused. This work uses disposable databases and fake transports. No authenticated
 broker calls, orders, changes to operational balances, or service restarts were
 performed. The working baseline was commit
-`4713a19d99ee4e5ecf389e18bd99c8163d09c062`.
+`4fe8f707ccebfb34650b45e680a5f77f3803775b`.
 
-**Validation.** Focused India tests passed 98 cases in 78.32 seconds.
-The full suite passed 908 tests in 307.39 seconds with zero failures and
-five PostgreSQL integration skips because no disposable DSN was configured.
-The Git diff check passed.
+See [the launch runbook](INDIA_PRODUCTION_LAUNCH.md) for the disabled template,
+separately authorized broker probes, and first supervised round trip.
+
+## 1 December 2026 release decision
+
+| Gate | Result |
+|---|---|
+| Production factory startup | PASS offline using explicit India-only local SQLite, real production settings and fake Kite HTTP/WebSocket. |
+| Database ownership and clean restart | PASS for the single-machine profile. Both files used WAL and FULL sync. A second process could acquire neither lease. The factory reopened both after shutdown. |
+| Protective execution | PASS for the tested isolated branches. Loaded concurrency and broker behavior remain unverified. |
+| Cross-session reconciliation | FAIL for release. Known DAY-entry cancellation is recoverable from terminal broker history. Missing history or overnight exposure pauses entries and requires operator reconciliation. |
+| Loaded factory capacity | FAIL for release. The 375-minute paused factory and separate loaded adapter replay remain the available capacity evidence. |
+| Economics | PASS for offline fee and no-trade validation. The production account tariff and actual contract-note charges require confirmation. |
+| Read-only connectivity | Ready for separate authorization with reviewed credentials and broker permissions. |
+| Sandbox LIMIT | Ready for separate authorization with demo credentials and reviewed sandbox instrument data. |
+| Supervised LIVE_MANUAL | NO-GO. Static release gates remain active. |
+
+The separately selectable first-day overlay caps gross entry at ₹1,000, uses
+one daily entry and one concurrent position, and caps daily loss at ₹100.
+Allocated capital remains ₹20,000 and cumulative loss remains ₹500. Both
+live flags are false and the overlay starts paused. The normal pilot remains
+available with its existing limits. At ₹1,000 the unchanged 0.8% target has
+about ₹8 gross before tick rounding. The delivery-stress DP debit alone is
+₹15.34, so the tested restricted setup correctly fails expected net profit.
+No trade is an acceptable outcome. The production local profile keeps charges
+as estimates until actual broker evidence arrives. It stresses both settlement
+paths for entry risk and charges slippage separately in the profit gate.
+
+Execution history now reads fills, episodes and totals in one database
+transaction. This closes a race observed in the target test where the response
+could show a closed episode while omitting its last fill.
+
+## Earlier release-candidate findings
+
+Prior-session exposure now fails production broker reconciliation even when
+position quantity matches. New protective sells and stop modifications require
+same-session ownership. The next-session factory test verifies a paused ledger,
+preserved unresolved exposure and zero new broker writes after an emergency
+exit request. The absence of proof still requires operator reconciliation.
+Same-session closes and the earlier stop, target and flatten tests retain their
+normal execution path. Static release gates remain active.
+
+The execution-enabled factory exercised three additional protective branches.
+A triggered stop received exactly one price-only modification under a
+fixture-only 50 bps bound and escalated while still unfilled. A partially
+filled target timed out after 60 seconds and regained protection for 38 of the
+original 39 shares. An unfilled closing LIMIT was cancelled once and its full
+39-share protection restored while entries paused. These are isolated branch
+tests. The ten-entry loaded factory session and broker acceptance remain open.
+The emergency endpoint now reports working or escalated exits as unresolved
+and excludes completed exits. Factory tests cover both a confirmed emergency
+close and a prior-session episode held for operator reconciliation.
+
+Official resident retail tariffs distinguish same-session CNC closure from
+delivery, including BTST. The offline calculator models brokerage, STT,
+NSE transaction fees, SEBI, IPFT, GST, stamp duty, and delivery DP charges.
+At ₹5,000 nominal entry and 5 bps of adverse execution per leg, the estimated
+profits below are conditional on reaching the target. They do not measure
+strategy performance. Fees and slippage sit in separate calculations.
+[Official tariff](https://www.zerodha.com/charges) ·
+[Same-session CNC treatment](https://support.zerodha.com/category/trading-and-markets/charts-and-orders/order/articles/what-does-cnc-mis-and-nrml-mean) ·
+[BTST treatment](https://support.zerodha.com/category/trading-and-markets/trading-faqs/general/articles/how-to-do-btst) ·
+[STT rounding](https://support.zerodha.com/category/account-opening/resident-individual/ri-charges/articles/how-is-the-securities-transaction-tax-stt-calculated)
+
+| Target | Gross before slippage | Same-session net | Delivery net |
+|---:|---:|---:|---:|
+| 0.8% | ₹40.00 | ₹29.90 | ₹8.51 |
+| 1.0% | ₹50.00 | ₹39.90 | ₹18.50 |
+| 1.2% | ₹60.00 | ₹49.88 | ₹28.50 |
+| 1.5% | ₹75.00 | ₹64.87 | ₹43.49 |
+| 2.0% | ₹100.00 | ₹89.85 | ₹68.48 |
+
+For approval, evaluate a side-, session- and settlement-aware estimate with a
+delivery stress case and separate slippage model. Confirm the account tariff
+and aggregate actual costs from the contract note and funds statement. The
+active conservative estimator and strategy defaults were preserved. No
+permission-verified chronological Nifty execution dataset was identified for
+this run. Net expectancy, win rate, drawdown, frequency and holding duration
+remain unmeasured. Keep all five targets as replay candidates and leave target
+selection pending. In the replay, use chronological holdouts, point-in-time
+constituents, realistic tick/lot rounding and conservative fill ordering for
+bars that touch the stop and target. Report no-fill and expiry rates as well.
+
+**Previous validation.** Focused India tests passed 103 cases in 139.12 seconds.
+Full regression passed 913 tests in 370.68 seconds with zero failures and
+five PostgreSQL integration skips because no disposable DSN was supplied.
+The production template passed settings validation with a synthetic DSN. This
+check opened no database and did not run API startup. All 11 PowerShell blocks
+passed syntax parsing. The Git diff check passed.
 
 ## Execution-enabled factory acceptance
 
@@ -165,25 +250,28 @@ modifications per order. The application cap and reserve are local controls.
 
 ## Current activation blockers
 
-1. **Code defects and offline acceptance gaps.** Complete DAY-order expiry,
-   prior-session ownership reconciliation, and recovery of unresolved orders
-   when their broker history is unavailable. Verify triggered-stop recovery,
-   target timeout recovery, emergency isolation and unfilled same-day
-   flattening in the factory. The ten-entry, 375-minute execution-enabled run, including
+1. **Code defects and offline acceptance gaps.** Complete prior-session
+   ownership reconciliation and audited operator recovery of ambiguous orders
+   when the broker cannot supply terminal history. Verify emergency isolation and
+   disconnect recovery under concurrent managed positions. The ten-entry,
+   375-minute execution-enabled run, including
    throttling, retry behavior and protective request-rate measurements, remains
-   pending. Confirm that the reviewed production strategy and charge policy
-   can pass pilot economics without changing the risk limits.
-2. **External prerequisites requiring operator action.** Provide independently
+   pending. Confirm that the account tariff matches before use. The program
+   must continue to reject trades with nonpositive expected net profit.
+2. **Missing operator configuration.** Provide independently
    reviewed sector classification alongside the Nifty and Kite mapping,
    security cutoffs, charge records and prior-session ownership evidence.
-   Register the app, redirect and fixed egress IP, confirm CNC sell permission
-   and licensed data flows, and approve production budgets, cadence, and the
-   target and protective price policies separately.
-3. **Broker integration tests requiring authorization.** Authorize production
-   GET-only connectivity, sandbox LIMIT acceptance, then a supervised production
-   acceptance after offline gates pass. Verify broker stop modification,
+   Register the app, redirect and fixed egress IP. Approve production budgets,
+   cadence, and target and protective price policies separately.
+3. **External broker permission.** Confirm CNC sell permission, account tariff,
+   licensed market data, retention and transfers to external AI providers.
+4. **Authorized integration test.** Authorize production GET-only connectivity,
+   WebSocket freshness, account reconciliation and sandbox LIMIT acceptance.
+   Verify broker stop modification,
    cancellation, partial fills, emergency isolation, EOD flattening and
    settlement/expiry behavior. Keep entries paused on unexplained activity.
+5. **Supervised production acceptance.** Complete one small manual round trip
+   and reconcile broker fills, protection, charges and P&L before another entry.
 
 Replay the current authorized offline acceptance and exit evidence:
 

@@ -21,6 +21,7 @@ from .data.kite_broker import KiteAmbiguousSubmission
 from .data.kite_client import parse_kite_timestamp
 from .data.kite_usage import KiteBudgetExceeded
 from .execution import PaperAction, PaperExecutionPolicy, estimate_paper_charges
+from .india_charges import stress_cnc_leg
 from .india_live import IndiaExecutionMode, IndiaExecutionSettings, IndiaLiveBlocked
 from .india_live_ledger import IndiaLiveLedger, IndiaLiveLedgerError
 from .markets import MarketRegistry
@@ -76,11 +77,23 @@ class IndiaLiveExecutionService:
     charge_resolver: ChargeResolver | None = None
     entry_charge_estimator: EntryChargeEstimator | None = None
     markets: MarketRegistry | None = None
+    use_settlement_charges: bool = False
+    estimated_slippage_bps: float = 0.0
+    settlement_tariff_confirmed: bool = False
+
+    def _estimate_leg(self, quantity: int, price: float, *, sell: bool) -> float:
+        if self.use_settlement_charges:
+            return stress_cnc_leg(quantity, price, sell=sell)
+        if self.entry_charge_estimator is None:
+            raise IndiaLiveExecutionBlocked("ENTRY_CHARGE_ESTIMATOR_NOT_CONFIGURED")
+        return self.entry_charge_estimator(quantity, price)
 
     def queue_approved_strategy_proposal(self, *, run_id: str, candidate_id: str,
                                         proposal: Mapping[str, Any]) -> dict[str, Any]:
         """Apply live pilot checks and turn a strategy/risk proposal into a bound approval."""
         self._require_entry_capacity()
+        if self.use_settlement_charges and not self.settlement_tariff_confirmed:
+            raise IndiaLiveExecutionBlocked("ZERODHA_RESIDENT_RETAIL_TARIFF_UNCONFIRMED")
         if self.settings.mode is not IndiaExecutionMode.LIVE_MANUAL:
             raise IndiaLiveExecutionBlocked("INDIA_EXECUTION_MODE_NOT_LIVE_MANUAL")
         if not self.settings.live_trading_enabled:
@@ -138,7 +151,7 @@ class IndiaLiveExecutionService:
         quantity = min(quantity, int(max(0.0, max_budget) // entry))
         entry_charges = 0.0
         while quantity > 0:
-            estimated = self.entry_charge_estimator(quantity, entry)
+            estimated = self._estimate_leg(quantity, entry, sell=False)
             if isinstance(estimated, bool) or not isinstance(estimated, (int, float)) \
                     or not math.isfinite(float(estimated)) or estimated < 0:
                 raise IndiaLiveExecutionBlocked("ENTRY_CHARGE_ESTIMATE_INVALID")
@@ -150,7 +163,7 @@ class IndiaLiveExecutionService:
         if quantity < 1:
             raise IndiaLiveExecutionBlocked("NO_QUANTITY_WITHIN_AVAILABLE_RISK_BUDGET")
         value = quantity * entry
-        exit_charges_value = self.entry_charge_estimator(quantity, target)
+        exit_charges_value = self._estimate_leg(quantity, target, sell=True)
         if isinstance(exit_charges_value, bool) or not isinstance(exit_charges_value, (int, float)) \
                 or not math.isfinite(float(exit_charges_value)) or exit_charges_value < 0:
             raise IndiaLiveExecutionBlocked("EXIT_CHARGE_ESTIMATE_INVALID")
@@ -171,10 +184,11 @@ class IndiaLiveExecutionService:
                 upfront_estimated_charges_inr=entry_charges)
         except IndiaLiveBlocked as exc:
             raise IndiaLiveExecutionBlocked(str(exc)) from None
-        expected_net_profit = (target - entry) * quantity - float(charges)
+        slippage = (entry + target) * quantity * self.estimated_slippage_bps / 10_000
+        expected_net_profit = (target - entry) * quantity - float(charges) - slippage
         if expected_net_profit <= 0:
             raise IndiaLiveExecutionBlocked("EXPECTED_NET_PROFIT_AFTER_CHARGES_NOT_POSITIVE")
-        expected_risk = (entry - stop) * quantity + float(charges)
+        expected_risk = (entry - stop) * quantity + float(charges) + slippage
         order_type = str(proposal.get("order_type", ""))
         trigger_price = None
         if order_type == "STOP":
@@ -190,6 +204,7 @@ class IndiaLiveExecutionService:
             "quote_timestamp": quote_time.isoformat(), "entry_price": entry,
             "stop_loss": stop, "target": target,
             "estimated_charges": float(charges), "entry_charges_estimate": float(entry_charges),
+            "estimated_slippage_inr": slippage,
             "exit_charges_estimate": float(exit_charges), "charges_estimate": True,
             "strategy_requested_quantity": requested_quantity,
             "quantity_sized_to_budget": quantity,
@@ -233,6 +248,42 @@ class IndiaLiveExecutionService:
         reader = getattr(self.broker, "request_budget_status", None)
         if callable(reader) and reader().get("remaining_nonessential_budget") == 0:
             raise IndiaLiveExecutionBlocked("KITE_NONESSENTIAL_ENTRY_BUDGET_EXHAUSTED")
+
+    def _require_same_session_ownership(self, episode: Mapping[str, Any]) -> None:
+        if self.execution_environment != "PRODUCTION":
+            return
+        exchange_zone = ZoneInfo("Asia/Kolkata")
+        opened = self._quote_time({"timestamp": episode["opened_at"]})
+        if opened.astimezone(exchange_zone).date() != self._now().astimezone(exchange_zone).date():
+            raise IndiaLiveExecutionBlocked("PRIOR_SESSION_OWNERSHIP_REQUIRES_OPERATOR_RECONCILIATION")
+
+    def _resolve_prior_day_entry(self, row: Mapping[str, Any]) -> None:
+        """Resolve a DAY entry only with a terminal history record and known fills."""
+        client_id = row["client_order_id"]
+        event = "PRIOR_DAY_ENTRY_HISTORY_UNVERIFIED"
+        if self.ledger.has_monitor_event(action=event, episode_id=client_id):
+            return
+        authoritative = getattr(self.broker, "authoritative_order_status", self.broker.order_status)
+        try:
+            status = authoritative(row["broker_order_id"])
+            if status.status in {OrderStatus.CANCELLED, OrderStatus.REJECTED} \
+                    and status.filled_quantity == row["filled_quantity"]:
+                self.refresh_order(client_id, status=status)
+                return
+        except KiteBudgetExceeded:
+            raise
+        except Exception:
+            pass
+        self.ledger.pause_entries(actor="system:india-monitor", note=event)
+        self.ledger.record_monitor_event(action=event, episode_id=client_id,
+            details={"broker_order_id": row["broker_order_id"], "requires_operator_reconciliation": True})
+
+    def _is_prior_day_entry(self, row: Mapping[str, Any]) -> bool:
+        if self.execution_environment != "PRODUCTION":
+            return False
+        exchange_zone = ZoneInfo("Asia/Kolkata")
+        submitted = self._quote_time({"timestamp": row["submitted_at"] or row["updated_at"]})
+        return submitted.astimezone(exchange_zone).date() < self._now().astimezone(exchange_zone).date()
 
     def _entry_session(self, instrument_id: str):
         reader = getattr(self.broker, "instrument_market_status", None)
@@ -321,13 +372,14 @@ class IndiaLiveExecutionService:
             unrealized_loss += max(0.0, -pnl)
             if self.entry_charge_estimator is None:
                 raise IndiaLiveExecutionBlocked("OPEN_POSITION_EXIT_CHARGE_ESTIMATE_UNAVAILABLE")
-            estimated_exit_charges += float(self.entry_charge_estimator(
-                int(episode["remaining_quantity"]), price))
+            estimated_exit_charges += self._estimate_leg(int(episode["remaining_quantity"]), price, sell=True)
         return unrealized_loss, estimated_exit_charges
 
     def submit_approved_entry(self, approval_id: str) -> dict[str, Any]:
         """Revalidate a human-approved long entry, persist intent, submit once."""
         self._require_entry_capacity()
+        if self.use_settlement_charges and not self.settlement_tariff_confirmed:
+            raise IndiaLiveExecutionBlocked("ZERODHA_RESIDENT_RETAIL_TARIFF_UNCONFIRMED")
         self._require_live_manual()
         control = self.ledger.control()
         if control["entries_paused"]:
@@ -465,8 +517,8 @@ class IndiaLiveExecutionService:
                 charges = float(self.charge_resolver(trade))
                 charges_status = "ESTIMATED"
             elif self.entry_charge_estimator is not None:
-                charges = float(self.entry_charge_estimator(
-                    int(trade["quantity"]), float(trade.get("price", trade.get("average_price")))))
+                charges = self._estimate_leg(
+                    int(trade["quantity"]), float(trade.get("price", trade.get("average_price"))), sell=False)
                 charges_status = "ESTIMATED"
             else:
                 charges = 0.0
@@ -510,6 +562,7 @@ class IndiaLiveExecutionService:
         if existing is not None:
             return existing
         episode = self.ledger.episode(episode_id)
+        self._require_same_session_ownership(episode)
         if episode["remaining_quantity"] < quantity:
             raise IndiaLiveExecutionBlocked("PROTECTIVE_QUANTITY_EXCEEDS_OPEN_POSITION")
         if callable(getattr(self.broker, "managed_protection", None)):
@@ -607,9 +660,9 @@ class IndiaLiveExecutionService:
                 elif self.charge_resolver is not None:
                     charges, charge_state = float(self.charge_resolver(trade)), "ESTIMATED"
                 elif self.entry_charge_estimator is not None:
-                    charges, charge_state = float(self.entry_charge_estimator(
+                    charges, charge_state = self._estimate_leg(
                         int(trade["quantity"]),
-                        float(trade.get("price", trade.get("average_price"))))), "ESTIMATED"
+                        float(trade.get("price", trade.get("average_price"))), sell=True), "ESTIMATED"
                 else:
                     charges, charge_state = 0.0, "PENDING"
                 booked_quantity += int(trade["quantity"])
@@ -747,6 +800,7 @@ class IndiaLiveExecutionService:
         cancelled_protection_quantity = 0
         submission_started = False
         try:
+            self._require_same_session_ownership(episode)
             reader = getattr(self.broker, "instrument_market_status", None)
             session = reader(episode["instrument_id"]) if callable(reader) else self.broker.market_status("IN")
             if not session.is_open:
@@ -989,6 +1043,9 @@ class IndiaLiveExecutionService:
                 continue
             if instruments is not None and row["instrument_id"] not in instruments:
                 continue
+            if self._is_prior_day_entry(row):
+                unresolved += 1
+                continue
             if row["status"] == "CANCEL_PENDING":
                 already_done += 1
                 continue
@@ -1053,6 +1110,10 @@ class IndiaLiveExecutionService:
                 for row in self.ledger.orders(limit=1000):
                     if row["status"] in {"ACCEPTED", "PARTIALLY_FILLED", "CANCEL_PENDING"} \
                             and row["broker_order_id"]:
+                        if self._is_prior_day_entry(row):
+                            if full_reconciliation or protection_rest:
+                                self._resolve_prior_day_entry(row)
+                            continue
                         status = read_status(row["broker_order_id"])
                         if status is not None and (status.status.value != row["status"]
                                 or status.filled_quantity != row["filled_quantity"]):
@@ -1272,6 +1333,7 @@ class IndiaLiveExecutionService:
         if not bps or not callable(modify) or not callable(authoritative) or not callable(instrument_status):
             return False
         self._require_live_manual()
+        self._require_same_session_ownership(episode)
         instrument = episode["instrument_id"]
         broker_id = order["broker_order_id"]
         attempt = order["client_order_id"]
@@ -1360,6 +1422,7 @@ class IndiaLiveExecutionService:
             overlap = set(by_source["positions"]) & set(by_source["holdings"])
             expected: dict[str, int] = {}
             for episode in self.ledger.episodes(status="OPEN"):
+                self._require_same_session_ownership(episode)
                 expected[episode["instrument_id"]] = expected.get(episode["instrument_id"], 0) + int(
                     episode["remaining_quantity"])
             actual: dict[str, int] = {}
@@ -1370,9 +1433,12 @@ class IndiaLiveExecutionService:
                                          or by_source["holdings"].get(instrument_id, 0))
             if actual != expected:
                 raise IndiaLiveExecutionBlocked("BROKER_MANAGED_POSITION_QUANTITY_MISMATCH")
-            local_active = {row["broker_order_id"] for row in self.ledger.orders(limit=1000)
-                            if row["status"] in {"ACCEPTED", "PARTIALLY_FILLED", "CANCEL_PENDING"}
-                            and row["broker_order_id"]}
+            active_entries = [row for row in self.ledger.orders(limit=1000)
+                              if row["status"] in {"ACCEPTED", "PARTIALLY_FILLED", "CANCEL_PENDING"}
+                              and row["broker_order_id"]]
+            if any(self._is_prior_day_entry(row) for row in active_entries):
+                raise IndiaLiveExecutionBlocked("PRIOR_DAY_ENTRY_REQUIRES_OPERATOR_RECONCILIATION")
+            local_active = {row["broker_order_id"] for row in active_entries}
             local_active.update(row["broker_order_id"] for row in self.ledger.exit_orders()
                                 if row["status"] in {"ACCEPTED", "ACTIVE", "PARTIALLY_FILLED",
                                                      "TRIGGERED_UNFILLED", "CANCEL_PENDING"}
@@ -1409,7 +1475,7 @@ class IndiaLiveExecutionService:
                 broker_order_ids = {str(row.broker_order_id) for row in session_orders}
                 local_session_rows = [row for row in (*self.ledger.orders(limit=1000),
                     *self.ledger.exit_orders()) if row.get("broker_order_id")
-                    and datetime.fromisoformat(row["updated_at"]).astimezone(
+                    and datetime.fromisoformat(row.get("submitted_at") or row["updated_at"]).astimezone(
                         ZoneInfo("Asia/Kolkata")).date() == self._now().astimezone(
                             ZoneInfo("Asia/Kolkata")).date()]
                 missing_session_orders = [row for row in local_session_rows

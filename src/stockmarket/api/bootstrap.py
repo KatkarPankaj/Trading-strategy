@@ -88,7 +88,9 @@ from ..news import FinnhubNewsProvider
 from ..core.research import NewsEvidenceProducer
 from ..core.trading_gate import TradingGate
 from ..core.security import SecurityError, get_secret
-from ..core.settings import AppSettings, ConfigurationError, Environment, load_settings
+from ..core.settings import (
+    AppSettings, ConfigurationError, Environment, india_local_production_paths, load_settings,
+)
 from ..core.trading_service import OrderTicket, TradingService
 from ..core.market_stats import MarketStatsProvider, MarketStatsSettings
 from ..core.adaptive_discovery import AdaptiveDiscoverySettings, parse_discovery_settings
@@ -531,6 +533,11 @@ def _build_context(
     # Staging/production never migrate implicitly; run `python -m stockmarket.ops migrate` first.
     auto_migrate = (env.get("AUTO_MIGRATE") or (
         "false" if settings.environment in (Environment.STAGING, Environment.PRODUCTION) else "true")).lower() == "true"
+    local_india = _env_bool(env, "INDIA_LOCAL_PRODUCTION", False)
+    if local_india:
+        if store is not None or auto_migrate or settings.environment is not Environment.PRODUCTION:
+            raise ConfigurationError(["India local production requires managed storage and explicit migration"])
+        india_local_production_paths(env, settings.database_url.reveal())
     try:
         store = store or open_store(
             settings.database_url.reveal(), migrate_schema=auto_migrate)
@@ -538,7 +545,9 @@ def _build_context(
         raise ConfigurationError([str(exc)]) from exc
     if not isinstance(store.db, SQLiteDatabase):
         raise ConfigurationError(["paper worker ownership/recovery is only validated for local SQLite"])
-    worker_leases.append(store.db.claim_paper_worker())
+    worker_leases.append(store.db.claim_paper_worker(machine_wide=local_india))
+    if local_india:
+        store.db.require_durable_worker_storage()
     discovery = bootstrap_instruments(store, registry, research_markets, env)
     instruments = {r["instrument_id"]: instrument_from_row(
         r) for r in store.instruments.list()}
@@ -1186,6 +1195,10 @@ def _build_context(
         live_db_url = live_db_setting if "://" in live_db_setting else f"sqlite:///{live_db_setting}"
         india_live_db = open_database(live_db_url)
         try:
+            if local_india:
+                if not isinstance(india_live_db, SQLiteDatabase):
+                    raise ConfigurationError(["India local production execution storage must be SQLite"])
+                india_live_db.require_durable_worker_storage()
             india_live_ledger = IndiaLiveLedger(
                 india_live_db, clock=now,
                 data_retention_permitted=(
@@ -1231,13 +1244,17 @@ def _build_context(
             max_monitor_age=timedelta(seconds=monitor_interval * 1.5),
             max_reconciliation_age=timedelta(
                 seconds=max(90, reconciliation_interval * 1.5)),
-            markets=registry, entry_charge_estimator=estimate_india_pilot_leg)
+            markets=registry, entry_charge_estimator=estimate_india_pilot_leg,
+            use_settlement_charges=local_india,
+            estimated_slippage_bps=settings.risk.max_slippage_bps if local_india else 0.0,
+            settlement_tariff_confirmed=_env_bool(env, "KITE_RESIDENT_RETAIL_TARIFF_CONFIRMED", False)
+            if local_india else False)
         try:
             india_live_monitor = IndiaLiveMonitor(
                 india_live_executor, interval_seconds=monitor_interval,
                 entry_interval_seconds=entry_monitor_interval,
                 reconciliation_interval_seconds=reconciliation_interval,
-                max_backoff_seconds=monitor_backoff, clock=now)
+                max_backoff_seconds=monitor_backoff, clock=now, machine_wide_lease=local_india)
         except (TypeError, ValueError) as exc:
             raise ConfigurationError(f"invalid India live monitor settings: {exc}") from None
     india_candidate_watch = None

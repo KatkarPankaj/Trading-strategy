@@ -162,11 +162,20 @@ def india_factory(tmp_path, monkeypatch):
     contexts = []
 
     def app(*, breakout, start_schedule=False, reviewed_sectors=False, broker=None,
-            execution_target=None):
+            execution_target=None, stop_reprice_bps=0, local_production=False):
         kwargs = dict(env, INDIA_RESEARCH_INTERVAL_SECONDS="900" if start_schedule else "0")
+        if local_production:
+            from stockmarket.core.persistence import open_store
+            from stockmarket.core.settings import _DEV_RISK
+
+            kwargs.update({name: str(value) for name, value in _DEV_RISK.items()})
+            kwargs.update(APP_ENV="production", INDIA_LOCAL_PRODUCTION="true", TRADING_MODE="paper")
+            if not (tmp_path / "paper.db").exists():
+                open_store(kwargs["DATABASE_URL"]).db.close()
         if broker is not None:
             kwargs.update(LIVE_TRADING_ENABLED="true", INDIA_LIVE_ENTRIES_PAUSED="false",
-                          KITE_STATIC_IP_VERIFIED="true", INDIA_LIVE_TARGET_TIMEOUT_SECONDS="60")
+                          KITE_STATIC_IP_VERIFIED="true", INDIA_LIVE_TARGET_TIMEOUT_SECONDS="60",
+                          INDIA_LIVE_STOP_REPRICE_MAX_BPS=str(stop_reprice_bps))
             monkeypatch.setattr(kite_client, "build_opener", lambda *_: broker)
             monkeypatch.setattr(socket_module, "connect", lambda *_args, **_kwargs: broker.socket(Socket))
         if reviewed_sectors:
@@ -199,6 +208,44 @@ def india_factory(tmp_path, monkeypatch):
 HEADERS = {"Authorization": "Bearer fixture-token"}
 
 
+def test_india_local_production_factory_owns_both_files_and_restarts(india_factory):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    factory, _, counters, _ = india_factory
+    ctx, app = factory(breakout=True, local_production=True)
+    with TestClient(app) as client:
+        status = client.get("/india/live/readiness", headers=HEADERS)
+        assert status.status_code == 200
+        assert status.json()["entries_paused"] and not status.json()["ready"]
+        assert "Zerodha resident-retail tariff is unconfirmed" in status.json()["blockers"]
+        assert ctx.store.db.query("PRAGMA synchronous")[0]["synchronous"] == 2
+        assert ctx.india_live_ledger.db.query("PRAGMA synchronous")[0]["synchronous"] == 2
+        with pytest.raises(ValueError, match="PAPER_WORKER_ALREADY_OWNED"):
+            factory(breakout=True, local_production=True)
+        for database in (ctx.store.db, ctx.india_live_ledger.db):
+            child = subprocess.run([sys.executable, "-c", "from stockmarket.core.paper_worker import "
+                "PaperWorkerLease; import sys; PaperWorkerLease(sys.argv[1], machine_wide=True)", database.path],
+                cwd=Path(__file__).resolve().parents[1] / "src", capture_output=True, text=True, timeout=10)
+            assert child.returncode != 0 and "PAPER_WORKER_ALREADY_OWNED" in child.stderr, child.stderr
+    _, reopened = factory(breakout=True, local_production=True)
+    with TestClient(reopened) as client:
+        assert client.get("/india/live/readiness", headers=HEADERS).json()["entries_paused"]
+    assert counters["GET", "/user/profile"] == 2
+
+
+def test_restricted_india_size_fails_delivery_stress_profit_gate_at_default_target():
+    from stockmarket.core.india_charges import estimate_cnc_leg, stress_cnc_leg
+
+    assert estimate_cnc_leg(10, 100.0, sell=True, delivery=True) == 16.38
+    assert estimate_cnc_leg(10, 100.0, sell=True, delivery=False) == 1.40
+    entry, target = 100.0, 100.8
+    fees = stress_cnc_leg(10, entry, sell=False) + stress_cnc_leg(10, target, sell=True)
+    slippage = (entry + target) * 10 * 5 / 10_000
+    assert (target - entry) * 10 - fees - slippage < 0
+
+
 class OfflineBroker:
     def __init__(self, clock, counters):
         self.clock = clock
@@ -210,6 +257,8 @@ class OfflineBroker:
         self.price_paise = 10_000
         self.symbol_index = None
         self.fill_next_limit_sell = False
+        self.hide_prior_day_book = False
+        self.missing_history = set()
 
     def socket(self, base):
         broker = self
@@ -268,7 +317,15 @@ class OfflineBroker:
             self.counters[method, path] += 1
             if method == "GET":
                 if path.startswith("/orders/"):
-                    data = [self.orders[path.rsplit("/", 1)[-1]]]
+                    order_id = path.rsplit("/", 1)[-1]
+                    if order_id in self.missing_history:
+                        from urllib.error import HTTPError
+
+                        raise HTTPError(request.full_url, 404, "unknown history", {}, None)
+                    data = [self.orders[order_id]]
+                elif path == "/orders" and self.hide_prior_day_book:
+                    data = [row for row in self.orders.values()
+                            if row["order_timestamp"][:10] == self.clock().date().isoformat()]
                 else:
                     data = {"/user/profile": lambda: {"user_id": "OFFLINE"},
                             "/user/margins/equity": lambda: {"available": {"cash": 20000}, "net": 20000},
@@ -321,7 +378,9 @@ def eventually(read, predicate=bool, *, seconds=12):
         sleep(0.05)
 
 
-@pytest.mark.parametrize("scenario", ["stop", "target", "flatten", "default-economics", "risk-rejected"])
+@pytest.mark.parametrize("scenario", ["stop", "stop-gap", "target", "target-timeout", "flatten", "flatten-unfilled",
+                                      "emergency", "default-economics", "risk-rejected", "overnight-unverified",
+                                      "day-confirmed", "day-missing"])
 def test_india_execution_factory_manual_entry_and_stop(india_factory, monkeypatch, scenario):
     from importlib import import_module
     import socket
@@ -343,7 +402,8 @@ def test_india_execution_factory_manual_entry_and_stop(india_factory, monkeypatc
     broker = OfflineBroker(lambda: moment[0], counters)
     profitable = scenario == "target"
     settings = {"breakout": True, "reviewed_sectors": scenario != "risk-rejected", "broker": broker,
-                "execution_target": None if scenario == "default-economics" else 0.02}
+                "execution_target": None if scenario == "default-economics" else 0.02,
+                "stop_reprice_bps": 50 if scenario == "stop-gap" else 0}
     _, app = factory(**settings)
     decision = {"operator": "offline-operator", "note": "isolated acceptance"}
     with TestClient(app) as client:
@@ -388,6 +448,27 @@ def test_india_execution_factory_manual_entry_and_stop(india_factory, monkeypatc
                                headers=HEADERS, json=decision)
         assert response.status_code == 200, response.text
         entry = next(row for row in broker.orders.values() if row["transaction_type"] == "BUY")
+        if scenario in {"day-confirmed", "day-missing"}:
+            order_id = entry["order_id"]
+            with broker.lock:
+                broker.hide_prior_day_book = True
+                if scenario == "day-confirmed":
+                    broker.update(entry, status="CANCELLED")
+                else:
+                    broker.missing_history.add(order_id)
+                moment[0] += timedelta(days=1)
+            report = eventually(lambda: get("execution-history"), lambda rows:
+                                (rows["reconciliation"] or {}).get("checked_at", "")[:10]
+                                == moment[0].date().isoformat())
+            if scenario == "day-confirmed":
+                assert report["orders"][0]["status"] == "CANCELLED"
+                assert report["reconciliation"]["status"] == "MATCHED"
+            else:
+                assert report["orders"][0]["status"] == "ACCEPTED"
+                assert "PRIOR_DAY_ENTRY_REQUIRES_OPERATOR_RECONCILIATION" in report["reconciliation"]["detail"]
+                assert get("readiness")["entries_paused"]
+            assert len(broker.orders) == 1 and not any(method == "DELETE" for method, _ in counters)
+            return
         quantity, price = entry["quantity"], float(entry["price"])
         def orders(side, order_type):
             with broker.lock:
@@ -401,13 +482,54 @@ def test_india_execution_factory_manual_entry_and_stop(india_factory, monkeypatc
                            lambda rows: sum(row["quantity"] for row in rows) == quantity)
         assert len(stops) == 2
         existing_orders = set(broker.orders)
+    if scenario == "overnight-unverified":
+        moment[0] += timedelta(days=1)
+        _, reopened = factory(**settings)
+        with TestClient(reopened) as client:
+            exposure = eventually(lambda: get("execution-history"), lambda rows:
+                                  (rows["reconciliation"] or {}).get("status") == "FAILED")
+            assert "PRIOR_SESSION_OWNERSHIP_REQUIRES_OPERATOR_RECONCILIATION" in exposure["reconciliation"]["detail"]
+            emergency = client.post("/india/live/control/emergency-exit", json=decision, headers=HEADERS)
+            assert emergency.status_code == 200, emergency.text
+            assert len(emergency.json()["unresolved_exposure"]) == 1
+            assert get("readiness")["entries_paused"]
+            assert get("execution-history")["episodes"][0]["remaining_quantity"] == quantity
+            assert set(broker.orders) == existing_orders
+            assert all(method == "GET" or method == "POST" for method, _ in counters)
+        return
     _, reopened = factory(**settings)
     with TestClient(reopened) as client:
         exposure = eventually(lambda: get("execution-history"),
                               lambda rows: (rows["reconciliation"] or {}).get("status") == "MATCHED")
         assert exposure["episodes"][0]["remaining_quantity"] == quantity
         assert set(broker.orders) == existing_orders
-        if profitable:
+        if scenario == "stop-gap":
+            stop = stops[0]
+            revised_price = round(float(stop["price"]) - 0.05, 2)
+            broker.price_paise = round(revised_price * 100)
+            with broker.lock:
+                broker.update(broker.orders[stop["order_id"]], status="OPEN")
+            endpoint = f"/orders/regular/{stop['order_id']}"
+            eventually(lambda: counters["PUT", endpoint])
+            assert float(broker.orders[stop["order_id"]]["price"]) == revised_price
+            assert broker.orders[stop["order_id"]]["quantity"] == stop["quantity"]
+            eventually(lambda: get("readiness")["entries_paused"])
+            assert counters["PUT", endpoint] == 1
+            assert set(broker.orders) == existing_orders
+            return
+        if scenario == "flatten-unfilled":
+            moment[0] = moment[0].replace(hour=9, minute=36)
+            recovered = eventually(lambda: get("execution-history"), lambda rows:
+                                  any(order["role"] == "END_OF_DAY" and order["status"] == "CANCELLED"
+                                      for order in rows["exit_orders"])
+                                  and any(order["role"] == "PROTECTIVE_STOP" and order["status"] == "ACTIVE"
+                                          and order["quantity"] == quantity for order in rows["exit_orders"]))
+            assert recovered["episodes"][0]["remaining_quantity"] == quantity
+            assert len(orders("SELL", "LIMIT")) == 1
+            assert len(orders("SELL", "SL")) == 3
+            assert get("readiness")["entries_paused"]
+            return
+        if profitable or scenario == "target-timeout":
             episode = get("execution-history")["episodes"][0]
             broker.price_paise = round(float(episode["target_price"]) * 100)
             exits = eventually(lambda: orders("SELL", "LIMIT"))
@@ -416,11 +538,27 @@ def test_india_execution_factory_manual_entry_and_stop(india_factory, monkeypatc
             exit_price = float(exits[0]["price"])
             broker.fill(exits[0]["order_id"], 1, exit_price, 0.25)
             eventually(lambda: get("execution-history"), lambda rows: len(rows["fills"]) == 3)
+            if scenario == "target-timeout":
+                broker.price_paise = round(price * 100)
+                moment[0] += timedelta(seconds=61)
+                recovered = eventually(lambda: get("execution-history"), lambda rows:
+                                      any(order["role"] == "TARGET" and order["status"] == "CANCELLED"
+                                          for order in rows["exit_orders"])
+                                      and any(order["role"] == "PROTECTIVE_STOP" and order["status"] == "ACTIVE"
+                                              and order["quantity"] == quantity - 1 for order in rows["exit_orders"]))
+                assert recovered["episodes"][0]["remaining_quantity"] == quantity - 1
+                assert len(orders("SELL", "LIMIT")) == 1
+                return
             broker.fill(exits[0]["order_id"], quantity - 1, exit_price, 1.50)
-        elif scenario == "flatten":
+        elif scenario in {"flatten", "emergency"}:
             broker.fill_next_limit_sell = True
-            broker.price_paise = 10_150
-            moment[0] = moment[0].replace(hour=9, minute=36)
+            if scenario == "flatten":
+                broker.price_paise = 10_150
+                moment[0] = moment[0].replace(hour=9, minute=36)
+            else:
+                emergency = client.post("/india/live/control/emergency-exit", json=decision, headers=HEADERS)
+                assert emergency.status_code == 200, emergency.text
+                assert emergency.json()["unresolved_exposure"] == []
             exits = eventually(lambda: orders("SELL", "LIMIT"))
             assert len(exits) == 1 and exits[0]["quantity"] == quantity
             assert all(row["status"] == "CANCELLED" for row in orders("SELL", "SL"))
@@ -432,7 +570,7 @@ def test_india_execution_factory_manual_entry_and_stop(india_factory, monkeypatc
                 broker.fill(stop["order_id"], stop["quantity"], exit_price, charges)
         history = eventually(lambda: get("execution-history"),
                              lambda rows: rows["summary"]["closed_episodes"] == 1)
-        assert len(history["fills"]) == (3 if scenario == "flatten" else 4)
+        assert len(history["fills"]) == (3 if scenario in {"flatten", "emergency"} else 4)
         if scenario == "flatten":
             assert any(order["role"] == "END_OF_DAY" for order in history["exit_orders"])
         assert all(fill["charges_status"] == "ACTUAL" for fill in history["fills"])
