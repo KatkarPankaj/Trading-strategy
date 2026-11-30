@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import struct
-from time import monotonic
-from urllib.parse import urlsplit
+from threading import RLock
+from time import monotonic, sleep
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi.testclient import TestClient
 import pandas as pd
@@ -143,7 +144,11 @@ def india_factory(tmp_path, monkeypatch):
             packets = []
             for index in range(50):
                 packet = bytearray(184)
-                struct.pack_into(">ii", packet, 0, 257 + index * 256, 10_250)
+                price = getattr(self, "price_paise", 10_250)
+                if getattr(self, "symbol_index", index) != index:
+                    price = 10_000
+                struct.pack_into(">ii", packet, 0, 257 + index * 256,
+                                 price)
                 struct.pack_into(">I", packet, 60, int(moment[0].timestamp()))
                 packets.append(struct.pack(">H", len(packet)) + packet)
             return struct.pack(">H", len(packets)) + b"".join(packets)
@@ -156,20 +161,33 @@ def india_factory(tmp_path, monkeypatch):
 
     contexts = []
 
-    def app(*, breakout, start_schedule=False, reviewed_sectors=False):
+    def app(*, breakout, start_schedule=False, reviewed_sectors=False, broker=None,
+            execution_target=None):
         kwargs = dict(env, INDIA_RESEARCH_INTERVAL_SECONDS="900" if start_schedule else "0")
+        if broker is not None:
+            kwargs.update(LIVE_TRADING_ENABLED="true", INDIA_LIVE_ENTRIES_PAUSED="false",
+                          KITE_STATIC_IP_VERIFIED="true", INDIA_LIVE_TARGET_TIMEOUT_SECONDS="60")
+            monkeypatch.setattr(kite_client, "build_opener", lambda *_: broker)
+            monkeypatch.setattr(socket_module, "connect", lambda *_args, **_kwargs: broker.socket(Socket))
         if reviewed_sectors:
             kwargs["INSTRUMENT_MASTER_FILE"], _ = fixture_text("sectors.json", json.dumps([
                 {"symbol": symbol, "market": "IN", "mic": "XNSE", "asset_class": "EQUITY",
                  "tick_size": 0.05, "lot_size": 1, "sector": "Technology"}
                 for symbol in instruments]))
         data = IndiaData(lambda: moment[0], breakout=breakout)
+        strategy_options = {}
+        if execution_target is not None:
+            from stockmarket.core.strategies.orb_vwap import OrbVwapConfig, OrbVwapStrategy
+
+            strategy_options["research_strategies"] = {
+                "orb_vwap": OrbVwapStrategy(OrbVwapConfig(take_profit_pct=execution_target))}
         ctx = build_context(load_settings(kwargs), kwargs, clock=lambda: moment[0],
             research_analyst=AIAnalyst(AdvisoryAI(), clock=lambda: moment[0], max_input_chars=32768),
             market_data_provider=data,
             research_sessions=default_research_sessions(default_markets()),
             market_stats=lambda _: {"average_daily_traded_value": 100_000_000.0,
-                                    "expected_slippage_bps": 5.0, "correlated_exposure": 0.0})
+                                    "expected_slippage_bps": 5.0, "correlated_exposure": 0.0},
+            **strategy_options)
         contexts.append(ctx)
         return ctx, create_app(ctx)
 
@@ -179,6 +197,262 @@ def india_factory(tmp_path, monkeypatch):
 
 
 HEADERS = {"Authorization": "Bearer fixture-token"}
+
+
+class OfflineBroker:
+    def __init__(self, clock, counters):
+        self.clock = clock
+        self.counters = counters
+        self.orders = {}
+        self.trades = []
+        self.events = deque()
+        self.lock = RLock()
+        self.price_paise = 10_000
+        self.symbol_index = None
+        self.fill_next_limit_sell = False
+
+    def socket(self, base):
+        broker = self
+
+        class Socket(base):
+            async def __anext__(self):
+                with broker.lock:
+                    if broker.events:
+                        return broker.events.popleft()
+                    self.price_paise = broker.price_paise
+                    self.symbol_index = broker.symbol_index
+                return await super().__anext__()
+
+        return Socket()
+
+    def update(self, row, **changes):
+        row.update(changes, exchange_update_timestamp=self.clock().isoformat())
+        self.events.append(json.dumps({"type": "order", "data": row}))
+
+    def fill(self, order_id, quantity, price, charges):
+        with self.lock:
+            row = self.orders[order_id]
+            total = row["filled_quantity"] + quantity
+            assert 0 < quantity and total <= row["quantity"]
+            assert row["status"] in {"OPEN", "TRIGGER PENDING"}
+            average = (row["average_price"] * row["filled_quantity"] + price * quantity) / total
+            self.trades.append({"trade_id": f"T{len(self.trades) + 1}", "order_id": order_id,
+                                "tradingsymbol": row["tradingsymbol"], "exchange": "NSE",
+                                "transaction_type": row["transaction_type"], "product": "CNC",
+                                "quantity": quantity, "average_price": price, "charges": charges,
+                                "fill_timestamp": self.clock().isoformat()})
+            self.update(row, filled_quantity=total, average_price=average,
+                        status="COMPLETE" if total == row["quantity"] else "OPEN")
+
+    def positions(self):
+        positions = {}
+        for trade in self.trades:
+            symbol = trade["tradingsymbol"]
+            row = positions.setdefault(symbol, {"exchange": "NSE", "tradingsymbol": symbol,
+                                                "quantity": 0, "average_price": 0})
+            quantity = trade["quantity"]
+            if trade["transaction_type"] == "BUY":
+                row["average_price"] = (row["average_price"] * row["quantity"]
+                                        + trade["average_price"] * quantity) / (row["quantity"] + quantity)
+                row["quantity"] += quantity
+            else:
+                row["quantity"] -= quantity
+            assert row["quantity"] >= 0
+        return {"net": list(positions.values())}
+
+    def open(self, request, timeout):
+        url = urlsplit(request.full_url)
+        assert url.hostname == "api.kite.trade"
+        path, method = url.path, request.method
+        with self.lock:
+            self.counters[method, path] += 1
+            if method == "GET":
+                if path.startswith("/orders/"):
+                    data = [self.orders[path.rsplit("/", 1)[-1]]]
+                else:
+                    data = {"/user/profile": lambda: {"user_id": "OFFLINE"},
+                            "/user/margins/equity": lambda: {"available": {"cash": 20000}, "net": 20000},
+                            "/portfolio/positions": self.positions,
+                            "/portfolio/holdings": list, "/orders": lambda: list(self.orders.values()),
+                            "/trades": lambda: self.trades}[path]()
+            elif method == "POST":
+                assert path == "/orders/regular"
+                form = {key: values[0] for key, values in parse_qs(request.data.decode()).items()}
+                assert form["product"] == "CNC" and form["validity"] == "DAY"
+                assert not any(row["tag"] == form["tag"] for row in self.orders.values())
+                order_id = f"{len(self.orders) + 1:06d}"
+                row = {**form, "order_id": order_id, "quantity": int(form["quantity"]),
+                       "average_price": 0, "filled_quantity": 0, "order_timestamp": self.clock().isoformat()}
+                self.orders[order_id] = row
+                self.update(row, status="TRIGGER PENDING" if form["order_type"] == "SL" else "OPEN")
+                if self.fill_next_limit_sell and form["order_type"] == "LIMIT" \
+                        and form["transaction_type"] == "SELL":
+                    self.fill_next_limit_sell = False
+                    self.fill(order_id, row["quantity"], float(row["price"]), 1.75)
+                data = {"order_id": order_id}
+            else:
+                assert path.startswith("/orders/regular/")
+                order_id = path.rsplit("/", 1)[-1]
+                row = self.orders[order_id]
+                if method == "DELETE":
+                    assert row["status"] in {"OPEN", "TRIGGER PENDING"}
+                    self.update(row, status="CANCELLED")
+                else:
+                    assert method == "PUT"
+                    form = {key: values[0] for key, values in parse_qs(request.data.decode()).items()}
+                    if "quantity" in form:
+                        form["quantity"] = int(form["quantity"])
+                    self.update(row, **form)
+                data = {"order_id": order_id}
+            from io import BytesIO
+
+            response = BytesIO(json.dumps({"status": "success", "data": data}).encode())
+            response.getcode = lambda: 200
+            return response
+
+
+def eventually(read, predicate=bool, *, seconds=12):
+    deadline = monotonic() + seconds
+    while True:
+        result = read()
+        if predicate(result):
+            return result
+        assert monotonic() < deadline, result
+        sleep(0.05)
+
+
+@pytest.mark.parametrize("scenario", ["stop", "target", "flatten", "default-economics", "risk-rejected"])
+def test_india_execution_factory_manual_entry_and_stop(india_factory, monkeypatch, scenario):
+    from importlib import import_module
+    import socket
+
+    def reject_network(*args, **kwargs):
+        raise AssertionError("The acceptance environment forbids outbound network access")
+
+    connect = socket.socket.connect
+
+    def local_self_pipe(sock, address):
+        if address[0] == "127.0.0.1":
+            return connect(sock, address)
+        return reject_network(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", local_self_pipe)
+    monkeypatch.setattr(socket.socket, "connect_ex", reject_network)
+    monkeypatch.setattr(socket, "getaddrinfo", reject_network)
+    factory, moment, counters, _ = india_factory
+    broker = OfflineBroker(lambda: moment[0], counters)
+    profitable = scenario == "target"
+    settings = {"breakout": True, "reviewed_sectors": scenario != "risk-rejected", "broker": broker,
+                "execution_target": None if scenario == "default-economics" else 0.02}
+    _, app = factory(**settings)
+    decision = {"operator": "offline-operator", "note": "isolated acceptance"}
+    with TestClient(app) as client:
+        def get(path):
+            response = client.get(f"/india/live/{path}", headers=HEADERS)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        def resume():
+            return client.post("/india/live/control/resume", json=decision, headers=HEADERS)
+
+        blocked = resume()
+        assert blocked.status_code == 409
+        assert "production cross-session ownership recovery is unavailable" in blocked.json()["detail"]
+        # Simulate the outstanding production release attestations only. All
+        # operational gates and the real authenticated resume remain active.
+        monkeypatch.setattr(import_module("stockmarket.api.app"), "INDIA_PRODUCTION_RELEASE_BLOCKERS", ())
+        eventually(lambda: get("readiness"), lambda status: status["blockers"] == [
+            "persisted India live entries are paused"] or status["ready"])
+        response = resume()
+        assert response.status_code == 200, response.text
+        shortlist = client.post("/india/live/candidates/shortlist", headers=HEADERS)
+        assert shortlist.status_code == 200, shortlist.text
+        watches = get("candidates/watches")["watches"]
+        assert watches
+        broker.symbol_index = int(watches[0]["instrument_id"].removeprefix("XNSE:TEST"))
+        broker.price_paise = round(watches[0]["trigger_price"] * 100)
+        rejections = {"default-economics": "EXPECTED_NET_PROFIT_AFTER_CHARGES_NOT_POSITIVE",
+                      "risk-rejected": "RISK_REJECTED"}
+        if scenario in rejections:
+            eventually(lambda: get("candidates/watches")["watches"],
+                       lambda rows: any(row["detail"] == rejections[scenario] for row in rows))
+            assert get("approvals")["approvals"] == []
+            assert broker.orders == {}
+            return
+        progress = eventually(lambda: (get("approvals")["approvals"],
+                                       get("candidates/watches")["watches"]),
+                              lambda state: bool(state[0]), seconds=6)
+        approvals = progress[0]
+        assert len(approvals) == 1
+        response = client.post(f"/india/live/approvals/{approvals[0]['approval_id']}/approve",
+                               headers=HEADERS, json=decision)
+        assert response.status_code == 200, response.text
+        entry = next(row for row in broker.orders.values() if row["transaction_type"] == "BUY")
+        quantity, price = entry["quantity"], float(entry["price"])
+        def orders(side, order_type):
+            with broker.lock:
+                return [dict(row) for row in broker.orders.values()
+                        if row["transaction_type"] == side and row["order_type"] == order_type]
+
+        broker.fill(entry["order_id"], 1, price, 0.25)
+        eventually(lambda: orders("SELL", "SL"), lambda rows: sum(row["quantity"] for row in rows) == 1)
+        broker.fill(entry["order_id"], quantity - 1, price, 1.00)
+        stops = eventually(lambda: orders("SELL", "SL"),
+                           lambda rows: sum(row["quantity"] for row in rows) == quantity)
+        assert len(stops) == 2
+        existing_orders = set(broker.orders)
+    _, reopened = factory(**settings)
+    with TestClient(reopened) as client:
+        exposure = eventually(lambda: get("execution-history"),
+                              lambda rows: (rows["reconciliation"] or {}).get("status") == "MATCHED")
+        assert exposure["episodes"][0]["remaining_quantity"] == quantity
+        assert set(broker.orders) == existing_orders
+        if profitable:
+            episode = get("execution-history")["episodes"][0]
+            broker.price_paise = round(float(episode["target_price"]) * 100)
+            exits = eventually(lambda: orders("SELL", "LIMIT"))
+            assert len(exits) == 1 and exits[0]["quantity"] == quantity
+            assert all(row["status"] == "CANCELLED" for row in orders("SELL", "SL"))
+            exit_price = float(exits[0]["price"])
+            broker.fill(exits[0]["order_id"], 1, exit_price, 0.25)
+            eventually(lambda: get("execution-history"), lambda rows: len(rows["fills"]) == 3)
+            broker.fill(exits[0]["order_id"], quantity - 1, exit_price, 1.50)
+        elif scenario == "flatten":
+            broker.fill_next_limit_sell = True
+            broker.price_paise = 10_150
+            moment[0] = moment[0].replace(hour=9, minute=36)
+            exits = eventually(lambda: orders("SELL", "LIMIT"))
+            assert len(exits) == 1 and exits[0]["quantity"] == quantity
+            assert all(row["status"] == "CANCELLED" for row in orders("SELL", "SL"))
+            exit_price = float(exits[0]["price"])
+        else:
+            exit_price = float(stops[0]["price"])
+            assert all(float(stop["price"]) == exit_price for stop in stops)
+            for stop, charges in zip(stops, (0.25, 1.50), strict=True):
+                broker.fill(stop["order_id"], stop["quantity"], exit_price, charges)
+        history = eventually(lambda: get("execution-history"),
+                             lambda rows: rows["summary"]["closed_episodes"] == 1)
+        assert len(history["fills"]) == (3 if scenario == "flatten" else 4)
+        if scenario == "flatten":
+            assert any(order["role"] == "END_OF_DAY" for order in history["exit_orders"])
+        assert all(fill["charges_status"] == "ACTUAL" for fill in history["fills"])
+        assert sum(fill["charges"] for fill in history["fills"]) == 3
+        gross = (exit_price - price) * quantity
+        assert (gross > 0) is profitable
+        assert history["summary"]["realized_net_pnl"] == pytest.approx(gross - 3)
+        assert len(broker.orders) == (3 if scenario == "stop" else 4)
+        assert len(get("approvals")["approvals"]) == 1
+        original_orders = set(broker.orders)
+    _, restarted = factory(**settings)
+    with TestClient(restarted) as client:
+        recovered = eventually(lambda: get("execution-history"),
+                               lambda rows: (rows["reconciliation"] or {}).get("status") == "MATCHED")
+        assert recovered["summary"] == history["summary"]
+        assert set(broker.orders) == original_orders
+    print(json.dumps({"scenario": scenario, "quantity": quantity, "entry": price,
+                      "exit": exit_price, "gross": gross, "net": gross - 3,
+                      "charges": 3, "orders": len(original_orders),
+                      "requests": sum(counters.values())}))
 
 
 @pytest.mark.parametrize("breakout", [True, False])

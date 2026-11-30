@@ -5,14 +5,50 @@
 paused. This work uses disposable databases and fake transports. No authenticated
 broker calls, orders, changes to operational balances, or service restarts were
 performed. The working baseline was commit
-`30f96b285a5b5207afc60bd2d65580176532b307`.
+`4713a19d99ee4e5ecf389e18bd99c8163d09c062`.
 
-**Validation.** Focused India tests passed 88 cases in 33.33 seconds.
-The full suite passed 903 tests in 268.18 seconds with zero failures and
+**Validation.** Focused India tests passed 98 cases in 78.32 seconds.
+The full suite passed 908 tests in 307.39 seconds with zero failures and
 five PostgreSQL integration skips because no disposable DSN was configured.
-Compilation and the Git diff check passed.
+The Git diff check passed.
 
-## Factory acceptance on 30 November 2026
+## Execution-enabled factory acceptance
+
+The stateful offline fixture uses disposable SQLite files, fake credentials,
+mocked HTTP and WebSocket transports, and a socket guard against outbound
+connections. It first verifies that the production release gates refuse resume.
+The test then overrides only the static release-attestation list in its own
+process. The authenticated resume endpoint still checks all dynamic account,
+stream, cutoff and reconciliation gates. The readiness cutoff check now uses
+the same clock as the executor. No release gate was removed from the application.
+
+The successful scenarios start from ranked Nifty watches and a qualifying
+binary WebSocket tick. The actual strategy and risk services produce the
+approval, the authenticated route submits it once, and the independent worker
+processes two entry fills (1 and 38 shares) and protects each fill. The factory
+restarts with open exposure before exit and restarts again after close. Broker
+and ledger reconcile on both restarts and no duplicate orders are sent.
+
+| Scenario | Approved entry | Protective sells | Exit | Gross INR | Confirmed synthetic charges INR | Net INR |
+|---|---|---:|---|---:|---:|---:|
+| Stop loss | 39 × 102.00 | 2 | 39 × 101.50, in two fills | −19.50 | 3.00 | −22.50 |
+| Target | 39 × 102.00 | 2, cancelled before target | 39 × 104.05, in two fills | 79.95 | 3.00 | 76.95 |
+| Same-day flattening | 39 × 102.00 | 2, cancelled before flatten | 39 × 101.50 at 15:06 IST | −19.50 | 3.00 | −22.50 |
+
+These individual round trips used 46, 64 and 68 REST requests respectively,
+including restarts. The default-economics and missing-sector risk cases each
+rejected at the watch stage with zero approvals and broker writes. The paused
+factory tests separately verify the no-breakout, no-trade case.
+
+The successful tests use an offline-only 2% target and a 60-second target
+timeout. The default 0.8% target yields about INR 40 at the INR 5,000 trade
+cap before tick rounding. The conservative charge estimator includes a fixed
+INR 25 buffer per leg plus turnover charges. The default strategy failed the
+expected-net-profit gate in the execution fixture. A reviewed and viable India
+target or charge policy is an activation prerequisite. No production parameter
+was changed.
+
+## Paused factory acceptance on 30 November 2026
 
 Offline tests use the normal India application factory, actual Kite transport
 budget controller and protection worker, real signal/risk services, and fake
@@ -129,13 +165,14 @@ modifications per order. The application cap and reserve are local controls.
 
 ## Current activation blockers
 
-1. **Code defect and offline acceptance gap.** The factory test still stops
-   before live manual approval or broker writes. Prove the loaded, genuine
-   Nifty 50 to confirmed P&L flow with profitable, losing, rejected and
-   no-trade scenarios, partial fills, emergency recovery and duplicate-free
-   owned-order recovery. Complete DAY-order expiry and prior-session ownership
-   reconciliation without attaching unrelated holdings. Factory-loaded
-   request counts, protective reservations and peak rates are pending.
+1. **Code defects and offline acceptance gaps.** Complete DAY-order expiry,
+   prior-session ownership reconciliation, and recovery of unresolved orders
+   when their broker history is unavailable. Verify triggered-stop recovery,
+   target timeout recovery, emergency isolation and unfilled same-day
+   flattening in the factory. The ten-entry, 375-minute execution-enabled run, including
+   throttling, retry behavior and protective request-rate measurements, remains
+   pending. Confirm that the reviewed production strategy and charge policy
+   can pass pilot economics without changing the risk limits.
 2. **External prerequisites requiring operator action.** Provide independently
    reviewed sector classification alongside the Nifty and Kite mapping,
    security cutoffs, charge records and prior-session ownership evidence.

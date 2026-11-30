@@ -157,6 +157,13 @@ class ApiContext:
         return TradingMode.LIVE.value if self.live else TradingMode.PAPER.value
 
 
+INDIA_PRODUCTION_RELEASE_BLOCKERS = (
+    "production cross-session ownership recovery is unavailable",
+    "bounded protective gap and target timeout recovery are unavailable",
+    "India full-session REST budget has not been approved",
+)
+
+
 def _plain(value: Any) -> Any:
     return json.loads(to_json(value))
 
@@ -1518,7 +1525,7 @@ def create_app(ctx: ApiContext) -> FastAPI:
             if executor.execution_environment != "PRODUCTION":
                 blockers.append("a production execution adapter is required for live readiness")
             cutoff_check = getattr(executor.broker, "cutoff_manifest_covers", None)
-            if not callable(cutoff_check) or not cutoff_check(datetime.now(timezone.utc)):
+            if not callable(cutoff_check) or not cutoff_check(executor.clock()):
                 blockers.append("reviewed security-specific NSE cutoff manifest does not cover today")
             if not executor.broker.is_connected:
                 blockers.append("Kite account authentication has not succeeded")
@@ -1543,11 +1550,7 @@ def create_app(ctx: ApiContext) -> FastAPI:
             blockers.append("permission for external AI to receive Kite-derived data is unconfirmed")
         if not config.eod_exit_minutes or ctx.markets is None:
             blockers.append("same-day flattening requires a configured exit window and reviewed calendar")
-        blockers.extend((
-            "production cross-session ownership recovery is unavailable",
-            "bounded protective gap and target timeout recovery are unavailable",
-            "India full-session REST budget has not been approved",
-        ))
+        blockers.extend(INDIA_PRODUCTION_RELEASE_BLOCKERS)
         return {
             "market": "IN", "mode": config.mode.value,
             "live_trading_enabled": config.live_trading_enabled,
