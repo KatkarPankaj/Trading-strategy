@@ -345,7 +345,8 @@ class KiteConnectClient:
         elif endpoint.startswith("/instruments/historical/"):
             key, interval = "historical", 1 / 3
         else:
-            key, interval = "general", 0.1
+            # Leave a margin for dispatch jitter at the ten-request-per-second ceiling.
+            key, interval = "general", 0.11
         with self._rate_lock:
             now = time.monotonic()
             if method == "POST" and endpoint == "/orders/regular":

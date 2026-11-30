@@ -186,8 +186,9 @@ class SignalGenerationService:
                 started=started,
             )
         if candidate["stage"] == "SIGNAL_GENERATED" and not research_only:
+            generation_options = {"execution_only": True} if instrument_id.startswith("XNSE:") else {}
             existing = self.signal_repository.latest_for_candidate(
-                run_id, instrument_id)
+                run_id, instrument_id, **generation_options)
             if existing is not None and datetime.fromisoformat(
                     existing["evaluation_as_of"]) == evaluation_as_of:
                 return self._duplicate(existing)

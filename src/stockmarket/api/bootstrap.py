@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI
 
-from ..core.brokers import PaperBroker
+from ..core.brokers import MarketStatus, PaperBroker
 from ..core.instrument_master import bootstrap_instruments
 from ..core.personal_research import PersonalResearchService
 from ..core.market_profiles import default_research_sessions
@@ -21,6 +21,7 @@ from ..core.models import AssetClass, Instrument, TradingStatus, TradeIntent
 from ..core.observability import CheckResult, ErrorCounter, HealthMonitor
 from ..core.order_management import OrderManager
 from ..core.market_session import MarketSession
+from ..core.markets import SessionPhase
 from ..core.ai import AIAnalyst
 from ..core.ai.candidate_assessment import CandidateAssessmentService
 from ..core.autonomous_research import (
@@ -1209,7 +1210,7 @@ def _build_context(
             raise ConfigurationError(
                 "Kite production streaming requires confirmed market-data permission")
         india_live_broker = _kite_broker_from_env(
-            env, store, registry, instruments, india_execution_settings)
+            env, store, registry, instruments, india_execution_settings, clock=now)
     if india_live_broker is not None:
         if india_execution_settings.mode is not IndiaExecutionMode.LIVE_MANUAL:
             raise ConfigurationError("injected India broker is supported only in LIVE_MANUAL mode")
@@ -1236,15 +1237,22 @@ def _build_context(
                 india_live_executor, interval_seconds=monitor_interval,
                 entry_interval_seconds=entry_monitor_interval,
                 reconciliation_interval_seconds=reconciliation_interval,
-                max_backoff_seconds=monitor_backoff)
+                max_backoff_seconds=monitor_backoff, clock=now)
         except (TypeError, ValueError) as exc:
             raise ConfigurationError(f"invalid India live monitor settings: {exc}") from None
     india_candidate_watch = None
     if (india_live_executor is not None and autonomous_research is not None
             and signal_generation is not None and trade_proposals is not None
             and callable(getattr(india_live_broker, "stream_quote", None))):
+        try:
+            research_interval = int(env.get("INDIA_RESEARCH_INTERVAL_SECONDS", "0"))
+            if research_interval != 0 and not 900 <= research_interval <= 3600:
+                raise ValueError("expected 0 or an interval from 900 to 3600 seconds")
+        except (ValueError, TypeError) as exc:
+            raise ConfigurationError(f"invalid India research cadence: {exc}") from None
         india_candidate_watch = IndiaCandidateWatch(
-            india_live_executor, autonomous_research, signal_generation, trade_proposals)
+            india_live_executor, autonomous_research, signal_generation, trade_proposals,
+            research_interval_seconds=research_interval)
     return ApiContext(settings=settings, paper=paper, live=None, store=store, health=health,
                       market_watch=market_watch,
                       api_token=token, gate=gate, recovery=recovery, markets=registry, readiness=checker,
@@ -1288,7 +1296,7 @@ def _env_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
 
 def _kite_broker_from_env(env: Mapping[str, str], store: Store, registry: Any,
                           instruments: Mapping[str, Instrument],
-                          india_settings: IndiaExecutionSettings) -> KiteBrokerAdapter:
+                          india_settings: IndiaExecutionSettings, *, clock: Callable[[], datetime]) -> KiteBrokerAdapter:
     """Construct the broker graph without authenticating or making a network request."""
     master_path = (env.get("INDIA_KITE_INSTRUMENT_MASTER_FILE") or "").strip()
     expected_hash = (env.get("INDIA_KITE_INSTRUMENT_MASTER_SHA256") or "").strip().lower()
@@ -1315,12 +1323,12 @@ def _kite_broker_from_env(env: Mapping[str, str], store: Store, registry: Any,
     if len(mapping) != 50:
         raise ConfigurationError("Kite broker requires exactly 50 reviewed Nifty 50 instruments")
     client = KiteConnectClient.from_env(
-        env, KiteUsageController(store.kite_usage, KiteUsagePolicy.from_env(env)))
+        env, KiteUsageController(store.kite_usage, KiteUsagePolicy.from_env(env), clock=clock))
 
     def market_status(code: str) -> MarketStatus:
         if code != "IN":
             raise ValueError("Kite broker only supports India")
-        checked = datetime.now(timezone.utc)
+        checked = clock()
         local = checked.astimezone(ZoneInfo("Asia/Kolkata"))
         market = registry.get("IN")
         if not market.is_exchange_covered(local.date(), "XNSE"):
@@ -1342,9 +1350,9 @@ def _kite_broker_from_env(env: Mapping[str, str], store: Store, registry: Any,
     stream = KiteStreamingClient(
         url_factory=lambda: client.websocket_url(
             user_id=adapter_ref["broker"].user_id),
-        instrument_tokens={record.instrument_token for record in mapping.values()})
+        instrument_tokens={record.instrument_token for record in mapping.values()}, clock=clock)
     broker = KiteBrokerAdapter(
-        client, mapping, market_status=market_status,
+        client, mapping, market_status=market_status, clock=clock,
         max_position_value_inr=india_settings.pilot_limits.max_position_value_inr,
         stream=stream, streaming_required=True, continuous_cutoffs=cutoffs)
     adapter_ref["broker"] = broker
@@ -1396,6 +1404,7 @@ def _configured_nifty50_universe(
                         instrument.tick_size, instrument.lot_size):
                     raise ConfigurationError([
                         f"registered instrument mapping conflicts with reviewed Nifty source: {instrument.instrument_id}"])
+                instrument = replace(instrument, sector=saved.sector)
             else:
                 store.instruments.save(instrument)
             instruments[instrument.instrument_id] = instrument

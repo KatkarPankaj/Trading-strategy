@@ -1255,18 +1255,19 @@ class SignalGenerationRepository(_Repository):
         return row
 
     def latest_for_candidate(
-        self, run_id: str, candidate_id: str,
+        self, run_id: str, candidate_id: str, *, execution_only: bool = False,
     ) -> dict[str, Any] | None:
-        rows = self._db.query(
-            """SELECT * FROM generated_strategy_signals
-               WHERE run_id = ? AND candidate_id = ?
-               ORDER BY generated_at DESC, generation_id DESC LIMIT 1""",
-            (run_id, candidate_id))
-        if not rows:
-            return None
-        row = rows[0]
-        row["payload"] = json.loads(row["payload"])
-        return row
+        query = """SELECT * FROM generated_strategy_signals
+                   WHERE run_id = ? AND candidate_id = ?
+                   ORDER BY generated_at DESC, generation_id DESC"""
+        if not execution_only:
+            query += " LIMIT 1"
+        for row in self._db.query(query, (run_id, candidate_id)):
+            row["payload"] = json.loads(row["payload"])
+            if not execution_only or (row["status"] == "SIGNAL_GENERATED"
+                                      and not row["payload"].get("research_only")):
+                return row
+        return None
 
     def get_by_signal(self, signal_id: str) -> dict[str, Any] | None:
         rows = self._db.query(

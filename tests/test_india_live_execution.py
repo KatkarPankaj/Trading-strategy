@@ -834,3 +834,42 @@ def test_unconfirmed_target_cancel_stays_pending_when_open_update_repeats(tmp_pa
     assert target["status"] == "CANCEL_PENDING"
     assert ledger.exit_coordination(approval["approval_id"])["state"] == "ESCALATED"
     assert len(broker.submissions) == before
+
+
+def test_target_timeout_restores_only_remaining_quantity_after_partial_fill(tmp_path):
+    ledger, broker, service, approval = setup(tmp_path)
+    now = [NOW]
+    service = replace(service, clock=lambda: now[0],
+                      settings=replace(service.settings, target_timeout_seconds=10))
+    sent = service.submit_approved_entry(approval["approval_id"])
+    service.refresh_order(sent["order"]["client_order_id"])
+    broker.quote_value["last_price"] = 1060
+    target = service.coordinate_target_exit(approval["approval_id"])
+    assert target["status"] == "ACTIVE"
+    target_id = target["broker_order_id"]
+    broker.target_status = BrokerOrderStatus(
+        target_id, target["client_order_id"], OrderStatus.PARTIALLY_FILLED, 2, 1, 1050.0)
+    broker.position_quantity = 1
+    broker.fill_rows.append({"trade_id": "T-PARTIAL-TARGET", "order_id": target_id, "quantity": 1,
+                            "price": 1050.0, "fill_timestamp": NOW.isoformat()})
+    original_cancel = broker.cancel_order
+    cancellations = []
+
+    def cancel(order_id):
+        if order_id == target_id:
+            cancellations.append(order_id)
+            broker.target_status = BrokerOrderStatus(
+                target_id, target["client_order_id"], OrderStatus.CANCELLED, 2, 1, 1050.0)
+        else:
+            original_cancel(order_id)
+
+    broker.cancel_order = cancel
+    now[0] += timedelta(seconds=11)
+    service.refresh_protective_exits()
+    service.refresh_protective_exits()
+    service.refresh_protective_exits()
+    assert cancellations == [target_id]
+    assert ledger.episode(approval["approval_id"])["remaining_quantity"] == 1
+    restored = [row for row in ledger.exit_orders(episode_id=approval["approval_id"])
+                if row["role"] == "PROTECTIVE_STOP" and row["status"] in {"ACCEPTED", "ACTIVE"}]
+    assert len(restored) == 1 and restored[0]["quantity"] == 1

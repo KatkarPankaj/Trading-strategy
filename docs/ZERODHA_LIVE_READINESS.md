@@ -5,11 +5,64 @@
 paused. This work uses disposable databases and fake transports. No authenticated
 broker calls, orders, changes to operational balances, or service restarts were
 performed. The working baseline was commit
-`a3c22d601fa843fdd5b452afb3582e52b313f8c5`.
+`30f96b285a5b5207afc60bd2d65580176532b307`.
 
-**Validation.** Focused India tests passed 87 cases in 5.63 seconds. The full
-suite passed 897 tests in 236.53 seconds, with zero failures and five
-disposable PostgreSQL skips. Compilation and the Git diff check passed.
+**Validation.** Focused India tests passed 88 cases in 33.33 seconds.
+The full suite passed 903 tests in 268.18 seconds with zero failures and
+five PostgreSQL integration skips because no disposable DSN was configured.
+Compilation and the Git diff check passed.
+
+## Factory acceptance on 30 November 2026
+
+Offline tests use the normal India application factory, actual Kite transport
+budget controller and protection worker, real signal/risk services, and fake
+external HTTP, WebSocket, market-data and AI providers. The fixture creates a
+50-equity Nifty universe from broker-shaped CSVs. Both live flags are off and
+the live ledger starts paused. It neither injects approved proposals nor
+edits the live latch with SQL.
+
+| Case | Observed evidence |
+|---|---|
+| Breakout | The normal shortlist route ranks up to 25 candidates. The real strategy preview supplies the watch price. Eligible watches are stored without per-symbol operator input. |
+| No trade | The same factory and real strategy run against bars without a breakout. No watches or approvals are created. |
+| Real risk approval and rejection | The normal signal route produces BUY from the breakout. The normal risk route approves with independently supplied fixture sector metadata and rejects with SECTOR_UNKNOWN without it. Entry submission remains blocked. |
+| Restart | The normal factory reopens the same disposable ledgers. Persisted watches are identical after restart and approvals remain empty. |
+| Paused full session | 375 simulated minutes and 25 actual worker reconciliations produce 126 requests. The prior 235-request replay supplies a separate broker-adapter workload comparison. |
+
+The factory replay checks one provider profile, plus 25 each for funds,
+positions, holdings, order book and trades. Protection requests are zero
+because the fixture remains paused with zero exposure. The report prints the
+peak of 10 calls measured over a one-second wall-clock window in the fake
+transport. A 20-session projection for this idle profile is 2,520 REST
+requests. This is an idle baseline and omits the ten-entry workload, protective
+requests, burst failures and account-specific throttling.
+
+The fixture uses `KITE_MONTHLY_CREDIT_BUDGET=50000`,
+`KITE_HARD_STOP_PERCENT=80`, `KITE_RESERVE_PERCENT=20`,
+`INDIA_LIVE_RECONCILIATION_INTERVAL_SECONDS=900` and a separate
+`INDIA_RESEARCH_INTERVAL_SECONDS=900` in the shortlist cases. The measured
+idle session keeps scheduled research separated from the REST replay. The
+shortlist test verifies reuse within the same 15-minute bucket. A separate
+factory probe advanced the clock 15 minutes, established a different research
+run, and saw zero approvals. No deployed setting changed.
+
+The factory exposed missing market-status imports and clocks that were out of
+sync in injected-clock runs. The Kite market session, stream, usage ledger,
+broker and protection worker now use the factory clock. Nifty bootstrap
+preserves pre-registered sector classifications. India risk evaluation selects
+the committed execution signal even when a research preview shares its
+timestamp. The REST pacing margin reduced the observed peak from 11 to 10
+requests in one second in the paused fixture. The 50-name fixture
+also exposed the AI digest size requirement. The fixture uses a 32,768-character
+limit for its advisory model. Production must verify model and budget capacity
+for the reviewed universe.
+
+Target exit handling now supports a bounded opt-in
+`INDIA_LIVE_TARGET_TIMEOUT_SECONDS` of at most 60 seconds. Zero preserves the
+previous immediate-cancellation behavior. The component test advances an
+active target past its deadline after one partial fill, observes one
+cancellation, and checks that only the residual position receives a restored
+stop. The stop repricing and deployed budget settings were preserved.
 
 ## Current evidence
 
@@ -17,7 +70,7 @@ disposable PostgreSQL skips. Compilation and the Git diff check passed.
 |---|---|
 | Protection reserve | Exhausted ordinary capacity pauses new entries and defers optional full reconciliation. The monitor can still check existing exposure. Durable episode and order IDs scope reserve use for position/holding verification, managed quotes and histories, trade reconciliation, cancellation, and price-only recovery. Account-wide reads are shared records used only within a managed recovery scope. Broker sellable-quantity checks prevent assigning same-symbol operator holdings to a managed exit. Total exhaustion records a protection-capacity emergency. |
 | Event processing | Active order updates wake the independent worker. Order history is scheduled when REST fallback is due. Full optional reconciliation runs on the ordinary budget. The broker enforces reserve admission on each call. |
-| Candidate watches | Authenticated India routes run the existing Nifty 50 session research, accept one operator watch per instrument per IST session from its current ranked shortlist, and allow rejection while waiting. The worker checks a fresh cached Kite quote against the operator trigger, then calls the existing deterministic signal and risk services before queueing a manual approval. State and evaluation time survive restart. Registration requires retention permission and a reviewed cutoff. The watch worker runs separately from protection. |
+| Candidate watches | Authenticated India routes run the existing Nifty 50 session research, register one deterministic strategy watch per instrument per IST session from the current ranked shortlist, and allow rejection while waiting. The worker checks a fresh cached Kite quote against the strategy trigger, then calls the existing deterministic signal and risk services before queueing a manual approval. State and evaluation time survive restart. Registration requires retention permission and a reviewed cutoff. The watch worker runs separately from protection. |
 | Exit safety | A triggered stop may receive one price-only change if a separately reviewed slippage bound is configured. It requires current history, zero fills, a fresh quote within the bound, and matched broker ownership. The intent is persisted before the broker call. The default remains zero basis points, which disables repricing. Resting managed entries are selected for cancellation before their flattening window. A pending cancellation claim survives delayed OPEN updates. Per-episode position evaluation continues if another episode fails. |
 | Existing controls | Prior daily login, authenticated resume gate, WebSocket quote provenance, and reviewed per-security cutoffs were preserved. The operational budget, risk settings, and live flags were left unchanged. |
 
@@ -76,31 +129,32 @@ modifications per order. The application cap and reserve are local controls.
 
 ## Current activation blockers
 
-1. **Genuine application acceptance.** Run the production factory against mocked
-   external dependencies with Nifty 50 shortlist, deterministic strategy,
-   persistent watch trigger, risk, manual approval, broker fill, protection,
-   tracked exit, confirmed charges, net P&L, dashboard and restart. Prove
-   profitable, losing, rejected and no-trade cases. No case may rely on a
-   pre-approved proposal or direct database manipulation.
-2. **Recovery use cases.** Validate stop repricing against the account's
-   supported stop behavior, prove bounded target timeout and protection
-   restoration through partial fills and cancellation races, and prove
-   emergency isolation across all exposed legs. Prove cancellation and actual
-   flattening before each reviewed cutoff, and reconcile DAY-order expiry
-   and prior-session ownership from authorized durable broker evidence.
-3. **Capacity and operational consent.** Replay the actual worker with open
-   positions, ambiguous fills, throttling, disconnects and overnight recovery.
-   Approve the local cap, reserve, reconciliation interval and the stop
-   slippage policy explicitly. The simulated configuration changes no deployed
-   setting.
-4. **Operator and broker prerequisites.** Set up the app and exact redirect,
-   whitelist the fixed deployment egress IP, verify CNC, sell authorization and
-   data/order entitlements, approve permitted data uses, pin reviewed Nifty
-   constituents, Kite master and per-security NSE cutoff snapshots, and supply
-   statement/contract note and historical ownership evidence. Separately
-   authorize read-only production, demo sandbox and supervised production
-   acceptance. Sandbox LIMIT success cannot verify live stop behavior.
+1. **Code defect and offline acceptance gap.** The factory test still stops
+   before live manual approval or broker writes. Prove the loaded, genuine
+   Nifty 50 to confirmed P&L flow with profitable, losing, rejected and
+   no-trade scenarios, partial fills, emergency recovery and duplicate-free
+   owned-order recovery. Complete DAY-order expiry and prior-session ownership
+   reconciliation without attaching unrelated holdings. Factory-loaded
+   request counts, protective reservations and peak rates are pending.
+2. **External prerequisites requiring operator action.** Provide independently
+   reviewed sector classification alongside the Nifty and Kite mapping,
+   security cutoffs, charge records and prior-session ownership evidence.
+   Register the app, redirect and fixed egress IP, confirm CNC sell permission
+   and licensed data flows, and approve production budgets, cadence, and the
+   target and protective price policies separately.
+3. **Broker integration tests requiring authorization.** Authorize production
+   GET-only connectivity, sandbox LIMIT acceptance, then a supervised production
+   acceptance after offline gates pass. Verify broker stop modification,
+   cancellation, partial fills, emergency isolation, EOD flattening and
+   settlement/expiry behavior. Keep entries paused on unexplained activity.
 
+Replay the current authorized offline acceptance and exit evidence:
+
+```powershell
+.\.venv-dev\Scripts\python.exe -m pytest -q -rs -s tests/test_india_factory_acceptance.py
+.\.venv-dev\Scripts\python.exe -m pytest -q -rs tests/test_india_live_execution.py -k 'target_timeout or stop_reprice or cancel'
+.\.venv-dev\Scripts\python.exe -m pytest -q -rs
+```
 ## Preserved India pilot limits
 
 | Control | Limit |
@@ -138,8 +192,8 @@ the watch workflow. Candidate watching and research do not submit orders.
 
 | Method and route | Operator action |
 |---|---|
-| POST /india/live/candidates/shortlist | Run or retrieve current Nifty 50 session research |
-| POST /india/live/candidates/watches/{run_id}/{instrument_id} | Admit a ranked candidate using JSON containing trigger_price |
+| POST /india/live/candidates/shortlist | Run or retrieve current Nifty 50 research and register strategy-qualified watches |
+| POST /india/live/candidates/watches/{run_id}/{instrument_id} | Check a requested trigger_price against the deterministic preview |
 | GET /india/live/candidates/watches | Inspect persisted watch and approval outcomes |
 | POST /india/live/candidates/watches/{run_id}/{instrument_id}/reject | Reject a watch awaiting a trigger using operator and note |
 

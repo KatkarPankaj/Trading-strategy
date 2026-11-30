@@ -150,6 +150,10 @@ class AutonomousResearchService:
         row = self.repository.get_run(run_id)
         return None if row is None else self._response(row)
 
+    def get_run_by_idempotency_key(self, key: str) -> dict[str, Any] | None:
+        row = self.repository.get_by_key(key)
+        return self._response(row) if row is not None else None
+
     def session_run(self, universe_id: str, market: str, *, validated_selection: bool) -> dict[str, Any]:
         """Run one market-local shortlist, with bounded retries for AI/provider failures."""
         with self._session_lock:

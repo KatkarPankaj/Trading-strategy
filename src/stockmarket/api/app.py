@@ -1602,7 +1602,7 @@ def create_app(ctx: ApiContext) -> FastAPI:
         if ctx.india_candidate_watch is None:
             raise HTTPException(503, "India shortlist and watch worker are not configured")
         try:
-            return ctx.autonomous_research.session_run("IN_NIFTY50", "IN", validated_selection=False)
+            return ctx.india_candidate_watch.refresh_shortlist()
         except (AutonomousResearchError, KeyError, ValueError) as exc:
             raise HTTPException(422, str(exc)) from exc
 
@@ -1619,7 +1619,8 @@ def create_app(ctx: ApiContext) -> FastAPI:
         if ctx.india_candidate_watch is None:
             raise HTTPException(503, "India candidate watch worker is not configured")
         try:
-            return ctx.india_candidate_watch.register(run_id, instrument_id, body.trigger_price)
+            return ctx.india_candidate_watch.register_strategy_watch(
+                run_id, instrument_id, expected_trigger=body.trigger_price)
         except KeyError as exc:
             raise HTTPException(404, "unknown research run or instrument") from exc
         except (ValueError, IndiaLiveLedgerError) as exc:

@@ -569,6 +569,12 @@ class IndiaLiveExecutionService:
             if row["status"] == "FILLED" and previously_booked >= row["quantity"]:
                 continue
             status = (monitor_status or self.broker.order_status)(broker_id)
+            target_due = row["role"] == "TARGET" and self._target_timeout_due(row)
+            cancellation_needs_history = (row["status"] == "CANCEL_PENDING"
+                and self._now() - datetime.fromisoformat(row["updated_at"]) >= timedelta(seconds=15))
+            if status is None and (target_due or cancellation_needs_history):
+                status = getattr(self.broker, "authoritative_order_status",
+                                 self.broker.order_status)(broker_id)
             if status is None:
                 continue
             broker_state = (status.broker_state or "").upper()
@@ -668,6 +674,10 @@ class IndiaLiveExecutionService:
                         self.ledger.update_exit_coordination(row["episode_id"],
                             owner_token=coordination["owner_token"], state="ESCALATED",
                             detail=f"coordinated {row['role']} order {status.status.value}; protective order restoration attempted; operator review required")
+                        refreshed += 1
+                        continue
+                    if target_due and mapped in {"ACCEPTED", "PARTIALLY_FILLED"}:
+                        self._cancel_timed_out_target(row, coordination, status.filled_quantity)
                         refreshed += 1
                         continue
                     if coordination["state"] == "CANCELING_EXIT" or mapped == "CANCEL_PENDING":
@@ -864,6 +874,10 @@ class IndiaLiveExecutionService:
                 return {"status": "ESCALATED", "client_order_id": client_id,
                         "broker_order_id": str(broker_id), "quantity": quantity,
                         "reason": "EXIT_ORDER_NOT_ACCEPTED; protective restoration attempted"}
+            if reason == "TARGET" and self.settings.target_timeout_seconds:
+                return {"status": "ACTIVE", "client_order_id": client_id,
+                        "broker_order_id": str(broker_id), "quantity": quantity,
+                        "limit_price": target_limit}
             if broker_state.status is not OrderStatus.FILLED:
                 self.ledger.update_exit_order(client_id, status="CANCEL_PENDING",
                     filled_quantity=broker_state.filled_quantity)
@@ -1225,6 +1239,29 @@ class IndiaLiveExecutionService:
                 "reconciliation_status": reconciliation["status"],
                 "stream": stream,
                 "market_open": bool(market.is_open)}
+
+    def _target_timeout_due(self, order: Mapping[str, Any]) -> bool:
+        if not self.settings.target_timeout_seconds or order["status"] == "CANCEL_PENDING":
+            return False
+        coordination = self.ledger.exit_coordination(order["episode_id"])
+        if not coordination or coordination["state"] not in {"ACTIVE", "PARTIAL"}:
+            return False
+        return self._now() - datetime.fromisoformat(coordination["started_at"]) >= timedelta(
+            seconds=self.settings.target_timeout_seconds)
+
+    def _cancel_timed_out_target(self, order: Mapping[str, Any], coordination: Mapping[str, Any],
+                                 filled_quantity: int) -> None:
+        with self.ledger.entry_admission():
+            current = self.ledger.exit_coordination(order["episode_id"])
+            if not current or current["owner_token"] != coordination["owner_token"] \
+                    or current["state"] not in {"ACTIVE", "PARTIAL"}:
+                return
+            self.ledger.update_exit_coordination(order["episode_id"],
+                owner_token=current["owner_token"], state="CANCELING_EXIT",
+                detail="target timeout reached; awaiting authoritative cancellation")
+            self.ledger.update_exit_order(order["client_order_id"], status="CANCEL_PENDING",
+                                          filled_quantity=filled_quantity)
+        self.broker.cancel_order(str(order["broker_order_id"]))
 
     def _try_stop_reprice(self, episode: Mapping[str, Any], order: Mapping[str, Any]) -> bool:
         """Attempt one explicitly bounded price-only modification of the existing stop."""

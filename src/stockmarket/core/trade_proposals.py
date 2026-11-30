@@ -123,6 +123,9 @@ class TradeProposalService:
 
         generation = self.signal_generation_repository.latest_for_candidate(
             run_id, instrument_id)
+        if instrument.market == "IN" and generation and generation["payload"].get("research_only"):
+            generation = (self.signal_generation_repository.latest_for_candidate(
+                run_id, instrument_id, execution_only=True) or generation)
         if generation is None or generation.get("status") != "SIGNAL_GENERATED":
             raise ValueError(
                 "candidate has no persisted SIGNAL_GENERATED result")
