@@ -17,9 +17,9 @@ from ..persistence.repositories import KiteUsageRepository
 
 _CATEGORIES = frozenset({
     "authentication", "instrument_master", "quote", "historical", "recovery",
-    "account", "orders", "reconciliation",
+    "account", "orders", "reconciliation", "protection",
 })
-_ESSENTIAL_CATEGORIES = frozenset({"authentication", "recovery"})
+_ESSENTIAL_CATEGORIES = frozenset({"authentication", "recovery", "protection"})
 _HISTORICAL_PREFIX = "/instruments/historical/"
 _FAILURE_OUTCOMES = frozenset({
     "TIMEOUT", "CONNECTION_ERROR", "AUTHENTICATION_ERROR", "PERMISSION_ERROR",
@@ -239,6 +239,9 @@ class KiteUsageController:
         elif category == "account":
             if method != "GET" or endpoint not in {"/user/margins/equity", "/user/profile"}:
                 raise ValueError("account category may only read profile and equity margins")
+        elif category == "protection":
+            if (method, endpoint) not in {("GET", "/orders"), ("POST", "/orders/regular")}:
+                raise ValueError("protection may only check tags and place managed sell exits")
         elif category == "orders":
             if endpoint == "/orders":
                 valid = method == "GET"
@@ -254,13 +257,13 @@ class KiteUsageController:
                 raise ValueError("orders category may only use documented order lifecycle endpoints")
         elif category == "reconciliation":
             if method != "GET" or endpoint not in {
-                "/portfolio/positions", "/orders", "/trades", "/user/profile",
+                "/portfolio/positions", "/portfolio/holdings", "/orders", "/trades", "/user/profile",
             } and not (endpoint.startswith("/orders/") and endpoint.count("/") == 2):
                 raise ValueError("reconciliation category may only read orders, trades, positions, or profile")
         if category in _ESSENTIAL_CATEGORIES and not essential:
-            raise ValueError("authentication and recovery requests must be marked essential")
+            raise ValueError("authentication, recovery and protection requests must be marked essential")
         if essential and category not in _ESSENTIAL_CATEGORIES:
-            raise ValueError("only authentication and recovery requests may use the reserve")
+            raise ValueError("only authentication, recovery and protection requests may use the reserve")
         if method != method.upper() or not endpoint.startswith("/") \
                 or len(endpoint) > 160 or any(char in endpoint for char in "?#") \
                 or "://" in endpoint or "\n" in endpoint or "\r" in endpoint:

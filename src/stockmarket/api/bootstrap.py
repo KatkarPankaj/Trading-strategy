@@ -8,6 +8,7 @@ from dataclasses import asdict, replace
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI
 
@@ -62,6 +63,7 @@ from ..core.data.provider import MarketDataProvider
 from ..core.data.kite_instruments import KiteInstrumentMasterCache
 from ..core.data.kite_client import KiteConnectClient
 from ..core.data.kite_broker import KiteBrokerAdapter
+from ..core.data.nse_cutoffs import NseContinuousCutoffs
 from ..core.data.kite_stream import KiteStreamingClient
 from ..core.data.kite_usage import KiteUsageController, KiteUsagePolicy
 from ..core.data.nifty50_universe import import_nifty50_csv, build_nifty50_universe
@@ -94,7 +96,7 @@ from ..core.paper_worker import PaperWorkerLease
 from ..core.india_readiness import IndiaPaperReadiness
 from ..core.india_live import IndiaExecutionMode, IndiaExecutionSettings
 from ..core.india_live_ledger import IndiaLiveLedger
-from ..core.india_live_execution import IndiaLiveExecutionService
+from ..core.india_live_execution import IndiaLiveExecutionService, estimate_india_pilot_leg
 from ..core.india_live_monitor import IndiaLiveMonitor
 from ..core.protective_monitor import ProtectiveMonitor, ProtectiveMonitorSettings
 from ..core.outcome_feedback import OutcomeFeedbackService
@@ -1227,7 +1229,7 @@ def _build_context(
             max_monitor_age=timedelta(seconds=monitor_interval * 1.5),
             max_reconciliation_age=timedelta(
                 seconds=max(90, reconciliation_interval * 1.5)),
-            markets=registry)
+            markets=registry, entry_charge_estimator=estimate_india_pilot_leg)
         try:
             india_live_monitor = IndiaLiveMonitor(
                 india_live_executor, interval_seconds=monitor_interval,
@@ -1318,6 +1320,16 @@ def _kite_broker_from_env(env: Mapping[str, str], store: Store, registry: Any,
         phase = market.phase(checked, "XNSE")
         return MarketStatus("IN", phase is SessionPhase.REGULAR, checked, phase.value)
 
+    cutoffs = None
+    cutoff_path = env.get("INDIA_NSE_CUTOFFS_FILE")
+    if cutoff_path:
+        try:
+            cutoffs = NseContinuousCutoffs.load(
+                Path(cutoff_path), env.get("INDIA_NSE_CUTOFFS_SHA256", ""),
+                {record.trading_symbol for record in mapping.values()})
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise ConfigurationError("Invalid reviewed NSE continuous cutoff manifest") from exc
+
     adapter_ref: dict[str, KiteBrokerAdapter] = {}
     stream = KiteStreamingClient(
         url_factory=lambda: client.websocket_url(
@@ -1326,7 +1338,7 @@ def _kite_broker_from_env(env: Mapping[str, str], store: Store, registry: Any,
     broker = KiteBrokerAdapter(
         client, mapping, market_status=market_status,
         max_position_value_inr=india_settings.pilot_limits.max_position_value_inr,
-        stream=stream, streaming_required=True)
+        stream=stream, streaming_required=True, continuous_cutoffs=cutoffs)
     adapter_ref["broker"] = broker
     return broker
 

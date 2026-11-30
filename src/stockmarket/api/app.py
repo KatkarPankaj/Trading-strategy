@@ -89,6 +89,7 @@ from .schemas import (
     OrderBody,
     ProposalSubmitBody,
     IndiaLiveApprovalDecisionBody,
+    IndiaLiveConfirmedChargesBody,
     ResearchRunBody,
     ResumeBody,
     PaperLoopControlBody,
@@ -1487,46 +1488,67 @@ def create_app(ctx: ApiContext) -> FastAPI:
         return _plain({"trading_mode": ctx.mode, "ready": report.ready, "checked_at": report.checked_at,
                        "checks": report.checks})
 
-    @app.get("/india/live/readiness", dependencies=[Depends(auth)])
-    def india_live_readiness() -> dict[str, Any]:
+    def india_live_readiness(*, resuming: bool = False) -> dict[str, Any]:
         config = ctx.india_execution_settings or IndiaExecutionSettings()
         ledger = ctx.india_live_ledger
         controls = ledger.control() if ledger is not None else None
         reconciliation = ledger.reconciliation() if ledger is not None else None
         executor = ctx.india_live_executor
         blockers = list(config.readiness_blockers())
-        if executor is None:
-            blockers.append("no India execution adapter is injected; production/sandbox adapter factory is not configured")
+        if config.mode.value != "LIVE_MANUAL":
+            blockers.append("India live-manual mode is disabled")
+        if config.live_auto_enabled:
+            blockers.append("automatic live execution must be disabled")
+        if controls and controls["entries_paused"] and not resuming:
+            blockers.append("persisted India live entries are paused")
         monitor = ctx.india_live_monitor.status() if ctx.india_live_monitor is not None else None
-        monitor_health = ledger.monitor_health() if ledger is not None else None
-        if monitor is None:
-            blockers.append("independent India position/protective-order monitor is not configured")
-        elif not monitor_health or monitor_health.get("status") != "HEALTHY":
-            blockers.append("India protective monitoring has no recent healthy cycle")
-        if ctx.trade_proposals is None or executor is None:
+        if not monitor or not monitor["enabled"]:
+            blockers.append("independent India position/protective-order monitor is not running")
+        if ctx.trade_proposals is None:
             blockers.append("candidate-to-strategy-to-manual-approval pipeline is not configured")
-        blockers.extend([
-            "broker completed-order/fill/charge reconciliation is not yet complete; unresolved or pending charges must be operator reviewed",
-            "stop-limit trigger/gap failures fail closed and require operator intervention",
-            "current Kite market-data entitlement and exchange calendar/session factory need operator verification",
-        ])
-        if config.eod_exit_minutes and ctx.markets is None:
-            blockers.append("EOD exit policy is configured without a reviewed exchange calendar")
+        if executor is None:
+            blockers.append("no India execution adapter is configured")
+        else:
+            if executor.execution_environment != "PRODUCTION":
+                blockers.append("a production execution adapter is required for live readiness")
+            cutoff_check = getattr(executor.broker, "cutoff_manifest_covers", None)
+            if not callable(cutoff_check) or not cutoff_check(datetime.now(timezone.utc)):
+                blockers.append("reviewed security-specific NSE cutoff manifest does not cover today")
+            if not executor.broker.is_connected:
+                blockers.append("Kite account authentication has not succeeded")
+            stream_report = getattr(executor.broker, "stream_health", lambda: {})()
+            if not stream_report.get("healthy"):
+                blockers.append("Kite stream has no fresh market-data evidence")
+            if executor.entry_charge_estimator is None:
+                blockers.append("India live entry charge estimator is not configured")
+            for check, description in (
+                (executor.check_monitor_readiness, "protective monitoring"),
+                (executor.check_reconciliation_readiness, "broker reconciliation"),
+            ):
+                if reason := check():
+                    blockers.append(f"{description}: {reason}")
+        if ledger is None:
+            blockers.append("separate India live database is not configured for this mode")
+        elif ledger.pilot_usage()["charges_pending_fills"]:
+            blockers.append("managed fills still have pending charges")
         if not config.data_retention_permission_confirmed:
             blockers.append("Kite data retention permission is unconfirmed")
         if not config.external_ai_data_permission_confirmed:
             blockers.append("permission for external AI to receive Kite-derived data is unconfirmed")
-        if ledger is None:
-            blockers.append("separate India live database is not configured for this mode")
-        if reconciliation is None or reconciliation.get("status") != "MATCHED":
-            blockers.append("a successful broker-to-ledger reconciliation is required")
+        if not config.eod_exit_minutes or ctx.markets is None:
+            blockers.append("same-day flattening requires a configured exit window and reviewed calendar")
+        blockers.extend((
+            "production cross-session ownership recovery is unavailable",
+            "bounded protective gap and target timeout recovery are unavailable",
+            "India full-session REST budget has not been approved",
+        ))
         return {
             "market": "IN", "mode": config.mode.value,
             "live_trading_enabled": config.live_trading_enabled,
             "live_auto_enabled": config.live_auto_enabled,
             "entries_paused": controls["entries_paused"] if controls else config.entries_paused,
             "automated_enabled": controls["automated_enabled"] if controls else False,
-            "ready": False, "broker_adapter_wired": executor is not None,
+            "ready": not blockers, "broker_adapter_wired": executor is not None,
             "broker_adapter_implemented": True,
             "execution_environment": executor.execution_environment if executor is not None else None,
             "approval_decision_routes_wired": ledger is not None,
@@ -1553,6 +1575,21 @@ def create_app(ctx: ApiContext) -> FastAPI:
                 "short_selling": config.pilot_limits.allow_short_selling,
             },
         }
+
+    @app.get("/india/live/readiness", dependencies=[Depends(auth)])
+    def get_india_live_readiness() -> dict[str, Any]:
+        return india_live_readiness()
+
+    @app.post("/india/live/control/resume", dependencies=[Depends(auth)])
+    def resume_india_live_entries(body: IndiaLiveApprovalDecisionBody) -> dict[str, Any]:
+        ledger = ctx.india_live_ledger
+        if ledger is None:
+            raise HTTPException(503, "separate India live ledger is not configured")
+        with ledger.entry_admission():
+            report = india_live_readiness(resuming=True)
+            if report["blockers"]:
+                raise HTTPException(409, detail=report["blockers"])
+            return ledger.resume_entries(actor=body.operator, note=body.note)
 
     @app.get("/india/live/approvals", dependencies=[Depends(auth)])
     def india_live_approvals(status: str | None = Query(default=None),
@@ -1597,6 +1634,21 @@ def create_app(ctx: ApiContext) -> FastAPI:
                     "status": "LIVE_PILOT_REJECTED", "reason": str(exc)[:300]}
         return {"evaluation": _plain(evaluation), "approval": approval,
                 "status": "PENDING_MANUAL_APPROVAL", "order_submission": "NOT_SUBMITTED"}
+
+    @app.post("/india/live/charges/confirm", dependencies=[Depends(auth)])
+    def confirm_india_live_charges(body: IndiaLiveConfirmedChargesBody) -> dict[str, Any]:
+        if ctx.india_live_ledger is None:
+            raise HTTPException(503, "separate India live ledger is not configured")
+        try:
+            return ctx.india_live_ledger.confirm_fill_charges(
+                trade_id=body.trade_id, broker_order_id=body.broker_order_id,
+                charges=body.charges, actor=body.operator, source_reference=body.source_reference)
+        except KeyError as exc:
+            raise HTTPException(404, "managed fill not found") from exc
+        except IndiaLiveLedgerError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @app.get("/india/live/execution-history", dependencies=[Depends(auth)])
     def india_live_execution_history(limit: int = Query(default=200, ge=1, le=1000)) -> dict[str, Any]:

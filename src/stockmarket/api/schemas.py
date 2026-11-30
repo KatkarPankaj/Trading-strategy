@@ -396,6 +396,15 @@ class IndiaLiveApprovalDecisionBody(BaseModel):
         return value
 
 
+class IndiaLiveConfirmedChargesBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    trade_id: str = Field(min_length=1, max_length=100)
+    broker_order_id: str = Field(min_length=1, max_length=100)
+    charges: float = Field(ge=0, allow_inf_nan=False)
+    operator: str = Field(min_length=1, max_length=64)
+    source_reference: str = Field(min_length=1, max_length=120)
+
+
 class ResumeBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

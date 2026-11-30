@@ -16,13 +16,16 @@ NOW = datetime(2026, 11, 27, 5, 0, tzinfo=timezone.utc)
 def test_parses_kite_full_quote_packet_timestamp_and_heartbeat():
     packet = bytearray(184)
     struct.pack_into(">ii", packet, 0, 1234, 12_345)  # token, paise price
-    struct.pack_into(">I", packet, 40, int(NOW.timestamp()))
+    struct.pack_into(">I", packet, 60, int(NOW.timestamp()))
     frame = struct.pack(">HH", 1, len(packet)) + packet
     parsed = KiteStreamingClient.parse_quote_frame(frame, received_at=NOW)
     assert len(parsed) == 1
     assert parsed[0].instrument_token == 1234
     assert parsed[0].last_price == 123.45
     assert parsed[0].timestamp == NOW
+    ltp = struct.pack(">ii", 1234, 12_345)
+    assert KiteStreamingClient.parse_quote_frame(
+        struct.pack(">HH", 1, len(ltp)) + ltp, received_at=NOW) == ()
 
 
 def test_parses_order_events_and_does_not_retain_provider_error_text():
@@ -63,7 +66,10 @@ def test_reconnect_resubscribes_and_never_exposes_socket_url():
         async def __anext__(self):
             if self.first:
                 self.first = False
-                return b"\x00"  # provider heartbeat
+                packet = bytearray(184)
+                struct.pack_into(">ii", packet, 0, 1, 12_345)
+                struct.pack_into(">I", packet, 60, int(time.time()))
+                return struct.pack(">HH", 1, len(packet)) + packet
             if self.drop_after_heartbeat:
                 self.drop_after_heartbeat = False
                 await asyncio.sleep(0.02)
@@ -105,7 +111,8 @@ def test_reconnect_resubscribes_and_never_exposes_socket_url():
     stream.start()
     assert stream.wait_until_connected(timeout=2)
     deadline = time.monotonic() + 2
-    while stream.health()["reconnect_count"] < 1 and time.monotonic() < deadline:
+    while (stream.health()["reconnect_count"] < 1 or not stream.health()["healthy"]) \
+            and time.monotonic() < deadline:
         time.sleep(0.01)
     assert stream.health()["healthy"] is True
     expected_subscription = [
@@ -118,3 +125,20 @@ def test_reconnect_resubscribes_and_never_exposes_socket_url():
     health_json = json.dumps(stream.health())
     assert "secret-token" not in health_json
     assert "access_token=secret" not in health_json
+
+
+def test_heartbeat_and_stale_ticks_do_not_make_stream_ready():
+    stream = KiteStreamingClient(url_factory=lambda: "wss://synthetic.invalid",
+                                 instrument_tokens={1}, clock=lambda: NOW)
+    stream._connected = True
+    stream.process_message(b"\x00")
+    packet = bytearray(184)
+    struct.pack_into(">ii", packet, 0, 1, 12_345)
+    struct.pack_into(">I", packet, 60, int(NOW.timestamp()) - 31)
+    stream.process_message(struct.pack(">HH", 1, len(packet)) + packet)
+    assert not stream.health()["healthy"]
+    assert not stream.wait_until_connected(timeout=0)
+    struct.pack_into(">I", packet, 60, int(NOW.timestamp()))
+    stream.process_message(struct.pack(">HH", 1, len(packet)) + packet)
+    assert stream.health()["healthy"]
+    assert stream.wait_until_connected(timeout=0)

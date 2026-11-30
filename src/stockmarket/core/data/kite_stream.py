@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 from urllib.parse import urlencode
-from zoneinfo import ZoneInfo
+from .kite_client import parse_kite_timestamp
 
 from ..models import OrderStatus
 from ..brokers import BrokerOrderStatus
@@ -61,6 +61,7 @@ class KiteStreamingClient:
         self._guard = threading.RLock()
         self._stop = threading.Event()
         self._ready = threading.Event()
+        self.order_updates = threading.Event()
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._socket: Any = None
@@ -106,7 +107,10 @@ class KiteStreamingClient:
         with self._guard:
             last = self._last_message_at
             age = None if last is None else max(0.0, (now - last).total_seconds())
-            healthy = bool(self._connected and last and age is not None and age <= 15.0)
+            healthy = self._connected and self._last_error == "" and any(
+                0 <= (now - quote.timestamp).total_seconds() <= 30
+                and 0 <= (now - quote.received_at).total_seconds() <= 30
+                for quote in self._quotes.values())
             return {"connected": self._connected, "healthy": healthy,
                     "last_message_at": last.isoformat() if last else None,
                     "last_message_age_seconds": age,
@@ -119,14 +123,15 @@ class KiteStreamingClient:
             item = self._quotes.get(instrument_token)
         if item is None:
             return None
-        age = (self._now() - item.received_at).total_seconds()
-        return item if 0 <= age <= max_age_seconds else None
+        now = self._now()
+        return item if (0 <= (now - item.received_at).total_seconds() <= max_age_seconds
+                        and 0 <= (now - item.timestamp).total_seconds() <= max_age_seconds) else None
 
     def order_status(self, broker_order_id: str, *, max_age_seconds: float = 15.0
                      ) -> BrokerOrderStatus | None:
         with self._guard:
             item = self._orders.get(str(broker_order_id))
-        if item is None or not self.health()["healthy"]:
+        if item is None or not self.health()["connected"]:
             return None
         age = (self._now() - item.received_at).total_seconds()
         return item.status if 0 <= age <= max_age_seconds else None
@@ -141,8 +146,11 @@ class KiteStreamingClient:
                 return
             quotes = self.parse_quote_frame(message, received_at=received)
             with self._guard:
-                self._quotes.update({item.instrument_token: item for item in quotes})
+                self._quotes.update({item.instrument_token: item for item in quotes
+                                     if item.instrument_token in self._tokens})
                 self._last_message_at = received
+            if self.health()["healthy"]:
+                self._ready.set()
             return
         if not isinstance(message, str) or len(message) > 256_000:
             raise ValueError("Kite stream text event is invalid")
@@ -164,6 +172,7 @@ class KiteStreamingClient:
         event = self._parse_order_event(row, received)
         with self._guard:
             self._orders[event.broker_order_id] = _OrderEvent(event, received)
+            self.order_updates.set()
 
     @staticmethod
     def parse_quote_frame(frame: bytes, *, received_at: datetime) -> tuple[KiteStreamQuote, ...]:
@@ -186,13 +195,14 @@ class KiteStreamingClient:
             token, last_raw = struct.unpack_from(">ii", packet, 0)
             if token <= 0 or last_raw < 0:
                 raise ValueError("Kite quote packet identity or price is invalid")
-            exchange_time = received_at
-            if length == 184:
-                # Kite full packet: timestamp follows token, price, quantities,
-                # volume, OI and OI high/low (offset 40).
-                epoch = struct.unpack_from(">I", packet, 40)[0]
-                if epoch:
-                    exchange_time = datetime.fromtimestamp(epoch, timezone.utc)
+            # A live execution quote must carry the exchange timestamp. LTP
+            # and quote-mode packets omit it, and receipt time cannot replace it.
+            if length != 184:
+                continue
+            epoch = struct.unpack_from(">I", packet, 60)[0]
+            if not epoch:
+                continue
+            exchange_time = datetime.fromtimestamp(epoch, timezone.utc)
             last_price = last_raw / 100.0
             if not math.isfinite(last_price) or last_price <= 0:
                 raise ValueError("Kite quote price is invalid")
@@ -206,6 +216,7 @@ class KiteStreamingClient:
 
     async def _run(self) -> None:
         backoff = self._min_backoff
+        connected_before = False
         while not self._stop.is_set():
             try:
                 factory = self._connect_factory
@@ -221,9 +232,11 @@ class KiteStreamingClient:
                     with self._guard:
                         self._connected = True
                         self._last_error = ""
-                        self._last_message_at = self._now()
-                        self._reconnect_count += 1 if self._ready.is_set() else 0
-                    self._ready.set()
+                        self._last_message_at = None
+                        self._quotes.clear()
+                        self._orders.clear()
+                        self._reconnect_count += int(connected_before)
+                        connected_before = True
                     backoff = self._min_backoff
                     async for message in ws:
                         if self._stop.is_set():
@@ -243,6 +256,7 @@ class KiteStreamingClient:
                 with self._guard:
                     self._connected = False
                     self._socket = None
+                    self._ready.clear()
         with self._guard:
             self._connected = False
 
@@ -264,7 +278,9 @@ class KiteStreamingClient:
                 or quantity < 1 or isinstance(filled, bool) or not isinstance(filled, int) \
                 or not 0 <= filled <= quantity:
             raise ValueError("Kite order update identity or quantities are invalid")
-        if filled >= quantity:
+        if raw in {"CANCELLED", "REJECTED"}:
+            status = statuses[raw]
+        elif filled >= quantity:
             status = OrderStatus.FILLED
         elif filled > 0:
             status = OrderStatus.PARTIALLY_FILLED
@@ -277,7 +293,10 @@ class KiteStreamingClient:
             raise ValueError("Kite order update average price is invalid")
         return BrokerOrderStatus(order_id, client_id, status, quantity, filled,
                                  float(average) if average is not None else None,
-                                 broker_state=raw)
+                                 broker_state=raw, updated_at=parse_kite_timestamp(
+                                     row.get("exchange_update_timestamp")
+                                     or row.get("exchange_timestamp")
+                                     or row.get("order_timestamp") or received_at))
 
     def _now(self) -> datetime:
         now = self._clock()

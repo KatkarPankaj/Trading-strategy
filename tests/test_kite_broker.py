@@ -258,3 +258,87 @@ def test_missing_broker_quote_timestamp_fails_closed():
     fake.quote_timestamp_missing = True
     with pytest.raises(BrokerRejected, match="timestamp is missing"):
         adapter.submit_order(make_order())
+
+
+def test_full_session_idle_rest_count_with_real_monitor_and_broker_adapter():
+    import struct
+
+    from stockmarket.core.data.kite_stream import KiteStreamingClient
+    from stockmarket.core.india_live import IndiaExecutionSettings
+    from stockmarket.core.india_live_execution import IndiaLiveExecutionService
+    from stockmarket.core.india_live_ledger import IndiaLiveLedger
+    from stockmarket.core.india_live_monitor import IndiaLiveMonitor
+    from stockmarket.core.persistence.database import SQLiteDatabase
+
+    fake = FakeKite()
+    fake.environment = "production"
+    fake.request_budget_status = lambda: {"remaining_nonessential_budget": 270 - len(fake.calls)}
+    now = [datetime(2026, 11, 26, 3, 45, tzinfo=timezone.utc)]
+    stream = KiteStreamingClient(url_factory=lambda: "wss://synthetic.invalid",
+                                 instrument_tokens={12345}, clock=lambda: now[0])
+    stream._connected = True
+    record = KiteInstrumentRecord("NSE", "SYNTH", 12345, "NSE", "", 1, 0.05, "EQ", {})
+    adapter = KiteBrokerAdapter(
+        fake, {"XNSE:SYNTH": record}, clock=lambda: now[0],
+        market_status=lambda market: MarketStatus(market, True, now[0], "REGULAR"),
+        stream=stream, streaming_required=True)
+    adapter.connect()
+
+    db = SQLiteDatabase()
+    try:
+        ledger = IndiaLiveLedger(db, clock=lambda: now[0])
+        service = IndiaLiveExecutionService(
+            IndiaExecutionSettings(), ledger, adapter, clock=lambda: now[0],
+            max_reconciliation_age=timedelta(minutes=16))
+        monitor = IndiaLiveMonitor(service, clock=lambda: now[0],
+                                   reconciliation_interval_seconds=900)
+        packet = bytearray(184)
+        struct.pack_into(">ii", packet, 0, 12345, 12_345)
+        for _ in range(4500):
+            struct.pack_into(">I", packet, 60, int(now[0].timestamp()))
+            stream.process_message(struct.pack(">HH", 1, len(packet)) + packet)
+            outcome = monitor.run_once()
+            assert outcome["status"] == "HEALTHY", outcome
+            now[0] += timedelta(seconds=5)
+        assert len(fake.calls) == 126
+        assert not fake.submissions
+        assert not any(endpoint.startswith("/orders/") for _, endpoint, _ in fake.calls)
+    finally:
+        db.close()
+
+
+def test_reviewed_cutoff_rejects_unverified_date_and_cas_order(tmp_path):
+    import hashlib
+    import json
+
+    from stockmarket.core.data.nse_cutoffs import NseContinuousCutoffs
+
+    source = tmp_path / "reviewed-cutoffs.json"
+    data = {
+        "valid_from": "2026-11-26", "valid_through": "2026-11-26",
+        "source": "https://www.nseindia.com/static/products-services/closing-auction-session",
+        "continuous_close_ist": {"SYNTH": "15:15", "OTHER": "15:30"},
+    }
+    source.write_text(json.dumps(data), encoding="utf-8")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    cutoffs = NseContinuousCutoffs.load(source, digest, {"SYNTH", "OTHER"})
+    with pytest.raises(ValueError, match="checksum"):
+        NseContinuousCutoffs.load(source, "0" * 64, {"SYNTH", "OTHER"})
+    when = [datetime(2026, 11, 26, 9, 45, tzinfo=timezone.utc)]
+    fake = FakeKite()
+    fake.environment = "production"
+    mapping = {
+        f"XNSE:{symbol}": KiteInstrumentRecord("NSE", symbol, token, "NSE", "", 1, 0.05, "EQ", {})
+        for token, symbol in ((12345, "SYNTH"), (67890, "OTHER"))
+    }
+    broker = KiteBrokerAdapter(
+        fake, mapping, clock=lambda: when[0], continuous_cutoffs=cutoffs,
+        market_status=lambda market: MarketStatus(market, True, when[0], "REGULAR"))
+    broker.connect()
+    assert not broker.instrument_market_status("XNSE:SYNTH").is_open
+    assert broker.instrument_market_status("XNSE:OTHER").is_open
+    with pytest.raises(BrokerRejected, match="session is not open"):
+        broker.submit_order(make_order())
+    when[0] += timedelta(days=1)
+    assert broker.instrument_market_status("XNSE:OTHER").session == "CONTINUOUS_CUTOFF_UNVERIFIED"
+    assert fake.submissions == 0

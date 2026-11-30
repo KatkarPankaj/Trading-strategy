@@ -414,9 +414,15 @@ def _overview(client: ApiClient, health: Any, activity: dict[str, Any] | None,
                     st.info("LIVE_TRADING_ENABLED is false. This configuration cannot submit a real order.")
                 for blocker in india_live.get("blockers", []):
                     st.markdown(f"- {blocker}")
-                st.caption("Pilot limits (when separately implemented and approved): ₹10,000 capital, "
-                           "₹2,000 max position, 1 position, 3 trades/day, ₹100 daily loss, "
-                           "₹500 cumulative loss. Long-only cash equities.")
+                limits = india_live.get("pilot_limits") or {}
+                if limits:
+                    st.caption(
+                        f"Pilot limits in INR. Capital {limits['capital_allocation_inr']:,.0f}, "
+                        f"per entry {limits['max_position_value_inr']:,.0f}, "
+                        f"{limits['max_concurrent_positions']} positions, "
+                        f"{limits['max_trades_per_day']} entries per day, "
+                        f"daily loss {limits['daily_loss_limit_inr']:,.0f}, "
+                        f"cumulative loss {limits['cumulative_pilot_loss_limit_inr']:,.0f}.")
         else:
             st.info("Research is advisory. A signal is not an order; paper orders require risk approval.")
     with st.expander("Detailed health and readiness"):

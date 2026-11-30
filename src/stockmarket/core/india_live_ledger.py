@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import json
 import math
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 from uuid import uuid4
 
 from .india_live import pending_approval_identity
@@ -388,6 +389,14 @@ class IndiaLiveLedger:
             row["details"] = json.loads(row["details"])
         return rows
 
+    @contextmanager
+    def entry_admission(self) -> Iterator[None]:
+        """Serialize risk admission with approval and submission reservation."""
+        with self.db.transaction():
+            self.db.execute(
+                "UPDATE india_live_risk_lock SET revision = revision + 1 WHERE singleton = 1")
+            yield
+
     def begin_order_submission(self, approval_id: str) -> tuple[dict[str, Any], bool]:
         """Write the submission intent before any broker call; never replay it on restart."""
         approval = self.get_approval(approval_id)
@@ -490,6 +499,83 @@ class IndiaLiveLedger:
                         {"broker_order_id": broker_order_id, "quantity": quantity,
                          "price": float(price), "charges": float(charges)})
         return True
+
+    def booked_exit_quantity(self, broker_order_id: str) -> int:
+        rows = self.db.query(
+            """SELECT COALESCE(SUM(e.quantity), 0) AS quantity
+               FROM india_live_episode_exits e
+               JOIN india_live_fills f ON f.trade_id = e.trade_id
+               WHERE f.broker_order_id = ?""", (broker_order_id,))
+        return int(rows[0]["quantity"])
+
+    def resume_entries(self, *, actor: str, note: str) -> dict[str, Any]:
+        return self._set_control(actor=actor, action="RESUME_ENTRIES", note=note,
+                                 entries_paused=False)
+
+    def confirm_fill_charges(self, *, trade_id: str, broker_order_id: str,
+                             charges: float, actor: str, source_reference: str) -> dict[str, Any]:
+        """Apply one authorized statement line to its existing managed fill."""
+        if not self._data_retention_permitted:
+            raise IndiaLiveLedgerError("KITE_DATA_RETENTION_PERMISSION_UNCONFIRMED")
+        actor = self._required_text(actor, "actor", 64)
+        source_reference = self._required_text(source_reference, "source_reference", 120)
+        if isinstance(charges, bool) or not math.isfinite(charges) or charges < 0:
+            raise ValueError("confirmed charges must be finite and nonnegative")
+        with self.entry_admission():
+            fills = self.db.query(
+                "SELECT * FROM india_live_fills WHERE trade_id = ? AND broker_order_id = ?",
+                (trade_id, broker_order_id))
+            if not fills:
+                raise KeyError(trade_id)
+            fill = fills[0]
+            payload = json.loads(fill["payload"])
+            if payload.get("charges_status") == "ACTUAL" and float(fill["charges"]) != charges:
+                raise IndiaLiveLedgerError("CONFIRMED_CHARGES_CONFLICT")
+            entries = self.db.query(
+                "SELECT episode_id FROM india_live_episode_entries WHERE trade_id = ?", (trade_id,))
+            exits = self.db.query(
+                "SELECT episode_id FROM india_live_episode_exits WHERE trade_id = ?", (trade_id,))
+            if len(entries) + len(exits) != 1:
+                raise IndiaLiveLedgerError("FILL_EPISODE_ATTRIBUTION_UNRESOLVED")
+            episode_id = (entries or exits)[0]["episode_id"]
+            if payload.get("charges_status") == "ACTUAL":
+                return self.episode(episode_id)
+            payload.update(charges=charges, charges_status="ACTUAL")
+            self.db.execute(
+                "UPDATE india_live_fills SET charges = ?, payload = ? WHERE trade_id = ?",
+                (charges, json.dumps(payload, sort_keys=True), trade_id))
+            if entries:
+                self.db.execute(
+                    "UPDATE india_live_episode_entries SET charges = ?, charges_status = 'ACTUAL' WHERE trade_id = ?",
+                    (charges, trade_id))
+            else:
+                self.db.execute(
+                    "UPDATE india_live_episode_exits SET charges = ?, charges_status = 'ACTUAL' WHERE trade_id = ?",
+                    (charges, trade_id))
+            entry_costs = self.db.query(
+                "SELECT charges, charges_status FROM india_live_episode_entries WHERE episode_id = ?",
+                (episode_id,))
+            exit_costs = self.db.query(
+                "SELECT charges, charges_status FROM india_live_episode_exits WHERE episode_id = ?",
+                (episode_id,))
+            entry_sources = {row["charges_status"] for row in entry_costs}
+            entry_status = "ACTUAL" if entry_sources == {"ACTUAL"} else (
+                "PENDING" if "PENDING" in entry_sources else "ESTIMATED")
+            entry_total = sum(float(row["charges"]) for row in entry_costs)
+            net = None
+            episode = self.episode(episode_id)
+            if episode["status"] == "CLOSED" and entry_status == "ACTUAL" \
+                    and exit_costs and all(row["charges_status"] == "ACTUAL" for row in exit_costs):
+                net = (float(episode["realized_gross_pnl"]) - entry_total
+                       - sum(float(row["charges"]) for row in exit_costs))
+            self.db.execute(
+                """UPDATE india_live_episodes SET entry_charges = ?, entry_charges_status = ?,
+                   realized_net_pnl = ?, updated_at = ? WHERE episode_id = ?""",
+                (entry_total, entry_status, net, self._now(), episode_id))
+            self._event(actor, "FILL_CHARGES_CONFIRMED", trade_id,
+                        {"source_reference": source_reference, "broker_order_id": broker_order_id,
+                         "charges": charges})
+            return self.episode(episode_id)
 
     def pilot_usage(self) -> dict[str, float | int]:
         """Conservative India-only entry, exposure and charge usage from the live ledger."""

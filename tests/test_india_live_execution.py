@@ -279,7 +279,6 @@ def test_dashboard_manual_approval_submits_through_injected_mock(tmp_path):
 def test_deterministic_manual_acceptance_to_dashboard_confirmed_net_pnl(tmp_path):
     """Synthetic ranked candidate -> risk proposal -> human approval -> broker -> dashboard."""
     ledger, broker, service, _ = setup(tmp_path)
-    broker.fill_rows[0]["charges"] = 4.2
 
     class RankedCandidateStrategy:
         def evaluate(self, run_id, candidate_id, *, evaluation_as_of=None):
@@ -322,8 +321,23 @@ def test_deterministic_manual_acceptance_to_dashboard_confirmed_net_pnl(tmp_path
         broker.position_quantity = 0
         broker.fill_rows.append({"trade_id": "T-ACCEPTANCE-EXIT",
             "order_id": stop["broker_order_id"], "quantity": 2, "price": 1020.0,
-            "charges": 3.0, "exchange_timestamp": NOW.isoformat()})
+            "fill_timestamp": "2026-11-26 13:30:01"})
         service.refresh_protective_exits()
+
+        assert ledger.episode(approval_id)["realized_net_pnl"] is None
+        for trade_id, broker_id, charges in (
+            ("T-1", "B-1", 4.2),
+            ("T-ACCEPTANCE-EXIT", stop["broker_order_id"], 3.0),
+        ):
+            body = {"trade_id": trade_id, "broker_order_id": broker_id, "charges": charges,
+                    "operator": "synthetic-reviewer", "source_reference": "synthetic-statement"}
+            confirmed = client.post("/india/live/charges/confirm", headers=headers, json=body)
+            assert confirmed.status_code == 200, confirmed.text
+            repeated = client.post("/india/live/charges/confirm", headers=headers, json=body)
+            assert repeated.status_code == 200, repeated.text
+            body["charges"] += 1
+            conflict = client.post("/india/live/charges/confirm", headers=headers, json=body)
+            assert conflict.status_code == 409, conflict.text
 
         history = client.get("/india/live/execution-history", headers=headers)
         assert history.status_code == 200
@@ -424,6 +438,7 @@ def test_fill_uses_conservative_charge_estimate_without_broker_charge_resolver(t
 def test_protective_stop_fill_closes_episode_and_records_actual_net_pnl(tmp_path):
     ledger, broker, service, approval = setup(tmp_path)
     broker.fill_rows[0]["charges"] = 4.2
+    broker.fill_rows[0]["fill_timestamp"] = "2026-11-26 13:30:01"
     sent = service.submit_approved_entry(approval["approval_id"])
     service.refresh_order(sent["order"]["client_order_id"])
     stop = ledger.exit_orders(episode_id=approval["approval_id"])[0]
@@ -438,6 +453,7 @@ def test_protective_stop_fill_closes_episode_and_records_actual_net_pnl(tmp_path
                       "unresolved_submissions": 0}
     assert episode["status"] == "CLOSED"
     assert episode["remaining_quantity"] == 0
+    assert episode["opened_at"] == "2026-11-26T08:00:01+00:00"
     assert episode["realized_gross_pnl"] == -58.0
     assert episode["realized_net_pnl"] == -65.2
     assert ledger.execution_summary()["realized_net_pnl"] == -65.2
@@ -445,6 +461,9 @@ def test_protective_stop_fill_closes_episode_and_records_actual_net_pnl(tmp_path
     assert ledger.pilot_usage()["daily_charges_inr"] == 7.2
     assert ledger.pilot_usage()["cumulative_pilot_loss_inr"] == 65.2
     assert service.refresh_protective_exits()["fills_recorded"] == 0
+    before = ledger.exit_orders(episode_id=approval["approval_id"])
+    service.refresh_order(sent["order"]["client_order_id"])
+    assert ledger.exit_orders(episode_id=approval["approval_id"]) == before
 
 
 def test_target_exit_owns_episode_cancels_stop_and_submits_one_limit(tmp_path):
@@ -685,3 +704,25 @@ def test_ambiguous_submit_restart_recovers_order_without_retry(tmp_path):
     assert report == {"recovered": 1, "unresolved": 0, "conflicts": 0}
     assert restarted_ledger.orders()[0]["broker_order_id"] == "B-1"
     assert len(broker.submissions) == 1
+
+
+def test_resume_route_requires_auth_and_keeps_ledger_paused_when_readiness_fails(tmp_path):
+    ledger = IndiaLiveLedger(SQLiteDatabase(str(tmp_path / "paused-live.db")),
+                             data_retention_permitted=True)
+    context = ApiContext(
+        settings=SimpleNamespace(), paper=SimpleNamespace(mode=TradingMode.PAPER),
+        live=None, store=SimpleNamespace(), health=None, api_token=Secret("synthetic-token"),
+        india_live_ledger=ledger)
+    try:
+        with TestClient(create_app(context)) as client:
+            body = {"operator": "reviewer", "note": "offline readiness check"}
+            path = "/india/live/control/resume"
+            unauthorized = client.post(path, json=body)
+            assert unauthorized.status_code in {401, 403}
+            response = client.post(path, json=body,
+                                   headers={"Authorization": "Bearer synthetic-token"})
+            assert response.status_code == 409
+            assert "India live-manual mode is disabled" in response.json()["detail"]
+            assert ledger.control()["entries_paused"] is True
+    finally:
+        ledger.db.close()

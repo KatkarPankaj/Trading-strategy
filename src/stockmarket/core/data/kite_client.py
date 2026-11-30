@@ -24,6 +24,14 @@ _API_BASE = "https://api.kite.trade"
 _LOGIN_BASE = "https://kite.zerodha.com/connect/login"
 _SANDBOX_API_BASE = "https://sandbox.kite.trade"
 _SANDBOX_LOGIN_BASE = "https://sandbox.kite.trade/connect/login"
+
+
+def parse_kite_timestamp(value: datetime | str) -> datetime:
+    """Interpret Kite's offset-free exchange timestamps as India local time."""
+    parsed = value if isinstance(value, datetime) else datetime.fromisoformat(value)
+    if parsed.utcoffset() is None:
+        return parsed.replace(tzinfo=ZoneInfo("Asia/Kolkata"))
+    return parsed
 _MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 
 
@@ -229,6 +237,10 @@ class KiteConnectClient:
             for k, v in form.items()
         ):
             raise ValueError("Kite form values must be scalar values")
+        if category == "protection" and method == "POST" and (
+                not form or form.get("transaction_type") != "SELL"
+                or form.get("product") != "CNC" or form.get("exchange") != "NSE"):
+            raise ValueError("the protection reserve only permits NSE CNC sell orders")
         encoded = urlencode(query or {}, doseq=True)
         body = urlencode(form or {}).encode("utf-8") if form is not None else None
         response = self._send(

@@ -50,6 +50,7 @@ class IndiaLiveMonitor:
         self._last_result: dict[str, Any] | None = None
         self._last_entry_run: datetime | None = None
         self._last_reconciliation: datetime | None = None
+        self._last_stream_state: tuple[bool, int] | None = None
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -65,6 +66,8 @@ class IndiaLiveMonitor:
 
     def stop(self, timeout: float = 30.0) -> bool:
         self._stop.set()
+        if updates := getattr(self.executor.broker, "order_updates", None):
+            updates.set()
         thread = self._thread
         if thread is not None:
             thread.join(timeout=max(0.1, min(float(timeout), 30.0)))
@@ -90,8 +93,25 @@ class IndiaLiveMonitor:
                 now = self._now()
                 entries_due = self._due(now, self._last_entry_run,
                                         self.entry_interval_seconds)
+                updates = getattr(self.executor.broker, "order_updates", None)
+                if updates is not None and updates.is_set():
+                    updates.clear()
+                    entries_due = True
                 reconciliation_due = self._due(now, self._last_reconciliation,
                                                self.reconciliation_interval_seconds)
+                stream_reader = getattr(self.executor.broker, "stream_health", None)
+                if callable(stream_reader):
+                    stream_state = stream_reader()
+                    if stream_state.get("required"):
+                        observed = (bool(stream_state.get("healthy")),
+                                    int(stream_state.get("reconnect_count", 0)))
+                        if self._last_stream_state is not None and observed != self._last_stream_state:
+                            reconciliation_due = True
+                        self._last_stream_state = observed
+                if reconciliation_due:
+                    # Record the attempt before I/O so a persistent outage cannot turn
+                    # a failed reconciliation into an unbounded REST retry loop.
+                    self._last_reconciliation = now
                 deferred: list[str] = []
                 full_reconciliation = reconciliation_due
                 refresh_entries = entries_due
@@ -137,8 +157,6 @@ class IndiaLiveMonitor:
                     raise RuntimeError("KITE_STREAM_UNHEALTHY_AFTER_REST_FALLBACK")
                 if refresh_entries:
                     self._last_entry_run = now
-                if full_reconciliation:
-                    self._last_reconciliation = now
                 result = {**result, "cadence": self.cadence_status(),
                           "budget_deferred": deferred}
             except Exception as exc:
@@ -210,5 +228,6 @@ class IndiaLiveMonitor:
                     delay = min(self.interval_seconds * multiplier, self.max_backoff_seconds)
             else:
                 delay = self.interval_seconds
-            self._stop.wait(delay)
+            updates = getattr(self.executor.broker, "order_updates", None)
+            (updates if updates is not None else self._stop).wait(delay)
 

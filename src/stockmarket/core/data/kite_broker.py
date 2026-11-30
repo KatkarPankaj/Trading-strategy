@@ -18,9 +18,10 @@ from ..brokers import (
 )
 from ..models import OrderSide, OrderStatus, OrderType, PositionSide, TradeIntent
 from ..order_management import BrokerRejected, ManagedOrder
-from .kite_client import KiteConnectError
+from .kite_client import KiteConnectError, parse_kite_timestamp
 from .kite_instruments import KiteInstrumentRecord
 from .kite_stream import KiteStreamingClient
+from .nse_cutoffs import NseContinuousCutoffs
 
 
 class KiteAPI(Protocol):
@@ -44,6 +45,7 @@ _STATUS = {
     "COMPLETE": OrderStatus.FILLED,
     "CANCELLED": OrderStatus.CANCELLED,
     "REJECTED": OrderStatus.REJECTED,
+    "CANCEL PENDING": OrderStatus.CANCEL_PENDING,
 }
 
 
@@ -65,6 +67,7 @@ class KiteBrokerAdapter(BrokerAdapter):
         max_position_value_inr: float = 5_000,
         stream: KiteStreamingClient | None = None,
         streaming_required: bool = False,
+        continuous_cutoffs: NseContinuousCutoffs | None = None,
     ) -> None:
         self._client = client
         self._instruments = dict(instruments)
@@ -75,6 +78,7 @@ class KiteBrokerAdapter(BrokerAdapter):
         if len(self._by_exchange_symbol) != len(self._instruments):
             raise BrokerConfigError("Kite instrument mapping contains duplicate exchange symbols")
         self._market_status = market_status
+        self._continuous_cutoffs = continuous_cutoffs
         self._clock = clock
         self._quote_timestamp = quote_timestamp
         if not isinstance(max_quote_age, timedelta) or max_quote_age <= timedelta(0):
@@ -131,9 +135,13 @@ class KiteBrokerAdapter(BrokerAdapter):
                     "connected": False, "error": "KITE_STREAM_NOT_CONFIGURED"}
         return {"required": self._streaming_required, **self._stream.health()}
 
-    def require_stream_healthy(self) -> None:
+    def require_stream_healthy(self, instrument_id: str | None = None) -> None:
         if self._streaming_required and not self.stream_health().get("healthy"):
             raise KiteReconciliationError("KITE_STREAM_UNHEALTHY")
+        if self._streaming_required and self._stream is not None and instrument_id is not None:
+            token = self._verified_instrument(instrument_id).instrument_token
+            if self._stream.quote(token, max_age_seconds=self._max_quote_age.total_seconds()) is None:
+                raise KiteReconciliationError("KITE_INSTRUMENT_STREAM_QUOTE_STALE")
 
     def account(self) -> BrokerAccount:
         self._require_connected()
@@ -233,7 +241,7 @@ class KiteBrokerAdapter(BrokerAdapter):
 
     def submit_order(self, order: ManagedOrder) -> str:
         self._require_connected()
-        session = self.market_status("IN")
+        session = self.instrument_market_status(order.instrument_id)
         if not session.is_open:
             raise BrokerRejected("India exchange session is not open")
         now = self._clock()
@@ -251,7 +259,8 @@ class KiteBrokerAdapter(BrokerAdapter):
             raise BrokerRejected("order side does not match trade intent")
         if order.order_type not in {OrderType.LIMIT, OrderType.STOP_LIMIT}:
             raise BrokerRejected("India pilot accepts LIMIT or stop-limit orders only")
-        if order.limit_price is None or order.quantity * order.limit_price > self._max_position_value_inr:
+        if order.limit_price is None or (order.side is OrderSide.BUY
+                and order.quantity * order.limit_price > self._max_position_value_inr):
             raise BrokerRejected("order exceeds the configured India maximum position value")
         self._require_fresh_quote(order.instrument_id)
         self._validate_price(order.limit_price, record.tick_size)
@@ -262,7 +271,9 @@ class KiteBrokerAdapter(BrokerAdapter):
             if order.side is OrderSide.SELL and order.limit_price > order.stop_price:
                 raise BrokerRejected("sell stop-limit price must be at or below its trigger")
         tag = self._order_tag(order.client_order_id)
-        existing = [row for row in self._orders() if isinstance(row, dict) and row.get("tag") == tag]
+        protective = order.trade_intent is TradeIntent.SELL_TO_CLOSE
+        existing = [row for row in self._orders(essential=protective)
+                    if isinstance(row, dict) and row.get("tag") == tag]
         if len(existing) > 1:
             raise KiteReconciliationError("KITE_DUPLICATE_CLIENT_TAG_FOUND")
         if existing:
@@ -284,7 +295,9 @@ class KiteBrokerAdapter(BrokerAdapter):
         if order.order_type is OrderType.STOP_LIMIT:
             form["trigger_price"] = float(order.stop_price)
         try:
-            data = self._call("POST", "/orders/regular", "orders", "submit India cash order", form=form)
+            data = self._call("POST", "/orders/regular", "protection" if protective else "orders",
+                              "submit India cash order",
+                              form=form, essential=protective)
         except KiteConnectError as exc:
             if exc.status_code is None or exc.status_code >= 500:
                 raise KiteAmbiguousSubmission(
@@ -317,6 +330,16 @@ class KiteBrokerAdapter(BrokerAdapter):
             raise ValueError("at least one order field must be modified")
         self._call("PUT", f"/orders/regular/{broker_order_id}", "orders", "modify Kite order", form=form)
 
+    @property
+    def order_updates(self):
+        return self._stream.order_updates if self._stream is not None else None
+
+    def monitor_order_status(self, broker_order_id: str, *,
+                             allow_rest: bool) -> BrokerOrderStatus | None:
+        if self._stream is not None and not allow_rest:
+            return self._stream.order_status(broker_order_id)
+        return self.authoritative_order_status(broker_order_id)
+
     def order_status(self, broker_order_id: str) -> BrokerOrderStatus:
         self._require_connected()
         self._order_id(broker_order_id)
@@ -324,6 +347,11 @@ class KiteBrokerAdapter(BrokerAdapter):
             cached = self._stream.order_status(broker_order_id)
             if cached is not None:
                 return cached
+        return self.authoritative_order_status(broker_order_id)
+
+    def authoritative_order_status(self, broker_order_id: str) -> BrokerOrderStatus:
+        self._require_connected()
+        self._order_id(broker_order_id)
         data = self._call("GET", f"/orders/{broker_order_id}", "reconciliation", "read Kite order history")
         if not isinstance(data, list) or not data or not isinstance(data[-1], dict):
             raise KiteReconciliationError("KITE_ORDER_HISTORY_INVALID")
@@ -381,15 +409,45 @@ class KiteBrokerAdapter(BrokerAdapter):
                 or not isinstance(value.get("last_price"), (int, float)) \
                 or not math.isfinite(float(value["last_price"])):
             raise KiteReconciliationError("KITE_QUOTE_VALUE_INVALID")
+        timestamp = value.get("timestamp")
+        if isinstance(timestamp, str):
+            try:
+                return {**value, "timestamp": parse_kite_timestamp(timestamp).isoformat()}
+            except ValueError:
+                raise KiteReconciliationError("KITE_QUOTE_TIMESTAMP_INVALID") from None
         return value
+
+    def cutoff_manifest_covers(self, at: datetime) -> bool:
+        day = at.astimezone(ZoneInfo("Asia/Kolkata")).date()
+        return (self._continuous_cutoffs is not None
+                and self._continuous_cutoffs.valid_from <= day <= self._continuous_cutoffs.valid_through)
+
+    def continuous_close_at(self, instrument_id: str, at: datetime) -> datetime | None:
+        record = self._verified_instrument(instrument_id)
+        if self._continuous_cutoffs is None:
+            return None
+        day = at.astimezone(ZoneInfo("Asia/Kolkata")).date()
+        return self._continuous_cutoffs.close_at(record.trading_symbol, day)
+
+    def instrument_market_status(self, instrument_id: str) -> MarketStatus:
+        status = self.market_status("IN")
+        if self.execution_environment != "PRODUCTION":
+            return status
+        close = self.continuous_close_at(instrument_id, status.as_of)
+        if close is None:
+            return MarketStatus("IN", False, status.as_of, "CONTINUOUS_CUTOFF_UNVERIFIED")
+        if status.as_of >= close:
+            return MarketStatus("IN", False, status.as_of, "CONTINUOUS_TRADING_CLOSED")
+        return status
 
     def market_status(self, market: str) -> MarketStatus:
         if market != "IN":
             raise ValueError("Kite adapter only supports India market")
         return self._market_status(market)
 
-    def _orders(self) -> list[object]:
-        data = self._call("GET", "/orders", "reconciliation", "reconcile Kite order book")
+    def _orders(self, *, essential: bool = False) -> list[object]:
+        data = self._call("GET", "/orders", "protection" if essential else "reconciliation",
+                          "reconcile Kite order book", essential=essential)
         if not isinstance(data, list):
             raise KiteReconciliationError("KITE_ORDERBOOK_INVALID")
         return data
@@ -409,11 +467,12 @@ class KiteBrokerAdapter(BrokerAdapter):
 
     def _call(self, method: str, endpoint: str, category: str, purpose: str,
               *, query: Mapping[str, str | int] | None = None,
-              form: Mapping[str, str | int | float] | None = None) -> object:
+              form: Mapping[str, str | int | float] | None = None,
+              essential: bool = False) -> object:
         try:
             return self._client.api_request_json(method=method, endpoint=endpoint,
                 category=category, purpose=purpose, query=query, form=form,
-                essential=(category == "reconciliation" and endpoint == "/user/profile"))
+                essential=essential)
         except KiteConnectError:
             raise
         except (TimeoutError, ConnectionError, OSError):
@@ -443,7 +502,9 @@ class KiteBrokerAdapter(BrokerAdapter):
         raw_status = str(row.get("status") or "").upper()
         filled = KiteBrokerAdapter._integer(row.get("filled_quantity", 0), "KITE_FILL_QUANTITY_INVALID")
         quantity = KiteBrokerAdapter._integer(row.get("quantity", 0), "KITE_ORDER_QUANTITY_INVALID")
-        status = OrderStatus.PARTIALLY_FILLED if 0 < filled < quantity else _STATUS.get(raw_status)
+        status = _STATUS.get(raw_status)
+        if status is OrderStatus.ACCEPTED and 0 < filled < quantity:
+            status = OrderStatus.PARTIALLY_FILLED
         if status is None:
             raise KiteReconciliationError("KITE_ORDER_STATUS_UNKNOWN")
         average = row.get("average_price")
@@ -453,7 +514,18 @@ class KiteBrokerAdapter(BrokerAdapter):
         client_id = str(tag or "")
         error = "broker rejected order" if status is OrderStatus.REJECTED else None
         return BrokerOrderStatus(order_id, client_id, status, quantity, filled, average_price,
-                                 error, raw_status)
+                                 error, raw_status, updated_at=KiteBrokerAdapter.order_timestamp(row))
+
+    @staticmethod
+    def order_timestamp(row: Mapping[str, Any]) -> datetime | None:
+        value = (row.get("exchange_update_timestamp") or row.get("exchange_timestamp")
+                 or row.get("order_timestamp"))
+        if value is None:
+            return None
+        try:
+            return parse_kite_timestamp(value)
+        except (TypeError, ValueError):
+            raise KiteReconciliationError("KITE_ORDER_TIMESTAMP_INVALID") from None
 
     @staticmethod
     def _order_tag(client_order_id: str) -> str:
@@ -492,11 +564,9 @@ class KiteBrokerAdapter(BrokerAdapter):
         if not isinstance(raw_timestamp, str) or not raw_timestamp.strip():
             raise BrokerRejected("Kite quote timestamp is missing")
         try:
-            quote_at = datetime.fromisoformat(raw_timestamp.strip())
+            quote_at = parse_kite_timestamp(raw_timestamp.strip())
         except ValueError:
             raise BrokerRejected("Kite quote timestamp is invalid") from None
-        if quote_at.tzinfo is None or quote_at.utcoffset() is None:
-            quote_at = quote_at.replace(tzinfo=ZoneInfo("Asia/Kolkata"))
         now = self._clock()
         if not isinstance(now, datetime) \
                 or now.tzinfo is None or now.utcoffset() is None:
