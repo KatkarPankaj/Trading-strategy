@@ -12,13 +12,154 @@ separately authorized broker probes, and first supervised round trip.
 
 ## 1 December 2026 release decision
 
+**Broker-validation preflight, 30 November at 23:34 IST.** The operator
+authorized production GET-only and separately isolated sandbox LIMIT checks
+subject to verified prerequisites. The runbook's private production and
+sandbox configuration directories and the default token directory were not
+found, and the process had no configured Kite credentials or manifest paths.
+No authenticated check ran. The disabled India SQLite and first-day templates
+passed offline settings validation. The operator-approved internal 50,000
+request budget, with 40,000 ordinary admissions and 10,000 reserved, is in the
+disabled template. The running configuration was not changed.
+
+### Final P0 changes
+
+The focused release suite passed 116 tests. The full regression passed 926
+tests, with zero failures and five PostgreSQL skips because no disposable DSN
+was configured. The 375-minute replay passed
+alongside the full suite, closed all ten positions, peaked at three managed
+positions, and made 560 REST calls, of which 188 were reserve-eligible. The
+maximum was ten calls in one second. The restricted replay made 50 calls,
+including 13 reserve-eligible, and rejected a second candidate. Neither used
+the reserved tail of the budget. The earlier cutoff contention remains
+documented as the defect reproduced and addressed by this candidate.
+
+Two transaction scopes could hold the same SQLite connection mutex needed by
+protection. Manual approval held `entry_admission` across broker positions,
+holdings, open-order and quote reads. The history endpoint used `BEGIN
+IMMEDIATE` for its read-only snapshot. The earlier flatten exception contained
+`DATABASE_LOCK_TIMEOUT` but did not log the lock owner. Deterministic tests
+reproduce both blocking mechanisms without sharing files across test processes.
+Broker reads now occur outside entry admission. Before persisting the intent,
+the admission transaction verifies that durable risk inputs, expiry and quote
+freshness still match. History uses an independent read-only WAL snapshot and
+risk usage groups exits in one query. SQLite timeouts are unchanged.
+
+The monitor now fails entry admission immediately if it cannot persist health
+or pause during a database lock. A later cycle durably pauses entries and
+forces fresh reconciliation. It never replays an ambiguous order submission.
+The deterministic timeout test verifies the fail-closed latch, successful
+reconciliation after release, and continued entry pause.
+
+A deterministic cutoff test also changes the fake account snapshot after the
+last stop is cancelled but before any flatten order is submitted. The worker
+restores the stop, records the escalation and performs one fresh, audited
+pre-submit revalidation while still inside the reviewed window. A working,
+ambiguous, rejected-after-submit, or partially filled exit is ineligible for
+this revalidation. The test observes exactly one flatten sell.
+
+The prior-session restore endpoint requires a paused live-manual service, exact
+reviewed trade identities and broker account hash, terminal historical orders
+or matching archived terminal rows, and a current settled, authorized CNC
+holding without overlapping net positions, working orders, or today's trades.
+Protection is placed through the existing deterministic stop order intent.
+Duplicates, including a retry after restart, do not create another order.
+Broker rejection, unsettled or unauthorized holdings, and missing or
+conflicting evidence remain for operator recovery. Review and stop recovery
+do not release the entry latch. [Kite holdings and sell authorization](https://kite.trade/docs/connect/v3/portfolio/#holdings)
+
+Current validation passed 110 focused tests in the serial rerun and 920 full
+tests with zero failures and five disposable PostgreSQL skips. The serial
+restricted replay used 50 requests, including 13 reserve-eligible requests.
+The loaded replay used 560 requests, including 188 reserve-eligible requests.
+The configured reserve threshold was not reached. Endpoint peaks per second
+were 1 profile, 3 funds, 3 positions, 3 holdings, 4 orders, 4 trades, 2 order
+placements, 2 cancellations, and 4 order-history calls. Overall peak was 10.
+The one 429 was followed by a healthy scheduled reconciliation. The accepted
+buy with a timed-out acknowledgement was adopted by tag without another POST.
+
+The follow-up candidate adds a paused, authenticated, audited prior-session
+exposure review. The reviewer must match the exact broker entry order and tag,
+the complete booked entry and exit trade IDs, remaining quantity and four
+separate evidence hashes. The endpoint records evidence and returns
+`OPERATOR_RECOVERY_REQUIRED`. It does not convert a review into authority to
+sell. Expired protection and carried shares still require broker-side operator
+recovery. The overnight factory test rejected conflicting and duplicate
+reviews and kept automated sells blocked.
+
+The restricted factory replay loaded the actual first-day overlay, completed
+one manually approved round trip through the strategy and risk services, and
+rejected a second candidate after the first trade closed. It used the existing
+offline-only 2% acceptance strategy parameter to exercise fills. The deployed
+0.8% target stays unchanged.
+
+The execution-enabled factory ran a 375-minute clock replay with ten accepted
+buys and up to three simultaneous positions. It used real strategy, risk and
+manual approval, plus mocked external HTTP, WebSocket and AI. It exercised
+partial fills, target and stop exits, a 429, a disconnect/reconnect, one accepted
+buy with a timeout, emergency exit and flattening followed by a next-session
+factory restart. The standalone run measured 560 REST requests, 188 essential,
+and a peak of 10 in one second. The synthetic strategy used a 3% fixture-only
+target. The full regression passed, but a concurrent focused run escalated the
+last flatten on a SQLite lock timeout. Loaded capacity is demonstrated offline.
+Repeatable flattening under contention remains a release gate.
+
+The replay exposed two application defects. Fully closed NSE proposals now
+release upstream risk reservations only after their entry and exits are
+terminal. The monitor no longer performs restart recovery on an in-flight exit
+coordinator or reopens terminal protective orders from stale events.
+
+At ₹5,000 entry and ₹5,040 exit, production admission charges are ₹27.47:
+₹0 brokerage, ₹11 STT, ₹0.308228 exchange, ₹0.01004 SEBI, ₹0.00001004 IPFT,
+₹0.05729005 GST, ₹0.75 stamp duty, ₹15.34 DP and ₹0.00443191 per-leg paise rounding.
+STT includes conservative whole-rupee rounding per leg. The ₹20.08 slippage
+allowance is separate and applied once. Total ₹47.55 leaves −₹7.55 net against
+₹40 gross. Estimated same-session fees are ₹5.08 and net is ₹14.84 with the
+same slippage. Actual fills already reflect execution price and do not get a
+second slippage deduction. The cumulative risk limit now directly consumes
+confirmed episode net when available. India live outcomes remain outside the
+paper-only learning pipeline. [Zerodha tariff](https://www.zerodha.com/charges)
+
+Final `d455d8f` candidate validation passed 108 focused tests in 167.75 seconds
+and 918 full-suite tests in 395.30 seconds, with zero failures and five
+PostgreSQL skips because no disposable DSN was supplied.
+
+The `d455d8f` candidate adds an authenticated zero-fill prior-day entry
+review. It binds the archived broker ID and idempotency tag to the original
+instrument, session and quantity, requires four reviewed evidence hashes, and
+records the operator and evidence in execution history. Conflicting tags and
+incomplete submissions were rejected before state changed. A successful review
+still requires fresh broker reconciliation and separate resume authorization.
+This covers reviewed zero-fill entry cancellations and rejections. Prior-day
+fills, carried positions and missing ownership proof remain manual escalation.
+The factory also recovered an accepted entry whose acknowledgement timed out by
+matching its broker tag, without a duplicate buy. This is a single fault case.
+
+A separate virtual-clock run of the existing client limiter measured peaks of
+1 quote/second, 3 historical requests/second, 10 other requests/second, and
+400 order placements/minute. This check used no provider calls and does not
+qualify the loaded factory for release. [Kite rate limits](https://kite.trade/docs/connect/v3/exceptions/#api-rate-limit)
+
+The proposed first-day overlay now caps entry at ₹5,000 and preserves one
+position, one daily entry, ₹100 daily loss and ₹500 cumulative loss. Settings
+validation confirmed that it stays disabled and paused. At an illustrative
+₹100 entry for 50 shares, 0.8% gross reward is ₹40.00, fee stress is ₹27.47,
+and the template's 20 bps per-side slippage allowance is ₹20.08. The net
+estimate of −₹7.55 correctly fails the positive-net gate. No strategy target
+or risk gate changed. The historical ₹1,000 evaluation below is retained for
+comparison.
+
+Final offline validation passed 107 focused tests in 157.68 seconds and
+917 full-suite tests in 386.68 seconds, with zero failures and five PostgreSQL
+integration skips because no disposable DSN was configured.
+
 | Gate | Result |
 |---|---|
 | Production factory startup | PASS offline using explicit India-only local SQLite, real production settings and fake Kite HTTP/WebSocket. |
 | Database ownership and clean restart | PASS for the single-machine profile. Both files used WAL and FULL sync. A second process could acquire neither lease. The factory reopened both after shutdown. |
 | Protective execution | PASS for the tested isolated branches. Loaded concurrency and broker behavior remain unverified. |
 | Cross-session reconciliation | FAIL for release. Known DAY-entry cancellation is recoverable from terminal broker history. Missing history or overnight exposure pauses entries and requires operator reconciliation. |
-| Loaded factory capacity | FAIL for release. The 375-minute paused factory and separate loaded adapter replay remain the available capacity evidence. |
+| Loaded factory capacity | PASS on completed offline runs. A SQLite lock timeout during flattening under concurrent test load prevents release sign-off. |
 | Economics | PASS for offline fee and no-trade validation. The production account tariff and actual contract-note charges require confirmation. |
 | Read-only connectivity | Ready for separate authorization with reviewed credentials and broker permissions. |
 | Sandbox LIMIT | Ready for separate authorization with demo credentials and reviewed sandbox instrument data. |
@@ -55,7 +196,7 @@ fixture-only 50 bps bound and escalated while still unfilled. A partially
 filled target timed out after 60 seconds and regained protection for 38 of the
 original 39 shares. An unfilled closing LIMIT was cancelled once and its full
 39-share protection restored while entries paused. These are isolated branch
-tests. The ten-entry loaded factory session and broker acceptance remain open.
+tests. The later loaded-session section above records current capacity evidence.
 The emergency endpoint now reports working or escalated exits as unresolved
 and excludes completed exits. Factory tests cover both a confirmed emergency
 close and a prior-session episode held for operator reconciliation.
@@ -250,14 +391,12 @@ modifications per order. The application cap and reserve are local controls.
 
 ## Current activation blockers
 
-1. **Code defects and offline acceptance gaps.** Complete prior-session
-   ownership reconciliation and audited operator recovery of ambiguous orders
-   when the broker cannot supply terminal history. Verify emergency isolation and
-   disconnect recovery under concurrent managed positions. The ten-entry,
-   375-minute execution-enabled run, including
-   throttling, retry behavior and protective request-rate measurements, remains
-   pending. Confirm that the account tariff matches before use. The program
-   must continue to reject trades with nonpositive expected net profit.
+1. **Recovery boundaries.** Reviewed, fully booked and settled carry passed
+   offline restoration. Unbooked prior-session fills, ambiguous or overlapping
+   holdings, missing sell authorization, and rejected or uncertain recovery
+   submissions still require manual broker reconciliation. The loaded replay
+   and deterministic timeout handling passed offline. Real CNC order and
+   settlement behavior still need supervised broker validation.
 2. **Missing operator configuration.** Provide independently
    reviewed sector classification alongside the Nifty and Kite mapping,
    security cutoffs, charge records and prior-session ownership evidence.

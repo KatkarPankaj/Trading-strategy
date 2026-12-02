@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import json
 import math
+from hashlib import sha256
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Iterator, Mapping
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from .india_live import pending_approval_identity
 from .persistence.database import Database
@@ -423,6 +425,95 @@ class IndiaLiveLedger:
         return self.db.query(
             "SELECT * FROM india_live_orders WHERE approval_id = ?", (approval_id,))[0], True
 
+    def reconcile_prior_day_zero_fill(self, client_id: str, evidence: Mapping[str, Any]) -> dict[str, Any]:
+        """Record a reviewed terminal DAY entry without synthesizing fills or positions."""
+        actor = evidence["operator"]
+        with self.entry_admission():
+            if not self._data_retention_permitted or not self.control()["entries_paused"]:
+                raise IndiaLiveLedgerError("PRIOR_DAY_REVIEW_REQUIRES_PAUSE_AND_RETENTION_PERMISSION")
+            rows = self.db.query("SELECT * FROM india_live_orders WHERE client_order_id = ?", (client_id,))
+            if not rows:
+                raise KeyError(client_id)
+            row = rows[0]
+            exchange = ZoneInfo("Asia/Kolkata")
+            session = datetime.fromisoformat(row["submitted_at"]).astimezone(exchange).date()
+            broker_id = evidence["broker_order_id"]
+            expected = {"broker_tag": "c" + sha256(client_id.encode()).hexdigest()[:19],
+                        "instrument_id": row["instrument_id"], "session_date": session.isoformat(),
+                        "quantity": row["requested_quantity"], "filled_quantity": 0,
+                        "validity": "DAY", "side": "BUY", "product": "CNC"}
+            hashes = {value for key, value in evidence.items() if key.endswith("_sha256")}
+            if (row["status"] not in {"SUBMITTING", "OUTCOME_UNKNOWN", "ACCEPTED", "CANCEL_PENDING"}
+                    or row["filled_quantity"] or session >= self._clock().astimezone(exchange).date()
+                    or row["broker_order_id"] not in {None, broker_id}
+                    or any(evidence.get(key) != value for key, value in expected.items())
+                    or evidence["status"] not in {"CANCELLED", "REJECTED"}
+                    or len(hashes) != 4 or "0" * 64 in hashes):
+                raise IndiaLiveLedgerError("PRIOR_DAY_EVIDENCE_INSUFFICIENT_OR_CONFLICTING")
+            if self.db.query("SELECT 1 FROM india_live_fills WHERE broker_order_id = ?", (broker_id,)) \
+                    or self.db.query("SELECT 1 FROM india_live_exit_orders WHERE broker_order_id = ?", (broker_id,)) \
+                    or self.db.query("SELECT 1 FROM india_live_orders WHERE broker_order_id = ? AND client_order_id <> ?",
+                                     (broker_id, client_id)):
+                raise IndiaLiveLedgerError("PRIOR_DAY_BROKER_ID_OR_FILL_CONFLICT")
+            result = self.update_live_order(client_id, status=evidence["status"], broker_order_id=broker_id,
+                                            filled_quantity=0, error_code="OPERATOR_PRIOR_DAY_REVIEW")
+            self._event(actor, "OPERATOR_PRIOR_DAY_ZERO_FILL_RESOLVED", client_id, evidence)
+            self.record_reconciliation(status="FAILED", app_state_hash=None, broker_state_hash=None,
+                                       detail="Fresh broker reconciliation required after prior-day review")
+            return result
+
+    def prior_day_reviews(self, *, limit: int) -> list[dict[str, Any]]:
+        reviews = self.db.query(
+            """SELECT event_id, created_at, actor, action, entity_id, details FROM india_live_events
+               WHERE action IN ('OPERATOR_PRIOR_DAY_ZERO_FILL_RESOLVED', 'OPERATOR_PRIOR_SESSION_EXPOSURE_REVIEWED')
+               ORDER BY created_at DESC LIMIT ?""",
+            (limit,))
+        for review in reviews:
+            review["details"] = json.loads(review["details"])
+        return reviews
+
+    def review_prior_session_exposure(self, episode_id: str, evidence: Mapping[str, Any]) -> None:
+        """Attach reviewed evidence to the managed episode for operator-assisted recovery."""
+        action = "OPERATOR_PRIOR_SESSION_EXPOSURE_REVIEWED"
+        zone = ZoneInfo("Asia/Kolkata")
+        with self.entry_admission():
+            if not self._data_retention_permitted or not self.control()["entries_paused"]:
+                raise IndiaLiveLedgerError("PRIOR_DAY_REVIEW_REQUIRES_PAUSE_AND_RETENTION_PERMISSION")
+            episode = self.episode(episode_id)
+            if self.db.query("SELECT 1 FROM india_live_events WHERE action = ? AND entity_id = ? LIMIT 1",
+                             (action, episode_id)):
+                raise IndiaLiveLedgerError("PRIOR_SESSION_EXPOSURE_ALREADY_REVIEWED")
+            orders = self.db.query("SELECT * FROM india_live_orders WHERE approval_id = ?", (episode["approval_id"],))
+            order = orders[0] if orders else None
+            hashes = {value for key, value in evidence.items() if key.endswith("_sha256")
+                      and key != "broker_account_sha256"}
+            if (episode["status"] != "OPEN" or not order or order["broker_order_id"] != evidence["broker_order_id"]
+                    or evidence["broker_tag"] != "c" + sha256(order["client_order_id"].encode()).hexdigest()[:19]
+                    or episode["remaining_quantity"] != evidence["remaining_quantity"]
+                    or datetime.fromisoformat(episode["opened_at"]).astimezone(zone).date() >= self._now_dt().astimezone(zone).date()
+                    or len(hashes) != 4 or "0" * 64 in hashes):
+                raise IndiaLiveLedgerError("PRIOR_SESSION_EXPOSURE_EVIDENCE_CONFLICT")
+            entries = self.db.query("SELECT trade_id FROM india_live_episode_entries WHERE episode_id = ?", (episode_id,))
+            exits = self.db.query("SELECT trade_id FROM india_live_episode_exits WHERE episode_id = ?", (episode_id,))
+            if sorted(evidence["entry_trade_ids"]) != sorted(row["trade_id"] for row in entries) or sorted(
+                    evidence["exit_trade_ids"]) != sorted(row["trade_id"] for row in exits):
+                raise IndiaLiveLedgerError("PRIOR_SESSION_EXPOSURE_TRADE_EVIDENCE_CONFLICT")
+            by_broker_id = {row["broker_order_id"]: row for row in (order, *self.exit_orders(episode_id=episode_id))}
+            archived = evidence.get("archived_terminal_orders", ())
+            if len({row["broker_order_id"] for row in archived}) != len(archived):
+                raise IndiaLiveLedgerError("PRIOR_SESSION_ARCHIVED_ORDER_EVIDENCE_CONFLICT")
+            for record in archived:
+                known = by_broker_id.get(record["broker_order_id"])
+                if (known is None or record["filled_quantity"] != known["filled_quantity"]
+                        or record["broker_tag"] != "c" + sha256(known["client_order_id"].encode()).hexdigest()[:19]):
+                    raise IndiaLiveLedgerError("PRIOR_SESSION_ARCHIVED_ORDER_EVIDENCE_CONFLICT")
+            self._event(evidence["operator"], action, episode_id, evidence)
+
+    def prior_session_exposure_review(self, episode_id: str) -> dict[str, Any] | None:
+        rows = self.db.query("SELECT event_id, details FROM india_live_events WHERE action = ? AND entity_id = ?",
+                             ("OPERATOR_PRIOR_SESSION_EXPOSURE_REVIEWED", episode_id))
+        return {"event_id": rows[0]["event_id"], **json.loads(rows[0]["details"])} if rows else None
+
     def update_live_order(self, client_order_id: str, *, status: str,
                           broker_order_id: str | None = None,
                           filled_quantity: int | None = None,
@@ -599,17 +690,20 @@ class IndiaLiveLedger:
         daily_realized_loss = 0.0
         cumulative_loss = 0.0
         episodes = self.db.query("SELECT * FROM india_live_episodes")
+        exits_by_episode: dict[str, list[dict[str, Any]]] = {}
+        for row in self.db.query("SELECT episode_id, quantity, price, charges, filled_at FROM india_live_episode_exits"):
+            exits_by_episode.setdefault(row["episode_id"], []).append(row)
         for episode in episodes:
-            exits = self.db.query(
-                "SELECT quantity, price, charges, filled_at FROM india_live_episode_exits "
-                "WHERE episode_id = ?", (episode["episode_id"],))
+            exits = exits_by_episode.get(episode["episode_id"], [])
             realized_gross = sum((float(row["price"]) - float(episode["average_entry_price"]))
                                  * int(row["quantity"]) for row in exits)
             entry_charges = float(episode["entry_charges"])
             exit_charges = sum(float(row["charges"]) for row in exits)
-            episode_net_estimate = realized_gross - entry_charges - exit_charges
-            if episode_net_estimate < 0:
-                cumulative_loss += -episode_net_estimate
+            confirmed_net = episode["realized_net_pnl"]
+            risk_net = (float(confirmed_net) if confirmed_net is not None
+                        else realized_gross - entry_charges - exit_charges)
+            if risk_net < 0:
+                cumulative_loss += -risk_net
             for row in exits:
                 fill_date = datetime.fromisoformat(row["filled_at"]).astimezone(tz).date()
                 if fill_date == today:
@@ -851,6 +945,20 @@ class IndiaLiveLedger:
                                  (client_order_id,))
             if not rows:
                 raise KeyError(client_order_id)
+            current = rows[0]
+            terminal = {"FILLED", "CLOSED", "CANCELLED", "REJECTED", "FAILED"}
+            next_filled = current["filled_quantity"] if filled_quantity is None else filled_quantity
+            if (next_filled < current["filled_quantity"]
+                    or current["status"] in terminal and status not in terminal
+                    or current["status"] == "CLOSED" and status != "CLOSED"
+                    or current["status"] == "FILLED" and status not in {"FILLED", "CLOSED"}
+                    or current["status"] in {"CANCELLED", "REJECTED", "FAILED"}
+                    and status != current["status"] and next_filled == current["filled_quantity"]
+                    and status != "CLOSED"
+                    or current["status"] == "CANCEL_PENDING" and status in {
+                        "ACTIVE", "ACCEPTED", "TRIGGERED", "TRIGGERED_UNFILLED", "PARTIALLY_FILLED"}
+                    and next_filled == current["filled_quantity"]):
+                return current
             self.db.execute(
                 """UPDATE india_live_exit_orders SET broker_order_id = COALESCE(?, broker_order_id),
                    status = ?, filled_quantity = COALESCE(?, filled_quantity), updated_at = ?,
@@ -864,6 +972,15 @@ class IndiaLiveLedger:
         if not rows:
             raise KeyError(episode_id)
         return rows[0]
+
+    def closed_proposal_ids(self) -> set[str]:
+        rows = self.db.query("""SELECT a.proposal_id FROM india_live_approvals a
+            JOIN india_live_orders o ON o.approval_id = a.approval_id
+            JOIN india_live_episodes e ON e.approval_id = a.approval_id
+            WHERE e.status = 'CLOSED' AND o.status IN ('FILLED', 'CANCELLED', 'REJECTED')
+            AND NOT EXISTS (SELECT 1 FROM india_live_exit_orders x WHERE x.episode_id = e.episode_id
+                AND x.status NOT IN ('CLOSED', 'FILLED', 'CANCELLED', 'REJECTED'))""")
+        return {row["proposal_id"] for row in rows}
 
     def episodes(self, *, status: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
         if status not in {None, "OPEN", "CLOSED"} or not 1 <= limit <= 1000:

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from decimal import Decimal
+from hashlib import sha256
 from typing import Callable, Mapping
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -24,12 +27,14 @@ class MockProvider(MarketDataProvider):
         *,
         markets: MarketRegistry | None = None,
         clock: Callable[[], datetime] | None = None,
+        synthetic_india: bool = False,
     ) -> None:
         self._instruments = dict(instruments)
         self._bars = dict(bars or {})
         self._quotes: dict[str, Quote] = {}
         self._markets = markets or default_markets()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._synthetic_india = synthetic_india
 
     def set_quote(self, instrument_id: str, price: float, timestamp: datetime | None = None, **extra: float) -> None:
         self._quotes[instrument_id] = Quote(
@@ -45,6 +50,11 @@ class MockProvider(MarketDataProvider):
         raise UnsupportedSymbol(f"unknown instrument {symbol!r}")
 
     def get_quote(self, instrument: Instrument) -> Quote:
+        if self._synthetic_india and instrument.market == "IN":
+            now = self._clock()
+            stamp = pd.Timestamp(now).floor("min")
+            price, volume = self._synthetic_sample(instrument, stamp)
+            return Quote(instrument.instrument_id, price, now, self.name, volume=volume)
         try:
             return self._quotes[instrument.instrument_id]
         except KeyError:
@@ -52,13 +62,46 @@ class MockProvider(MarketDataProvider):
                 f"no quote for {instrument.instrument_id}") from None
 
     def get_ohlcv(self, instrument: Instrument, interval: str, start: datetime, end: datetime) -> pd.DataFrame:
-        interval_delta(interval)
+        step = interval_delta(interval)
+        if self._synthetic_india and instrument.market == "IN":
+            last = pd.Timestamp(min(end, self._clock())).floor(pd.Timedelta(step))
+            first = max(pd.Timestamp(start), last - pd.Timedelta(days=35)).ceil(pd.Timedelta(step))
+            stamps = pd.date_range(first, last, freq=step)
+            local = stamps.tz_convert(ZoneInfo("Asia/Kolkata"))
+            minute = local.hour * 60 + local.minute
+            if step.days == 0:
+                stamps = stamps[(local.dayofweek < 5) & (minute >= 555) & (minute < 930)]
+            else:
+                stamps = stamps[local.dayofweek < 5]
+            rows = []
+            for stamp in stamps:
+                close, volume = self._synthetic_sample(instrument, stamp)
+                opening, _ = self._synthetic_sample(instrument, stamp - step)
+                tick = Decimal(str(instrument.tick_size))
+                rows.append((opening, float(Decimal(str(max(opening, close))) + tick),
+                             float(Decimal(str(min(opening, close))) - tick),
+                             close, volume))
+            return pd.DataFrame(rows, index=stamps, columns=["open", "high", "low", "close", "volume"])
         df = self._bars.get(instrument.instrument_id)
         if df is None:
             raise DataUnavailable(f"no bars for {instrument.instrument_id}")
         # a bar can never be served before it exists
         cutoff = min(end, self._clock())
         return df.loc[(df.index >= start) & (df.index <= cutoff)].copy()
+
+    @staticmethod
+    def _synthetic_sample(instrument: Instrument, stamp: pd.Timestamp) -> tuple[float, int]:
+        key = instrument.instrument_id.encode()
+        base = 100 + int.from_bytes(sha256(key).digest()[:2], "big") % 2400
+        minute = int(stamp.timestamp()) // 60
+        noise = int.from_bytes(sha256(key + str(minute).encode()).digest()[:2], "big")
+        price = base * (1 + (minute % 193 - 96) / 9000 + (noise % 31 - 15) / 10000)
+        ticks = round(price / instrument.tick_size)
+        return float(ticks * Decimal(str(instrument.tick_size))), 10_000 + noise
+
+    @property
+    def synthetic_india(self) -> bool:
+        return self._synthetic_india
 
     def get_market_status(self, market: str) -> MarketStatus:
         now = self._clock()

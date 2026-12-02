@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import math
 import threading
+from sqlite3 import OperationalError
 from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .india_live_execution import IndiaLiveExecutionService
 from .paper_worker import PaperWorkerLease
+from .persistence.database import DatabaseError
 
 
 class IndiaLiveMonitor:
@@ -90,7 +92,12 @@ class IndiaLiveMonitor:
     def run_once(self) -> dict[str, Any]:
         if not self._flight.acquire(blocking=False):
             return {"status": "BUSY"}
+        io_unavailable = getattr(self.executor, "_monitor_io_unavailable", None)
         try:
+            if io_unavailable is not None and io_unavailable.is_set():
+                self.executor.ledger.pause_entries(actor="india-protective-monitor",
+                    note="entries paused after an interrupted storage write; reconciliation required")
+                self._last_reconciliation = None
             exposed = False
             budget_reader = None
             try:
@@ -166,6 +173,14 @@ class IndiaLiveMonitor:
                 self._failures += 1
                 detail = f"{type(exc).__name__}: {str(exc)[:300]}"
                 controls = self.executor.ledger.control()
+                if str(exc) == "EXIT_COORDINATION_ESCALATED" and any(
+                    row["state"] == "ESCALATED"
+                    and row["detail"].endswith("; EOD_PRE_SUBMISSION_REVALIDATION_ALLOWED")
+                    and not self.executor.ledger.has_monitor_event(action="EOD_REVALIDATION_ATTEMPTED",
+                                                                      episode_id=row["episode_id"])
+                    for row in self.executor.ledger.exit_coordinations(limit=1000)
+                ):
+                    self._last_reconciliation = None
                 if not controls["entries_paused"]:
                     self.executor.ledger.pause_entries(actor="india-protective-monitor",
                         note=f"entries paused after monitor failure: {detail[:400]}")
@@ -195,7 +210,14 @@ class IndiaLiveMonitor:
             health = self.executor.ledger.record_monitor_health(
                 status="HEALTHY", detail=json.dumps(result, sort_keys=True),
                 consecutive_failures=0)
+            if io_unavailable is not None:
+                io_unavailable.clear()
             return {"status": "HEALTHY", "health": health, "result": result}
+        except (DatabaseError, OperationalError) as exc:
+            if io_unavailable is not None:
+                io_unavailable.set()
+            self._last_reconciliation = None
+            return {"status": "FAILED", "error": f"MONITOR_STORAGE_UNAVAILABLE: {type(exc).__name__}: {exc}"}
         finally:
             self._flight.release()
 
@@ -230,7 +252,10 @@ class IndiaLiveMonitor:
         while not self._stop.is_set():
             outcome = self.run_once()
             if outcome.get("status") == "FAILED":
-                has_open_positions = bool(self.executor.ledger.episodes(status="OPEN"))
+                try:
+                    has_open_positions = bool(self.executor.ledger.episodes(status="OPEN"))
+                except (DatabaseError, OperationalError):
+                    has_open_positions = True
                 if has_open_positions:
                     # Keep checking for a permitted recovery opportunity; never wait for
                     # a long backoff while managed exposure is open. Budget checks are local.

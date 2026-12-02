@@ -264,10 +264,15 @@ class MarketWatchTests(TestCase):
         ui.text_input.return_value = "abc"
         ui.button.return_value = False
         client = Mock()
-        client.get.side_effect = [
-            self.watch.profiles(),
-            {"execution_market": "US", "india_status": "BLOCKED", "india": []},
-            {"items": [], "next_cursor": None}, []]
+        responses = {
+            "/market-watch/markets": self.watch.profiles(),
+            "/paper/market-readiness": {"execution_market": "US", "india_status": "BLOCKED", "india": []},
+            "/india/live/readiness": {"live_trading_enabled": False},
+            "/intelligence/prospective/readiness": {"mode": "ADVISORY_ONLY"},
+            "/market-watch/instruments": {"items": [], "next_cursor": None},
+            "/watchlist": [],
+        }
+        client.get.side_effect = lambda path, **_: responses[path]
         dashboard._market_watch(client)
         self.assertEqual(client.get.call_args_list[-1].kwargs, {"market": "IN"})
         client.post.assert_not_called()

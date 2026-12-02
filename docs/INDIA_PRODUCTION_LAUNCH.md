@@ -22,6 +22,19 @@ Copy `config/india-production.env.example` to an operator-owned directory outsid
 
 Review the Nifty 50 list, the NSE segment of the Kite equity instrument master, sector classifications and dated, security-specific continuous-session cutoffs. Retain the source and review date for each. Pin the required hashes in the private template. The production data feed and AI configuration must match the operator's licenses. [Kite instruments and quotes](https://kite.trade/docs/connect/v3/market-quotes/)
 
+Before readiness inspection, replace `DATA_PROVIDER=mock` with the authorized
+NSE provider and configure `AI_BASE_URL`, `AI_MODEL` and `AI_API_KEY_FILE`
+together. The shipped `RESEARCH_SESSIONS` supplies the India window and the
+research scheduler uses 900 seconds. The candidate and protection workers
+require the wired broker and their individual readiness checks. The template
+uses a 60-second target timeout and a ten-minute flattening window relative to
+the reviewed security cutoff. Stop repricing stays at zero pending approval.
+The operator approved the internal rolling budget of 50,000 requests, with
+ordinary admission stopping at 40,000 and 10,000 reserved for eligible
+essential calls. The disabled template carries these settings. Apply them to
+the private India configuration during the authorized rollout. This budget
+does not change provider rate limits. [Kite rate limits](https://kite.trade/docs/connect/v3/exceptions/#api-rate-limit)
+
 ```powershell
 Get-FileHash -Algorithm SHA256 -LiteralPath 'C:\private\india\nifty50.csv'
 Get-FileHash -Algorithm SHA256 -LiteralPath 'C:\private\india\kite-instruments.csv'
@@ -111,7 +124,7 @@ $limit = Read-Host 'Enter a reviewed sandbox limit price on the instrument tick'
 
 ## Later supervised production pilot
 
-This is an activation procedure for use only after offline release gates go green, the authorized broker checks pass, and the operator explicitly approves the pilot. The current build still refuses resume. Schedule the start during the reviewed session well before the flattening window. Verify that the account is dedicated to the pilot or that ownership is unambiguous. Keep the independent Kite terminal open. Copy `config/india-first-day.env.example` to `C:\private\india\first-day.env` and select it only with explicit approval. The overlay caps a position at ₹1,000, limits entries and concurrent positions to one, and applies a ₹100 daily and ₹500 cumulative loss limit. It leaves the default strategy intact. If the delivery stress estimate leaves insufficient profit, record a no-trade session. The fresh execution ledger starts paused and requires audited resume. On a reused ledger verify persisted pause in the existing API session before restarting the pilot.
+This is an activation procedure for use only after offline release gates go green, the authorized broker checks pass, and the operator explicitly approves the pilot. The current build still refuses resume. Schedule the start during the reviewed session well before the flattening window. Verify that the account is dedicated to the pilot or that ownership is unambiguous. Keep the independent Kite terminal open. Copy `config/india-first-day.env.example` to `C:\private\india\first-day.env` and select it only with explicit approval. The proposed overlay permits a position up to ₹5,000, limits entries and concurrent positions to one, and applies a ₹100 daily and ₹500 cumulative loss limit. It leaves the default 0.8% target intact. If the delivery stress estimate leaves insufficient profit, record a no-trade session. The fresh execution ledger starts paused and requires audited resume. On a reused ledger verify persisted pause in the existing API session before restarting the pilot.
 
 In the dedicated API shell, after the release and broker gates have cleared:
 
@@ -144,6 +157,93 @@ Invoke-RestMethod -Uri "$india/india/live/approvals/$approvalId/approve" -Method
 Pause new entries immediately after submitting the single approval. Verify the broker acknowledgement and tag, fill quantities and prices, protective stop quantity and price, fresh quotes, absence of competing sells, and the final exit before the reviewed cutoff. Compare the flat ledger against the broker. Record provisional costs separately. Verify final charges against the contract note and the DP debit, if any, against the funds statement. Review gross and net P&L before considering another entry.
 
 ## Abort, recovery and backup
+
+For a prior-session entry with missing API history, use the audited zero-fill review only when authorized broker records agree on the exact account, order ID, stored client tag, trading session, symbol, original quantity, CNC BUY DAY attributes, terminal state and zero fills. Review the complete session trades and applicable contract note, or broker-issued confirmation of no contract note for a no-trade account. Keep the original exports and account ownership evidence in the private case directory. The API stores the operator attestation and the evidence hashes. It cannot independently authenticate exports or prove ownership of carried shares. A fill, uncertain account relationship or conflicting record requires escalation. Keep entries paused.
+
+```powershell
+$case = 'C:\private\india\recovery-case'
+$clientOrderId = Read-Host 'Enter client_order_id from execution history'
+$review = @{
+    operator = 'india-operator'
+    note = 'Reviewed authorized account exports and zero fills for this order'
+    broker_order_id = (Read-Host 'Broker order ID')
+    broker_tag = (Read-Host 'Tag in the broker order export')
+    instrument_id = (Read-Host 'Reviewed XNSE instrument ID')
+    session_date = (Read-Host 'NSE session date in yyyy-MM-dd')
+    quantity = [int](Read-Host 'Original order quantity')
+    filled_quantity = 0
+    status = (Read-Host 'Broker terminal status, CANCELLED or REJECTED')
+    side = 'BUY'
+    product = 'CNC'
+    validity = 'DAY'
+    order_export_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $case 'orders.csv')).Hash.ToLowerInvariant()
+    trade_export_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $case 'trades.csv')).Hash.ToLowerInvariant()
+    contract_note_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $case 'contract-evidence.pdf')).Hash.ToLowerInvariant()
+    ownership_evidence_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $case 'ownership-evidence.pdf')).Hash.ToLowerInvariant()
+} | ConvertTo-Json
+Invoke-RestMethod -Uri "$india/india/live/orders/$clientOrderId/reconcile-prior-day" -Method Post -Headers $headers -ContentType 'application/json' -Body $review
+Invoke-RestMethod -Uri "$india/india/live/execution-history" -Headers $headers
+# With separate authorization for authenticated broker reads only:
+Invoke-RestMethod -Uri "$india/india/live/reconciliation/run" -Method Post -Headers $headers
+```
+
+For previously filled exposure, use the separate evidence-review endpoint.
+Hash the four private evidence files, supply the exact confirmed broker entry
+order ID and tag, and enter all booked trade IDs for the episode. The account
+hash binds the review to the authenticated Kite account. For absent API order
+history, prepare `archived-terminal-orders.json` from the reviewed order export
+as an array of records with `broker_order_id`, `broker_tag`, `status` and
+`filled_quantity`. Include only cancelled or rejected DAY orders with their
+actual cumulative fill counts. Confirm settlement and current CNC sell
+authorization in Kite. The review leaves entries paused.
+
+```powershell
+$case = 'C:\private\india\recovery-case'
+$episodeId = Read-Host 'Enter episode_id from execution history'
+$entryIds = @((Read-Host 'Enter comma-separated entry trade IDs') -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$exitIds = @((Read-Host 'Enter comma-separated exit trade IDs, or leave blank') -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$brokerAccount = (Read-Host 'Enter the reviewed Kite user ID').Trim()
+$digest = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $accountHash = ([BitConverter]::ToString($digest.ComputeHash([Text.Encoding]::UTF8.GetBytes($brokerAccount)))).Replace('-', '').ToLowerInvariant()
+} finally {
+    $digest.Dispose()
+    Remove-Variable brokerAccount
+}
+$archiveFile = Join-Path $case 'archived-terminal-orders.json'
+$archived = @()
+if (Test-Path -LiteralPath $archiveFile -PathType Leaf) {
+    $archived = @(Get-Content -Raw -LiteralPath $archiveFile | ConvertFrom-Json)
+}
+$filledReview = @{
+    operator = 'india-operator'
+    note = 'Reviewed prior-session exposure and all booked fills'
+    broker_order_id = (Read-Host 'Broker entry order ID')
+    broker_tag = (Read-Host 'Original broker entry tag')
+    remaining_quantity = [int](Read-Host 'Verified remaining managed quantity')
+    entry_trade_ids = $entryIds
+    exit_trade_ids = $exitIds
+    broker_account_sha256 = $accountHash
+    archived_terminal_orders = $archived
+    order_export_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $case 'orders.csv')).Hash.ToLowerInvariant()
+    trade_export_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $case 'trades.csv')).Hash.ToLowerInvariant()
+    contract_note_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $case 'contract-evidence.pdf')).Hash.ToLowerInvariant()
+    ownership_evidence_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $case 'ownership-evidence.pdf')).Hash.ToLowerInvariant()
+} | ConvertTo-Json
+Invoke-RestMethod -Uri "$india/india/live/episodes/$episodeId/review-prior-session" -Method Post -Headers $headers -ContentType 'application/json' -Body $filledReview
+```
+
+The next command may create a real protective CNC stop. Run it only with
+separate broker-write authorization, live manual execution enabled, and
+entries paused. Confirm the returned order ID in Kite. A rejected or unknown
+submission requires operator reconciliation. Replaying this command cannot
+replace an existing recovery attempt.
+
+```powershell
+$restore = @{ operator = 'india-operator'; note = 'Authorized recovery after review and CNC sell verification' } | ConvertTo-Json
+Invoke-RestMethod -Uri "$india/india/live/episodes/$episodeId/restore-prior-session-protection" -Method Post -Headers $headers -ContentType 'application/json' -Body $restore
+Invoke-RestMethod -Uri "$india/india/live/execution-history" -Headers $headers
+```
 
 Abort for denied authorization, stale ticks, broker/ledger mismatch, ambiguous order acknowledgement, insufficient capacity, missing protection, or an exit that cannot be confirmed before cutoff. Pause first and confirm it through readiness. Use cancellation and emergency exit only with supervision. Review the broker order book by order ID and tag independently before placing a manual recovery order. An unresolved or partial sell can still fill. Confirm cancellation or terminal status and the broker's current sellable quantity before placing another sell. Exit only provably managed shares. Escalate ownership ambiguity to Zerodha and retain the incident, fills and position evidence.
 

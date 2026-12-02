@@ -12,7 +12,7 @@ from threading import RLock
 from typing import Callable, Mapping
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from .models import Instrument, OrderSide, OrderStatus, OrderType, PositionSide
+from .models import Instrument, OrderSide, OrderStatus, OrderType, PositionSide, TradeIntent
 from .order_management import BrokerRejected, ManagedOrder
 from .portfolio import PortfolioError, PortfolioManager
 
@@ -195,6 +195,10 @@ class PaperBroker(BrokerAdapter):
         account_id: str = "PAPER",
         slippage_bps: float = 0.0,
         fee_rate: float = 0.0,
+        fee_estimator: Callable[[int, float, OrderSide], float] | None = None,
+        cumulative_loss_limit_inr: float | None = None,
+        daily_loss_limit_inr: float | None = None,
+        max_entry_notional_inr: float | None = None,
         clock: Callable[[], datetime] | None = None,
         market_status_fn: Callable[[str], bool] | None = None,
         execution_repository: object | None = None,
@@ -214,6 +218,16 @@ class PaperBroker(BrokerAdapter):
         self._account_id = account_id
         self._slip = slippage_bps / 10_000
         self._fee_rate = fee_rate
+        self._fee_estimator = fee_estimator
+        if any(limit is not None and (
+                portfolio.base_currency != "INR" or not 0 < limit < float("inf"))
+                for limit in (cumulative_loss_limit_inr, daily_loss_limit_inr,
+                              max_entry_notional_inr)):
+            raise BrokerConfigError("A fixed INR loss limit requires an INR portfolio and positive finite limit")
+        self._cumulative_loss_limit_inr = cumulative_loss_limit_inr
+        self._daily_loss_limit_inr = daily_loss_limit_inr
+        self._max_entry_notional_inr = max_entry_notional_inr
+        self.pending_entry_check = None
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._market_open = market_status_fn or (
             lambda market: True)  # paper default: always open
@@ -242,6 +256,17 @@ class PaperBroker(BrokerAdapter):
     def _require_connected(self) -> None:
         if not self._connected:
             raise BrokerDisconnected("paper broker is not connected")
+
+    def _entry_loss_blocker(self, order: ManagedOrder) -> str | None:
+        if order.trade_intent not in {TradeIntent.BUY, TradeIntent.SHORT_SELL}:
+            return None
+        limit = self._cumulative_loss_limit_inr
+        if limit is not None and self._pf.fees - self._pf.realized_pnl >= limit:
+            return "PAPER_CUMULATIVE_LOSS_LIMIT_REACHED"
+        daily = self._daily_loss_limit_inr
+        if daily is not None and self._pf.daily_pnl <= -daily:
+            return "PAPER_DAILY_LOSS_LIMIT_REACHED"
+        return None
 
     # ---- account ----
     def account(self) -> BrokerAccount:
@@ -274,6 +299,8 @@ class PaperBroker(BrokerAdapter):
             if order.instrument_id not in self._instruments:
                 self._record_rejection(order, f"unknown instrument {order.instrument_id}")
                 raise BrokerRejected(f"unknown instrument {order.instrument_id}")
+            if blocker := self._entry_loss_blocker(order):
+                raise BrokerRejected(blocker)
             if order.order_type is OrderType.STOP_LIMIT:
                 self._record_rejection(order, "STOP_LIMIT is not supported by the paper broker")
                 raise BrokerRejected(
@@ -325,7 +352,7 @@ class PaperBroker(BrokerAdapter):
                 raise BrokerRejected(rec.error or "rejected")
             return rec.broker_order_id
 
-    def cancel_order(self, broker_order_id: str) -> None:
+    def cancel_order(self, broker_order_id: str, *, reason: str | None = None) -> None:
         self._require_connected()
         with self._lock:
             rec = self._get(broker_order_id)
@@ -334,6 +361,8 @@ class PaperBroker(BrokerAdapter):
             if rec.status in (OrderStatus.FILLED, OrderStatus.REJECTED):
                 raise BrokerError(f"cannot cancel {rec.status.value} order")
             rec.status = OrderStatus.CANCELLED
+            if reason is not None:
+                rec.error = reason
             self._save_rec(rec)
 
     def modify_order(self, broker_order_id: str, *, quantity: int | None = None,
@@ -453,6 +482,13 @@ class PaperBroker(BrokerAdapter):
 
     def _apply_match(self, rec: _PaperOrder, *, persist: bool) -> None:
         instrument = self._instruments[rec.order.instrument_id]
+        if self.pending_entry_check is not None:
+            reason = self.pending_entry_check(rec.order, None, None)
+            if reason:
+                rec.status, rec.error = OrderStatus.CANCELLED, reason
+                if persist:
+                    self._save_rec(rec)
+                return
         if not self._market_open(instrument.market):
             return
         price = self._prices.get(rec.order.instrument_id)
@@ -470,14 +506,34 @@ class PaperBroker(BrokerAdapter):
             trigger = price >= rec.stop_price if buy else price <= rec.stop_price
         if not trigger:
             return
+        if blocker := self._entry_loss_blocker(rec.order):
+            rec.status, rec.error = OrderStatus.REJECTED, blocker
+            if persist:
+                self._save_rec(rec)
+            return
         slip_price = price * \
             (1 + self._slip) if buy else price * (1 - self._slip)
         fill_price = price if kind is OrderType.LIMIT else slip_price
         qty = rec.quantity - rec.filled
+        if self.pending_entry_check is not None:
+            reason = self.pending_entry_check(rec.order, fill_price, price)
+            if reason:
+                rec.status, rec.error = OrderStatus.CANCELLED, reason
+                if persist:
+                    self._save_rec(rec)
+                return
+        if (self._max_entry_notional_inr is not None
+                and rec.order.trade_intent in {TradeIntent.BUY, TradeIntent.SHORT_SELL}
+                and fill_price * qty > self._max_entry_notional_inr):
+            rec.status, rec.error = OrderStatus.REJECTED, "PAPER_ENTRY_FILL_EXCEEDS_NOTIONAL_LIMIT"
+            if persist:
+                self._save_rec(rec)
+            return
         try:
             self._pf.apply_fill(
                 instrument, rec.order.side, qty, fill_price, self._clock(),
-                fee=self._fee_rate * fill_price * qty,
+                fee=(self._fee_estimator(qty, fill_price, rec.order.side)
+                     if self._fee_estimator is not None else self._fee_rate * fill_price * qty),
                 slippage=abs(fill_price - price) * qty,
                 client_order_id=rec.order.client_order_id,
                 fill_sequence=rec.fill_events + 1)

@@ -64,6 +64,70 @@ def _loop(now, *, gate=None, cycles=None, mode=TradingMode.PAPER, **settings):
 
 
 class PaperLoopTests(TestCase):
+    def test_india_startup_waits_for_protection_before_closing_interrupted_scan(self):
+        loop, _, _ = _loop(IN_SESSION)
+        loop.progressive_india_research = True
+        loop.paper_execution_reconciled = lambda: True
+        monitor = SimpleNamespace(recovery_complete=False, status=Mock(side_effect=[
+            {"state": "RECOVERING"}, {"state": "HEALTHY"}, {"state": "HEALTHY"},
+        ]))
+        loop.protective_monitor = monitor
+        loop.cycles.repository.unfinished.return_value = [{"run_id": "partial"}]
+        loop._stop.wait = Mock(return_value=False)
+
+        def finish(_run_id, *, close_interrupted_scan):
+            self.assertTrue(close_interrupted_scan)
+            self.assertFalse(monitor.recovery_complete)
+            return {"status": "FAILED", "stage": "RECOVERY_OBSOLETE"}
+
+        loop.cycles.recover.side_effect = finish
+        loop.tick = lambda: loop._stop.set()
+        loop._run()
+        loop._stop.wait.assert_called_once_with(0.25)
+        loop.cycles.recover.assert_called_once_with("partial", close_interrupted_scan=True)
+        self.assertTrue(monitor.recovery_complete)
+
+    def test_india_progressive_batches_exclude_prior_candidates_and_rescan_on_the_minute(self):
+        from dataclasses import replace
+        from stockmarket.core.markets import MarketRegistry
+
+        now = datetime(2026, 12, 2, 5, 0, 1, tzinfo=timezone.utc)
+        loop, _, clock = _loop(now, interval_minutes=15)
+        india = default_markets().get("IN")
+        loop.markets = MarketRegistry()
+        loop.markets.register(replace(india, mics=("XNSE",),
+                                      exchange_calendars={"XNSE": india.calendar_for("XNSE")}))
+        loop.settings = replace(loop.settings, market="IN", universe_id="IN_NIFTY50")
+        calls = []
+
+        def research(_universe, **kwargs):
+            excluded = kwargs["shortlist_exclusions"]
+            calls.append(excluded)
+            symbol = ("XNSE:FIRST" if not excluded else
+                      "XNSE:SECOND" if len(excluded) == 1 else None)
+            return {"run_id": f"batch-{len(calls)}", "status": "COMPLETE", "payload": {
+                "shortlist": {"status": "RESEARCH_COMPLETE",
+                              "candidates": [{"instrument_id": symbol}] if symbol else []}},
+                "candidates": [{"instrument_id": symbol, "stage": "STRATEGY_SELECTED"}]
+                if symbol else []}
+
+        loop.cycles.research = SimpleNamespace(get_run_by_idempotency_key=lambda _: None, run=research)
+        run = loop.cycles.run = Mock(return_value={"run_id": "cycle", "candidates": []})
+        loop._progressive_india_tick(now, {})
+        loop._progressive_india_tick(now + timedelta(seconds=25), {})
+        assert calls == [()]
+        clock["now"] = now + timedelta(minutes=1)
+        loop._progressive_india_tick(clock["now"], {})
+        assert calls == [(), ("XNSE:FIRST",)]
+        assert [call.kwargs["research_run_id"] for call in run.call_args_list] == [
+            "batch-1", "batch-1", "batch-2"]
+        clock["now"] = now + timedelta(minutes=2)
+        loop._progressive_india_tick(clock["now"], {})
+        assert loop._progress["stop_reason"] == "NO_FURTHER_CREDIBLE_CANDIDATES"
+        clock["now"] = now + timedelta(minutes=15)
+        loop._progressive_india_tick(clock["now"], {})
+        assert calls[-1] == ()
+
     def test_half_hour_scan_does_not_skip_monitoring_or_close_window(self):
         loop, positions, clock = _loop(
             NEAR_CLOSE.replace(minute=30), interval_minutes=30)

@@ -119,18 +119,21 @@ class TradeProposalServiceTests(unittest.TestCase):
         signal_time: datetime = DATA_AT,
         stop: float | None = None,
         target: float | None = None,
+        instrument=INSTRUMENT,
+        evaluated_at: datetime = EVALUATED_AT,
+        entry: float = 100.0,
     ) -> None:
         stop = stop if stop is not None else (
             99.0 if side is SignalSide.BUY else 101.0)
         target = target if target is not None else (
             102.0 if side is SignalSide.BUY else 98.0)
         signal = Signal(
-            instrument_id=INSTRUMENT.instrument_id,
-            symbol=INSTRUMENT.symbol,
+            instrument_id=instrument.instrument_id,
+            symbol=instrument.symbol,
             timestamp=signal_time,
             strategy="orb_vwap",
             side=side,
-            entry_price=100.0,
+            entry_price=entry,
             stop_loss=stop,
             take_profit=target,
             reward_risk=2.0,
@@ -138,27 +141,27 @@ class TradeProposalServiceTests(unittest.TestCase):
             expected_edge=100.0,
             signal_id=SIGNAL_ID,
         )
-        now = EVALUATED_AT.isoformat()
+        now = evaluated_at.isoformat()
         data_at = signal_time.isoformat()
-        created_at = (EVALUATED_AT - timedelta(minutes=1)).isoformat()
+        created_at = (evaluated_at - timedelta(minutes=1)).isoformat()
         snapshot_payload = {
             "snapshot_id": SNAPSHOT_ID,
             "run_id": RESEARCH_RUN_ID,
-            "instrument_id": INSTRUMENT.instrument_id,
-            "market": INSTRUMENT.market,
-            "as_of": (EVALUATED_AT - timedelta(minutes=2)).isoformat(),
+            "instrument_id": instrument.instrument_id,
+            "market": instrument.market,
+            "as_of": (evaluated_at - timedelta(minutes=2)).isoformat(),
             "created_at": created_at,
         }
         assessment_context = {
             "snapshot_id": SNAPSHOT_ID,
             "snapshot_created_at": created_at,
-            "instrument_id": INSTRUMENT.instrument_id,
-            "symbol": INSTRUMENT.symbol,
-            "market": INSTRUMENT.market,
-            "asset_class": INSTRUMENT.asset_class.value,
-            "currency": INSTRUMENT.currency,
-            "timezone": INSTRUMENT.timezone,
-            "as_of": (EVALUATED_AT - timedelta(minutes=2)).isoformat(),
+            "instrument_id": instrument.instrument_id,
+            "symbol": instrument.symbol,
+            "market": instrument.market,
+            "asset_class": instrument.asset_class.value,
+            "currency": instrument.currency,
+            "timezone": instrument.timezone,
+            "as_of": (evaluated_at - timedelta(minutes=2)).isoformat(),
             "registered_strategies": [{
                 "name": "orb_vwap",
                 "implementation": "OrbVwapStrategy",
@@ -171,7 +174,7 @@ class TradeProposalServiceTests(unittest.TestCase):
             "created_at": created_at,
             "assessment": {
                 "snapshot_id": SNAPSHOT_ID,
-                "instrument_id": INSTRUMENT.instrument_id,
+                "instrument_id": instrument.instrument_id,
                 "status": "COMPLETE",
                 "assessed_at": created_at,
                 "recommended_strategy": "orb_vwap",
@@ -179,7 +182,7 @@ class TradeProposalServiceTests(unittest.TestCase):
             },
         }
         candidate_payload = {
-            "instrument_id": INSTRUMENT.instrument_id,
+            "instrument_id": instrument.instrument_id,
             "snapshot_id": SNAPSHOT_ID,
             "stage": "STRATEGY_SELECTED",
             "opportunity": {
@@ -190,7 +193,7 @@ class TradeProposalServiceTests(unittest.TestCase):
         generation_payload = {
             "provenance": {
                 "run_id": RUN_ID,
-                "instrument_id": INSTRUMENT.instrument_id,
+                "instrument_id": instrument.instrument_id,
                 "strategy": "orb_vwap",
                 "strategy_version": "1.0.0",
                 "data_quality": "VALID",
@@ -218,7 +221,7 @@ class TradeProposalServiceTests(unittest.TestCase):
                (snapshot_id, run_id, instrument_id, scanner_rank,
                 scanner_score, as_of, status, payload)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (SNAPSHOT_ID, RESEARCH_RUN_ID, INSTRUMENT.instrument_id, 1,
+            (SNAPSHOT_ID, RESEARCH_RUN_ID, instrument.instrument_id, 1,
              50.0, now, "COMPLETE", to_json(snapshot_payload)),
         )
         self.db.execute(
@@ -241,7 +244,7 @@ class TradeProposalServiceTests(unittest.TestCase):
         )
         request = {
             "mode": "PAPER",
-            "as_of": (EVALUATED_AT - timedelta(minutes=2)).isoformat(),
+            "as_of": (evaluated_at - timedelta(minutes=2)).isoformat(),
         }
         self.db.execute(
             """INSERT INTO autonomous_research_runs
@@ -256,7 +259,7 @@ class TradeProposalServiceTests(unittest.TestCase):
                (run_id, instrument_id, stage, snapshot_id, opportunity_id,
                 error, updated_at, payload)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (RUN_ID, INSTRUMENT.instrument_id, "SIGNAL_GENERATED",
+            (RUN_ID, instrument.instrument_id, "SIGNAL_GENERATED",
              SNAPSHOT_ID, OPPORTUNITY_ID, None, now, to_json(candidate_payload)),
         )
         self.db.execute(
@@ -285,12 +288,44 @@ class TradeProposalServiceTests(unittest.TestCase):
                 input_fingerprint, status, reason, signal_id, generated_at,
                 payload)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (GENERATION_ID, "generation-key", RUN_ID, INSTRUMENT.instrument_id,
-             OPPORTUNITY_ID, SNAPSHOT_ID, INSTRUMENT.instrument_id,
+            (GENERATION_ID, "generation-key", RUN_ID, instrument.instrument_id,
+             OPPORTUNITY_ID, SNAPSHOT_ID, instrument.instrument_id,
              "orb_vwap", "1.0.0", now, data_at, "fingerprint",
              "SIGNAL_GENERATED", None, str(signal.signal_id), now,
              to_json(generation_payload)),
         )
+
+    def test_india_candidates_reach_profitability_evaluation_with_configured_slippage(self):
+        evaluated_at = datetime(2026, 12, 2, 7, 27, tzinfo=timezone.utc)
+        for symbol, entry in (("ITC", 400.0), ("SUNPHARMA", 1176.4)):
+            with self.subTest(symbol=symbol):
+                db = SQLiteDatabase()
+                self.addCleanup(db.close)
+                migrate(db)
+                self.db = db
+                self.store = Store(db)
+                instrument = default_markets().get("IN").instrument(
+                    symbol, mic="XNSE", asset_class=AssetClass.EQUITY, tick_size=0.05)
+                self.seed_signal(instrument=instrument, evaluated_at=evaluated_at,
+                                 signal_time=evaluated_at - timedelta(minutes=2),
+                                 entry=entry, stop=round(entry * 0.996 * 20) / 20,
+                                 target=round(entry * 1.008 * 20) / 20)
+                self.service.autonomous_repository = self.store.autonomous_research
+                self.service.research_repository = self.store.research_runs
+                self.service.opportunity_repository = self.store.research_runs
+                self.service.signal_generation_repository = self.store.signal_generations
+                self.service.signal_repository = self.store.signals
+                self.service.proposal_repository = self.store.trade_proposals
+                self.service.portfolio = PortfolioManager("INR", 20_000)
+                self.service.sizing_limits = replace(self.service.sizing_limits,
+                                                    max_order_notional=5_000)
+                self.service.instruments = {instrument.instrument_id: instrument}
+                self.service.clock = lambda: evaluated_at
+                self.service.india_paper_charge_gate = True
+                self.service.india_paper_same_session_estimate = True
+                self.service.india_paper_slippage_bps = 50.0
+                result = self.service.evaluate(RUN_ID, instrument.instrument_id)
+                self.assertIn("EXPECTED_NET_PROFIT_AFTER_CHARGES_NOT_POSITIVE", result["reason"])
 
     def test_buy_signal_is_sized_risk_gated_persisted_and_never_submitted(self) -> None:
         original_cash = self.portfolio.cash_base

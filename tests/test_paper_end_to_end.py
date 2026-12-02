@@ -8,16 +8,22 @@ No network access, paid API or broker credential is used, and nothing leaves the
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+import pandas as pd
 
 from stockmarket.api.app import create_app
 from stockmarket.api.bootstrap import build_context
 from stockmarket.core.ai import AIAnalyst
 from stockmarket.core.data.provider import Quote
+from stockmarket.core.data.mock import MockProvider
+from stockmarket.core.data.provider import DataUnavailable
 from stockmarket.core.markets import default_markets
 from stockmarket.core.models import AssetClass
 from stockmarket.core.persistence import SQLiteDatabase, Store, migrate
@@ -294,6 +300,136 @@ class PaperEndToEndTests(unittest.TestCase):
     def test_exploratory_switch_rejects_invalid_values(self):
         with self.assertRaises(ConfigurationError):
             self.context(auto_loop=True, extra_env={"PAPER_EXPLORATORY_AUTO_ENTRIES": "maybe"})
+
+    def test_india_experimental_candidate_fills_and_books_net_stop_loss(self):
+        self._india_experimental_candidate_exit("STOP_LOSS", 100.0)
+
+    def test_india_experimental_candidate_fills_and_books_net_target(self):
+        self._india_experimental_candidate_exit("TAKE_PROFIT", 104.0)
+
+    def _india_experimental_candidate_exit(self, exit_reason, exit_price):
+        self.store = make_store()
+        self.addCleanup(self.store.db.close)
+        instrument = default_markets().get("IN").instrument(
+            "SUNPHARMA", mic="XNSE", asset_class=AssetClass.EQUITY, tick_size=0.05)
+        self.store.instruments.save(instrument)
+        session_open = datetime(2026, 12, 2, 3, 45, tzinfo=timezone.utc)
+        entry_at = session_open + timedelta(minutes=150)
+        session_close = session_open + timedelta(minutes=375)
+        self.clock.at = session_open
+        self.data.daily.index = (
+            pd.bdate_range(end="2026-12-01", periods=len(self.data.daily), tz="Asia/Kolkata")
+            + pd.Timedelta(hours=15, minutes=30)
+        )
+        self.data.intraday.index = pd.date_range(
+            "2026-12-02 09:15", periods=len(self.data.intraday), freq="5min", tz="Asia/Kolkata")
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name)
+        symbols = ["SUNPHARMA"] + [f"FIXTURE{i:02d}" for i in range(49)]
+        constituents = path / "index.csv"
+        constituents.write_text("Company Name,Industry,Symbol,Series\n" + "".join(
+            f"{symbol},Healthcare,{symbol},EQ\n" for symbol in symbols), encoding="utf-8")
+        master = path / "master.csv"
+        master.write_text(
+            "instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,"
+            "tick_size,lot_size,instrument_type,segment,exchange\n" + "".join(
+                f"{257 + index * 256},{index + 1},{symbol},{symbol},0,,0,0.05,1,EQ,NSE,NSE\n"
+                for index, symbol in enumerate(symbols)), encoding="utf-8")
+        bars = self.data
+
+        class SessionFeed(MockProvider):
+            def get_ohlcv(self, current, interval, start, end):
+                if current.instrument_id != instrument.instrument_id:
+                    raise DataUnavailable("No bars for this synthetic fixture candidate")
+                return bars.get_ohlcv(current, interval, start, end)
+
+            def get_quote(self, current):
+                if current.instrument_id == instrument.instrument_id:
+                    return Quote(current.instrument_id, bars.price, bars.clock(), self.name)
+                return super().get_quote(current)
+
+        self.data = SessionFeed({instrument.instrument_id: instrument},
+                                clock=self.clock, synthetic_india=True)
+        base_complete = self.ai.complete
+
+        def complete(system, user):
+            if '"shadow_counts"' in user and '"ledger_facts"' in user:
+                return json.dumps({"title": "Fixture review", "thesis": "Synthetic only.",
+                                   "supporting_points": ["REVIEW_SAMPLING"]})
+            return base_complete(system, user)
+
+        self.ai.complete = complete
+        ctx = self.context(auto_loop=True, experimental_selection=False, extra_env={
+            "MARKETS": "IN", "BASE_CURRENCY": "INR", "PAPER_STARTING_CASH": "20000",
+            "INDIA_SYNTHETIC_PAPER": "true", "PAPER_EXPLORATORY_AUTO_ENTRIES": "true",
+            "MAX_ORDER_NOTIONAL": "5000", "MAX_SLIPPAGE_BPS": "20",
+            "PAPER_AUTO_LOOP_MARKET": "IN", "PAPER_AUTO_LOOP_UNIVERSE": "IN_NIFTY50",
+            "PAPER_AUTO_LOOP_INTERVAL_MINUTES": "15",
+            "INDIA_NIFTY50_CONSTITUENTS_FILE": str(constituents),
+            "INDIA_NIFTY50_CONSTITUENTS_SHA256": sha256(constituents.read_bytes()).hexdigest(),
+            "INDIA_KITE_INSTRUMENT_MASTER_FILE": str(master),
+            "INDIA_KITE_INSTRUMENT_MASTER_SHA256": sha256(master.read_bytes()).hexdigest(),
+            "RESEARCH_SESSIONS": json.dumps({"IN": {
+                "opening_range_minutes": 15, "entry_cutoff": "15:00",
+                "square_off": "15:20", "late_entry_start": "12:00"}}),
+        })
+        self.clock.at = entry_at
+        evidence = ctx.india_readiness.instrument_status(instrument.instrument_id)
+        self.assertTrue(evidence["execution_eligible"], evidence)
+        self.assertEqual(evidence["validation_scope"], "SYNTHETIC_PAPER_ONLY")
+        self.assertFalse(evidence["checks"]["provider_validated"])
+        self.assertFalse(evidence["checks"]["instrument_mapping_verified"])
+        self.clock.at = session_open
+        loop = ctx.paper_loop
+        monitor = loop.protective_monitor
+        monitor.enable()
+        self.assertEqual(monitor.run_once()["status"], "HEALTHY")
+        with patch.object(loop, "tick", side_effect=loop._stop.set):
+            loop._run()
+        loop._stop.clear()
+        self.assertTrue(monitor.status()["entry_ready"])
+        while self.clock.at < entry_at:
+            monitor.run_once()
+            loop.tick()
+            self.clock.at += timedelta(minutes=1)
+        self.assertEqual(self.store.orders.all(), [])
+        bars.price = 101.95
+        tick = loop.tick()
+        self.assertEqual(tick["action"], "CYCLE", tick)
+        self.assertEqual(loop.status()["progressive_research"]["batch"], 1)
+        cycle = ctx.autonomous_paper_trading.get_run(tick["run_id"])
+        candidate = next(row for row in cycle["candidates"] if row["candidate_id"] == instrument.instrument_id)
+        self.assertEqual(candidate["status"], "COMPLETE",
+                         candidate["payload"]["decision_trace"]["reason"])
+        self.clock.at += timedelta(seconds=1)
+        self.assertEqual(self.store.fills.all(), [])
+        bars.price = 102.0
+        monitor.run_once()
+        self.assertEqual([fill["side"] for fill in self.store.fills.all()], ["BUY"])
+        self.clock.at += timedelta(seconds=1)
+        bars.price = exit_price
+        monitor.run_once()
+        buy, sell = self.store.fills.all()
+        self.assertEqual(sell["side"], "SELL")
+        self.assertGreater(buy["fee"] + sell["fee"], 0)
+        outcome, = self.client(ctx).get("/paper/outcomes", headers=HEADERS).json()["outcomes"]
+        self.assertIn(exit_reason, outcome["exit_reasons"])
+        gross = (sell["price"] - buy["price"]) * sell["quantity"]
+        self.assertAlmostEqual(outcome["net_pnl"], gross - buy["fee"] - sell["fee"])
+        self.clock.at = entry_at + timedelta(minutes=1)
+        while self.clock.at < session_close:
+            monitor.run_once()
+            loop.tick()
+            self.clock.at += timedelta(minutes=1)
+        self.assertEqual(loop.tick()["action"], "MARKET_CLOSED")
+        summary = loop.status()["shadow_learning"]["summary"]
+        self.assertEqual(summary["counts"]["observed"], 50)
+        self.assertGreaterEqual(summary["rows"][0]["samples"], 75)
+        self.assertEqual(summary["ledger_facts"]["completed_trades"], 1)
+        self.assertEqual(summary["ledger_facts"]["realized_net_inr"], round(outcome["net_pnl"], 2))
+        self.assertEqual(summary["learning_status"], "COMPLETE")
+        self.assertIsNotNone(loop.india_shadow.prior_learning())
 
     def test_experimental_result_cannot_be_reused_as_validated_selection(self):
         ctx = self.context(experimental_selection=False)

@@ -219,6 +219,7 @@ class AutonomousResearchService:
         validated_selection: bool = False,
         deprioritized: tuple[str, ...] = (),
         session_shortlist: bool = False,
+        shortlist_exclusions: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         if mode != "PAPER":
             raise AutonomousResearchError("autonomous opportunity discovery is PAPER-only")
@@ -377,6 +378,10 @@ class AutonomousResearchService:
                 "session": timestamp.astimezone(ZoneInfo(self.markets.get(code).timezone)).date().isoformat(),
                 "limit": 25,
             }
+            if shortlist_exclusions:
+                if universe_id != "IN_NIFTY50" or validated_selection:
+                    raise ValueError("shortlist exclusions require experimental Nifty 50 research")
+                request["shortlist_exclusions"] = sorted(set(shortlist_exclusions))
         if deprioritized:
             # Ranking hint only: deprioritized instruments stay eligible and in the universe.
             request["deprioritized"] = sorted(set(deprioritized))
@@ -499,8 +504,14 @@ class AutonomousResearchService:
                         **scope, "status": "AI_INVALID", "candidates": [],
                         "reason": "shortlist dispatch interrupted; explicit controlled refresh required"}
                     self._update(run_id, "RUNNING", "ASSESSING", payload)
+                    excluded_ids = set(request.get("shortlist_exclusions", ()))
+                    eligible_ids = snapshot_ids
+                    if excluded_ids:
+                        eligible_ids = [row["snapshot_id"]
+                                        for row in self.candidate_research.research_runs.snapshots(research_id)
+                                        if row["instrument_id"] not in excluded_ids]
                     payload["shortlist"] = self.candidate_assessment.shortlist(
-                        snapshot_ids, market=scope["market"], session=scope["session"])
+                        eligible_ids, market=scope["market"], session=scope["session"])
                     self._update(run_id, "RUNNING", "ASSESSING", payload)
                 shortlist = payload["shortlist"]
                 if shortlist["status"] != "RESEARCH_COMPLETE":

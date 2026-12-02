@@ -396,6 +396,45 @@ class IndiaLiveApprovalDecisionBody(BaseModel):
         return value
 
 
+class IndiaPriorDayEntryEvidenceBody(IndiaLiveApprovalDecisionBody):
+    broker_order_id: str = Field(pattern=r"^[0-9]{1,32}$")
+    broker_tag: str = Field(pattern=r"^c[0-9a-f]{19}$")
+    instrument_id: str = Field(pattern=r"^XNSE:[A-Z0-9&-]{1,30}$")
+    session_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    quantity: int = Field(gt=0, strict=True)
+    filled_quantity: Literal[0]
+    status: Literal["CANCELLED", "REJECTED"]
+    validity: Literal["DAY"]
+    side: Literal["BUY"]
+    product: Literal["CNC"]
+    order_export_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    trade_export_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    contract_note_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    ownership_evidence_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class IndiaArchivedTerminalOrderBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    broker_order_id: str = Field(pattern=r"^[0-9]{1,32}$")
+    broker_tag: str = Field(pattern=r"^c[0-9a-f]{19}$")
+    status: Literal["CANCELLED", "REJECTED"]
+    filled_quantity: int = Field(ge=0, strict=True)
+
+
+class IndiaPriorSessionExposureEvidenceBody(IndiaLiveApprovalDecisionBody):
+    broker_order_id: str = Field(pattern=r"^[0-9]{1,32}$")
+    broker_tag: str = Field(pattern=r"^c[0-9a-f]{19}$")
+    remaining_quantity: int = Field(gt=0, strict=True)
+    entry_trade_ids: list[str] = Field(min_length=1, max_length=500)
+    exit_trade_ids: list[str] = Field(max_length=500)
+    order_export_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    trade_export_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    contract_note_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    ownership_evidence_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    broker_account_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    archived_terminal_orders: list[IndiaArchivedTerminalOrderBody] | None = Field(default=None, max_length=100)
+
+
 class IndiaLiveConfirmedChargesBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     trade_id: str = Field(min_length=1, max_length=100)

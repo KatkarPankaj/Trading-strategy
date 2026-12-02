@@ -17,7 +17,8 @@ from .recovery import RecoveryManager
 class IndiaPaperReadiness:
     def __init__(self, *, execution_market: str, instruments: Mapping[str, Instrument],
                  markets: MarketRegistry, portfolio: PortfolioManager, provider: object, recovery: RecoveryManager,
-                 starting_cash_explicit: bool, clock: Callable[[], datetime]) -> None:
+                 starting_cash_explicit: bool, clock: Callable[[], datetime],
+                 synthetic_paper_ids: frozenset[str] = frozenset(), synthetic_paper_feed: bool = False) -> None:
         self.execution_market = execution_market
         self.instruments = instruments
         self.markets = markets
@@ -26,6 +27,8 @@ class IndiaPaperReadiness:
         self.recovery = recovery
         self.starting_cash_explicit = starting_cash_explicit
         self.clock = clock
+        self.synthetic_paper_ids = synthetic_paper_ids
+        self.synthetic_paper_feed = synthetic_paper_feed
 
     def instrument_status(self, identity: str) -> dict[str, Any]:
         instrument = self.instruments[identity]
@@ -47,7 +50,7 @@ class IndiaPaperReadiness:
         funding = self.starting_cash_explicit and self.portfolio.base_currency == "INR" \
             and isinstance(cash, (int, float)) and isfinite(cash) and cash > 0
         recovery = self.recovery.execution_ready
-        # No currently registered adapter supplies independently validated India execution evidence.
+        # These production evidence checks remain false in the synthetic profile.
         checks = {
             "observation_enabled": True,
             "calendar_verified": bool(covered),
@@ -71,6 +74,10 @@ class IndiaPaperReadiness:
             "regular_session": "OUTSIDE_VERIFIED_EXCHANGE_SESSION",
         }
         for key, code in codes.items():
+            if self.synthetic_paper_feed and key in {"instrument_mapping_verified", "provider_validated"}:
+                if key == "instrument_mapping_verified" and identity not in self.synthetic_paper_ids:
+                    reasons.append("SYNTHETIC_PAPER_INSTRUMENT_NOT_IN_PINNED_NIFTY50")
+                continue
             if not checks[key]:
                 reasons.append(code)
         return {
@@ -78,6 +85,7 @@ class IndiaPaperReadiness:
             "checks": checks, "execution_eligible": not reasons,
             "status": "BLOCKED" if reasons else "PER_ORDER_VALIDATION_REQUIRED",
             "blockers": reasons, "provider": expected_provider_name(self.provider, instrument),
+            "validation_scope": "SYNTHETIC_PAPER_ONLY" if self.synthetic_paper_feed else "STANDARD",
             "quote_status": "PER_ORDER_VALIDATION_REQUIRED", "risk_approval": False,
             "cross_currency_funding": "UNSUPPORTED", "execution": "NOT_SUBMITTED",
         }

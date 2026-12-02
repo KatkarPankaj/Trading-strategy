@@ -17,7 +17,8 @@ from ..core.instrument_master import bootstrap_instruments
 from ..core.personal_research import PersonalResearchService
 from ..core.market_profiles import default_research_sessions
 from ..core.executors import TradingMode
-from ..core.models import AssetClass, Instrument, TradingStatus, TradeIntent
+from ..core.models import AssetClass, Instrument, OrderSide, TradingStatus, TradeIntent
+from ..core.india_charges import estimate_cnc_leg
 from ..core.observability import CheckResult, ErrorCounter, HealthMonitor
 from ..core.order_management import OrderManager
 from ..core.market_session import MarketSession
@@ -95,8 +96,11 @@ from ..core.trading_service import OrderTicket, TradingService
 from ..core.market_stats import MarketStatsProvider, MarketStatsSettings
 from ..core.adaptive_discovery import AdaptiveDiscoverySettings, parse_discovery_settings
 from ..core.paper_loop import PaperLoopSettings, PaperTradingLoop
+from ..core.india_paper_shadow import IndiaPaperShadow, paper_session_facts
+from ..core.india_paper_entry import IndiaPaperEntryCheck
 from ..core.paper_worker import PaperWorkerLease
 from ..core.india_readiness import IndiaPaperReadiness
+from ..core.data.mock import MockProvider
 from ..core.india_live import IndiaExecutionMode, IndiaExecutionSettings
 from ..core.india_live_ledger import IndiaLiveLedger
 from ..core.india_live_execution import IndiaLiveExecutionService, estimate_india_pilot_leg
@@ -371,6 +375,12 @@ def _build_context(
     errors += [f"{n} is required" for n, v in needed.items() if not v]
     calendar_directory = (env.get("MARKET_CALENDAR_DIRECTORY") or "").strip()
     registry = default_markets(Path(calendar_directory) if calendar_directory else None)
+    if _env_bool(env, "INDIA_SYNTHETIC_PAPER", False):
+        india = registry.get("IN")
+        nse = india.calendar_for("XNSE")
+        registry = MarketRegistry()
+        registry.register(replace(india, mics=("XNSE",), calendar=nse,
+                                  exchange_calendars={"XNSE": nse}))
     research_markets = registry.codes() if personal_research_mode else settings.markets
     errors += [f"MARKETS lists unknown market {m!r}; known: {list(registry.codes())}"
                for m in settings.markets if m not in registry.codes()]
@@ -534,6 +544,11 @@ def _build_context(
     auto_migrate = (env.get("AUTO_MIGRATE") or (
         "false" if settings.environment in (Environment.STAGING, Environment.PRODUCTION) else "true")).lower() == "true"
     local_india = _env_bool(env, "INDIA_LOCAL_PRODUCTION", False)
+    if _env_bool(env, "INDIA_SYNTHETIC_PAPER", False) and (
+            settings.markets != ("IN",) or settings.data_provider != "mock"
+            or settings.execution.mode is not TradingMode.PAPER
+            or _env_bool(env, "KITE_BROKER_ENABLED", False)):
+        raise ConfigurationError("India synthetic paper requires an India-only mock feed without Kite")
     if local_india:
         if store is not None or auto_migrate or settings.environment is not Environment.PRODUCTION:
             raise ConfigurationError(["India local production requires managed storage and explicit migration"])
@@ -626,7 +641,17 @@ def _build_context(
             outcome_feedback.process()
 
     portfolio.on_fill = persist_paper_fill
+    synthetic_india = _env_bool(env, "INDIA_SYNTHETIC_PAPER", False)
+    def synthetic_cnc_fee(quantity: int, price: float, side: OrderSide) -> float:
+        return estimate_cnc_leg(quantity, price, sell=side is OrderSide.SELL, delivery=False,
+                                conservative=False)
+
     broker = PaperBroker(portfolio, instruments, clock=now,
+        fee_estimator=synthetic_cnc_fee if synthetic_india else None,
+        cumulative_loss_limit_inr=500 if synthetic_india else None,
+        daily_loss_limit_inr=500 if synthetic_india else None,
+        max_entry_notional_inr=limits.max_order_notional if synthetic_india else None,
+        slippage_bps=settings.risk.max_slippage_bps if synthetic_india else 0.0,
         market_status_fn=lambda m: registry.is_regular_session(m, now()),
         execution_repository=store.paper_execution,
         fills_repository=store.fills,
@@ -811,6 +836,9 @@ def _build_context(
             max_market_data_age=signal_generation.settings.max_market_data_age,
         ),
         clock=now,
+        india_paper_charge_gate=_env_bool(env, "INDIA_SYNTHETIC_PAPER", False),
+        india_paper_same_session_estimate=synthetic_india and _exploratory_from_env(env),
+        india_paper_slippage_bps=settings.risk.max_slippage_bps,
     )
     health.register_check("market_data_provider", lambda: CheckResult(
         market_data.breaker_state != "OPEN",
@@ -963,7 +991,10 @@ def _build_context(
     india_readiness = IndiaPaperReadiness(
         execution_market=execution_market, instruments=instruments, markets=registry,
         portfolio=portfolio, provider=market_data, recovery=recovery,
-        starting_cash_explicit=bool((env.get("PAPER_STARTING_CASH") or "").strip()), clock=now)
+        starting_cash_explicit=bool((env.get("PAPER_STARTING_CASH") or "").strip()), clock=now,
+        synthetic_paper_feed=synthetic_india and isinstance(raw_market_data, MockProvider)
+        and raw_market_data.synthetic_india,
+        synthetic_paper_ids=frozenset(nifty50_definition.instrument_ids if nifty50_definition else ()))
     logger.info("paper worker scope configured", execution_market=execution_market,
                 base_currency=settings.base_currency, scheduling_scope="SINGLE_MARKET",
                 paper_auto_loop=env.get("PAPER_AUTO_LOOP", "false"))
@@ -1008,6 +1039,34 @@ def _build_context(
 
             paper_loop.entry_readiness_check = ai_entry_readiness
         autonomous_paper_trading.session_shortlists = True
+        paper_loop.progressive_india_research = (
+            execution_market == "IN" and synthetic_india
+            and autonomous_paper_trading.exploratory
+            and paper_loop.settings.universe_id == "IN_NIFTY50")
+        if paper_loop.progressive_india_research and raw_market_data.name == "mock":
+            paper_loop.paper_execution_reconciled = lambda: recovery.execution_ready
+            try:
+                validity = int(env.get("INDIA_PAPER_PENDING_ENTRY_MINUTES", "15"))
+                if not 1 <= validity <= 375:
+                    raise ValueError
+            except (ValueError, TypeError):
+                raise ConfigurationError("INDIA_PAPER_PENDING_ENTRY_MINUTES must be from 1 to 375") from None
+            entry_check = IndiaPaperEntryCheck(
+                store=store, signals=signal_generation, provider=raw_market_data,
+                instruments=instruments, markets=registry, clock=now,
+                validity=timedelta(minutes=validity),
+                flatten_minutes=paper_loop.settings.eod_flatten_minutes,
+                slippage_bps=settings.risk.max_slippage_bps, risk_cutoff=end)
+            broker.pending_entry_check = entry_check
+            paper_position_manager.pending_entry_check = entry_check
+            paper_position_manager.cancel_pending_entry = broker.cancel_order
+            paper_loop.india_shadow = IndiaPaperShadow(
+                audit=store.audit, provider=raw_market_data, analyst=research_analyst,
+                instruments={key: instrument for key, instrument in instruments.items()
+                             if instrument.market == "IN" and instrument.exchange == "XNSE"},
+                slippage_bps=settings.risk.max_slippage_bps, clock=now,
+                session_facts=lambda day: paper_session_facts(store, day))
+            candidate_assessment.synthetic_shadow_history = paper_loop.india_shadow.prior_learning
         autonomous_paper_trading.entry_permission = paper_loop.entry_blocker
         autonomous_paper_trading.operational_status = lambda: {
             "entry_pause_reason": paper_loop.entry_blocker(),
@@ -1261,6 +1320,7 @@ def _build_context(
     if (india_live_executor is not None and autonomous_research is not None
             and signal_generation is not None and trade_proposals is not None
             and callable(getattr(india_live_broker, "stream_quote", None))):
+        trade_proposals.closed_india_proposal_ids = india_live_ledger.closed_proposal_ids
         try:
             research_interval = int(env.get("INDIA_RESEARCH_INTERVAL_SECONDS", "0"))
             if research_interval != 0 and not 900 <= research_interval <= 3600:
@@ -1269,7 +1329,8 @@ def _build_context(
             raise ConfigurationError(f"invalid India research cadence: {exc}") from None
         india_candidate_watch = IndiaCandidateWatch(
             india_live_executor, autonomous_research, signal_generation, trade_proposals,
-            research_interval_seconds=research_interval)
+            research_interval_seconds=research_interval,
+            scheduled_instruments=nifty50_definition.instrument_ids if nifty50_definition else ())
     return ApiContext(settings=settings, paper=paper, live=None, store=store, health=health,
                       market_watch=market_watch,
                       api_token=token, gate=gate, recovery=recovery, markets=registry, readiness=checker,
@@ -1371,7 +1432,10 @@ def _kite_broker_from_env(env: Mapping[str, str], store: Store, registry: Any,
     broker = KiteBrokerAdapter(
         client, mapping, market_status=market_status, clock=clock,
         max_position_value_inr=india_settings.pilot_limits.max_position_value_inr,
-        stream=stream, streaming_required=True, continuous_cutoffs=cutoffs)
+        stream=stream, streaming_required=True, continuous_cutoffs=cutoffs,
+        personal_symbols=frozenset(
+            symbol.strip() for symbol in env.get("INDIA_PERSONAL_NSE_HOLDINGS", "").split(",")
+            if symbol.strip()))
     adapter_ref["broker"] = broker
     return broker
 

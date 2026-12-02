@@ -14,7 +14,8 @@ _log = logging.getLogger(__name__)
 
 
 class IndiaCandidateWatch:
-    def __init__(self, executor, research, signals, proposals, *, research_interval_seconds: int = 0):
+    def __init__(self, executor, research, signals, proposals, *, research_interval_seconds: int = 0,
+                 scheduled_instruments: tuple[str, ...] = ()):
         self.executor = executor
         self.research = research
         self.signals = signals
@@ -25,6 +26,7 @@ class IndiaCandidateWatch:
         self._research_thread = None
         self._research_lock = threading.Lock()
         self._research_interval = research_interval_seconds
+        self._scheduled_instruments = scheduled_instruments
         self.db.execute("""CREATE TABLE IF NOT EXISTS india_candidate_watch (
             run_id TEXT NOT NULL, instrument_id TEXT NOT NULL, session TEXT NOT NULL,
             trigger_price DOUBLE PRECISION NOT NULL, expires_at TEXT NOT NULL,
@@ -254,12 +256,22 @@ class IndiaCandidateWatch:
                 bucket = int(now.timestamp()) // self._research_interval
                 if (bucket != last_bucket and self.executor.settings.data_retention_permission_confirmed
                         and self.executor.settings.external_ai_data_permission_confirmed
-                        and self.executor.broker.market_status("IN").is_open):
+                        and self.executor.broker.market_status("IN").is_open
+                        and self._scheduled_research_before_cutoff(now)):
                     last_bucket = bucket
                     self.refresh_shortlist()
             except Exception:
                 _log.error("India scheduled shortlist failed")
             self._stop.wait(5)
+
+    def _scheduled_research_before_cutoff(self, now: datetime) -> bool:
+        minutes = self.executor.settings.eod_exit_minutes
+        if not self._scheduled_instruments or minutes <= 0:
+            return True
+        lead = timedelta(minutes=minutes + 5)
+        cutoff = self.executor.broker.continuous_close_at
+        return all((close := cutoff(identity, now)) is not None and close - now > lead
+                   for identity in self._scheduled_instruments)
 
     def _run(self) -> None:
         while not self._stop.is_set():

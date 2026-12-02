@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from stockmarket.core.brokers import BrokerError, BrokerRejected, PaperBroker
+from stockmarket.core.india_charges import estimate_cnc_leg
 from stockmarket.core.models import OrderSide, OrderStatus, OrderType, TradeIntent
 from stockmarket.core.order_management import ManagedOrder
 from stockmarket.core.persistence import SQLiteDatabase, Store, migrate
@@ -66,6 +67,82 @@ class PaperQuoteBoundaryTests(TestCase):
             self.broker.submit_order(self.order())
         self.assertEqual(self.portfolio.fills, ())
         self.assertEqual(self.portfolio.cash["USD"], 10_000)
+
+    def test_india_cnc_simulated_target_and_stop_book_fees_and_net_cash(self):
+        instrument = replace(self.instrument, instrument_id="XNSE:TEST", symbol="TEST",
+                             exchange="XNSE", market="IN", timezone="Asia/Kolkata",
+                             currency="INR")
+        for exit_price, kind in ((100.8, OrderType.LIMIT), (99.6, OrderType.STOP)):
+            with self.subTest(kind=kind):
+                portfolio = PortfolioManager("INR", 20_000)
+                estimator = lambda qty, price, side: estimate_cnc_leg(
+                    qty, price, sell=side is OrderSide.SELL, delivery=False)
+                broker = PaperBroker(portfolio, {instrument.instrument_id: instrument},
+                                     clock=lambda: self.at, fee_estimator=estimator)
+                self.at = NOW
+                broker.connect()
+                broker.update_price(instrument.instrument_id, 100, NOW)
+                broker.submit_order(self.order(quantity=50, instrument_id=instrument.instrument_id,
+                                               symbol=instrument.symbol))
+                close = broker.submit_order(self.order(
+                    client_order_id="close", quantity=50, order_type=kind, side=OrderSide.SELL,
+                    instrument_id=instrument.instrument_id, symbol=instrument.symbol,
+                    trade_intent=TradeIntent.SELL_TO_CLOSE,
+                    limit_price=exit_price if kind is OrderType.LIMIT else None,
+                    stop_price=exit_price if kind is OrderType.STOP else None))
+                self.at = NOW + timedelta(seconds=1)
+                broker.update_price(instrument.instrument_id, exit_price, self.at)
+                self.assertEqual(broker.order_status(close).status, OrderStatus.FILLED)
+                self.assertEqual(portfolio.positions(), {})
+                fees = estimator(50, 100, OrderSide.BUY) + estimator(50, exit_price, OrderSide.SELL)
+                self.assertAlmostEqual(portfolio.fees, fees)
+                self.assertAlmostEqual(portfolio.cash_base - 20_000, (exit_price - 100) * 50 - fees)
+
+    def test_fixed_india_cumulative_loss_blocks_entries_but_allows_exit(self):
+        self._check_fixed_india_loss("cumulative")
+
+    def test_fixed_india_daily_loss_blocks_entries_but_allows_exit(self):
+        self._check_fixed_india_loss("daily")
+
+    def test_india_paper_gap_cannot_fill_above_notional_limit(self):
+        instrument = replace(self.instrument, instrument_id="XNSE:TEST", symbol="TEST",
+                             exchange="XNSE", market="IN", timezone="Asia/Kolkata", currency="INR")
+        portfolio = PortfolioManager("INR", 20_000)
+        broker = PaperBroker(portfolio, {instrument.instrument_id: instrument},
+                             clock=lambda: self.at, max_entry_notional_inr=5000)
+        broker.connect()
+        broker.update_price(instrument.instrument_id, 99, self.at)
+        order = self.order(instrument_id=instrument.instrument_id, symbol=instrument.symbol,
+                           quantity=50, order_type=OrderType.STOP, stop_price=100)
+        pending = broker.submit_order(order)
+        self.at += timedelta(seconds=1)
+        broker.update_price(instrument.instrument_id, 101, self.at)
+        self.assertEqual(broker.order_status(pending).error, "PAPER_ENTRY_FILL_EXCEEDS_NOTIONAL_LIMIT")
+        self.assertFalse(portfolio.fills)
+
+    def _check_fixed_india_loss(self, scope):
+        instrument = replace(self.instrument, instrument_id="XNSE:TEST", symbol="TEST",
+                             exchange="XNSE", market="IN", timezone="Asia/Kolkata", currency="INR")
+        portfolio = PortfolioManager("INR", 20_000)
+        broker = PaperBroker(portfolio, {instrument.instrument_id: instrument},
+                             clock=lambda: self.at, **{f"{scope}_loss_limit_inr": 500})
+        broker.connect()
+        broker.update_price(instrument.instrument_id, 100, self.at)
+        order = self.order(instrument_id=instrument.instrument_id, symbol=instrument.symbol, quantity=50)
+        broker.submit_order(order)
+        pending = broker.submit_order(replace(order, client_order_id="resting",
+                                              order_type=OrderType.LIMIT, limit_price=89))
+        self.at += timedelta(seconds=1)
+        broker.update_price(instrument.instrument_id, 90, self.at)
+        broker.submit_order(replace(order, client_order_id="exit", side=OrderSide.SELL,
+                                    trade_intent=TradeIntent.SELL_TO_CLOSE))
+        self.assertEqual(portfolio.realized_pnl, -500)
+        with self.assertRaisesRegex(BrokerRejected, f"PAPER_{scope.upper()}_LOSS_LIMIT_REACHED"):
+            broker.submit_order(replace(order, client_order_id="new"))
+        self.at += timedelta(seconds=1)
+        broker.update_price(instrument.instrument_id, 89, self.at)
+        self.assertEqual(broker.order_status(pending).status, OrderStatus.REJECTED)
+        self.assertFalse(portfolio.positions())
 
     def test_invalid_quote_updates_cannot_mark_or_fill_resting_order(self):
         broker_id = self.broker.submit_order(self.order(

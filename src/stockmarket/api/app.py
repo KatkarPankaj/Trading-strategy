@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
+from pydantic import BaseModel, Field
 
 from ..core.audit_trail import AuditContext, reconstruct
 from ..core.api_contract import DASHBOARD_CONTRACT_VERSION, DASHBOARD_FEATURES
@@ -65,6 +66,8 @@ from ..core.outcome_feedback import OutcomeFeedbackService
 from ..core.data.provider import DataProviderError
 from ..core.india_live import IndiaExecutionSettings
 from ..core.india_live_ledger import IndiaLiveLedgerError
+from ..core.india_manual_research import evaluate_watch, journal, record_fill
+from ..core.india_publisher import publisher_reconciliation
 from ..core.settings import AppSettings
 from ..core.strategy_pipeline import StrategyResearchPipeline
 from ..core.trading_service import (
@@ -89,6 +92,8 @@ from .schemas import (
     OrderBody,
     ProposalSubmitBody,
     IndiaLiveApprovalDecisionBody,
+    IndiaPriorDayEntryEvidenceBody,
+    IndiaPriorSessionExposureEvidenceBody,
     IndiaCandidateWatchBody,
     IndiaLiveConfirmedChargesBody,
     ResearchRunBody,
@@ -98,6 +103,14 @@ from .schemas import (
     TradeProposalRiskBody,
     ScannerRunBody,
 )
+
+
+class IndiaManualFillBody(BaseModel):
+    symbol: str = Field(pattern=r"^[A-Z0-9&-]{1,32}$")
+    side: str = Field(pattern=r"^(BUY|SELL)$")
+    quantity: int = Field(gt=0, le=100)
+    price: float = Field(gt=0, le=1000000, allow_inf_nan=False)
+    operator_reference: str = Field(min_length=1, max_length=100)
 
 
 @dataclass(slots=True)
@@ -158,9 +171,8 @@ class ApiContext:
 
 
 INDIA_PRODUCTION_RELEASE_BLOCKERS = (
-    "production cross-session ownership recovery is unavailable",
-    "bounded protective gap and target timeout recovery are unavailable",
-    "India full-session REST budget has not been approved",
+    "production broker validation of prior-session protection recovery remains pending",
+    "production broker validation of protective-gap and target-timeout recovery remains pending",
 )
 
 
@@ -439,6 +451,63 @@ def create_app(ctx: ApiContext) -> FastAPI:
             return _plain(watch_service().refresh(market.upper()))
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/india/manual/research", dependencies=[Depends(auth)])
+    def india_manual_research() -> dict[str, Any]:
+        if "IN" not in ctx.settings.markets:
+            raise HTTPException(404, "India is disabled")
+        watch = watch_service()
+        provider = watch.providers.get("IN")
+        # The existing mock feed is permitted for software validation.
+        if provider is not None and provider.name != "mock":
+            provider = None
+        rows = []
+        now = datetime.now(timezone.utc)
+        for item in watch.rows("IN"):
+            instrument = ctx.instruments.get(item["instrument_id"])
+            if instrument is None or instrument.exchange != "XNSE":
+                continue
+            rows.append(evaluate_watch(instrument, provider, ctx.markets, now,
+                                       slippage_bps=ctx.settings.risk.max_slippage_bps))
+        return {"candidates": rows, "execution": "NOT_SUBMITTED", "publisher_enabled": False}
+
+    @app.get("/india/manual/publisher/{approval_id}", dependencies=[Depends(auth)])
+    def india_publisher_reconciliation(
+        approval_id: str, stop_order_id: str | None = Query(default=None, max_length=64),
+        exit_limit: float | None = Query(default=None, gt=0, le=1000000),
+    ) -> dict[str, Any]:
+        if "IN" not in ctx.settings.markets or ctx.india_live_ledger is None:
+            raise HTTPException(404, "India Publisher reconciliation is unavailable")
+        approval = ctx.india_live_ledger.get_approval(approval_id)
+        if approval is None:
+            raise HTTPException(404, "Unknown India approval")
+        executor = ctx.india_live_executor
+        snapshot = getattr(executor.broker, "publisher_snapshot", None) if executor else None
+        if snapshot is None:
+            raise HTTPException(503, "Read-only Kite snapshot is unavailable")
+        try:
+            orders, trades, personal = snapshot()
+            return publisher_reconciliation(approval, orders, trades, personal_symbols=personal,
+                                            stop_order_id=stop_order_id, exit_limit=exit_limit)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(503, "Read-only Kite snapshot is unavailable") from exc
+
+    @app.get("/india/manual/fills", dependencies=[Depends(auth)])
+    def india_manual_fills() -> dict[str, Any]:
+        if "IN" not in ctx.settings.markets:
+            raise HTTPException(404, "India is disabled")
+        return {"fills": journal(ctx.store.audit)}
+
+    @app.post("/india/manual/fills", dependencies=[Depends(auth)])
+    def india_manual_fill(body: IndiaManualFillBody) -> dict[str, Any]:
+        if "IN" not in ctx.settings.markets or f"XNSE:{body.symbol}" not in ctx.instruments:
+            raise HTTPException(404, "Unknown NSE instrument")
+        try:
+            return record_fill(ctx.store, **body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.get("/markets", dependencies=[Depends(auth)])
     def markets() -> dict[str, Any]:
@@ -1536,6 +1605,16 @@ def create_app(ctx: ApiContext) -> FastAPI:
                 blockers.append("India live entry charge estimator is not configured")
             if executor.use_settlement_charges and not executor.settlement_tariff_confirmed:
                 blockers.append("Zerodha resident-retail tariff is unconfirmed")
+            if executor.execution_environment == "PRODUCTION":
+                try:
+                    request_budget = executor.broker.request_budget_status()
+                except (AttributeError, RuntimeError):
+                    request_budget = {}
+                if (request_budget.get("tracking_enabled") is not True
+                        or request_budget.get("budget") != 50_000
+                        or request_budget.get("nonessential_limit") != 40_000
+                        or request_budget.get("reserve_percent") != 20):
+                    blockers.append("the approved India REST budget is not verified in the running adapter")
             for check, description in (
                 (executor.check_monitor_readiness, "protective monitoring"),
                 (executor.check_reconciliation_readiness, "broker reconciliation"),
@@ -1710,12 +1789,14 @@ def create_app(ctx: ApiContext) -> FastAPI:
             return {"configured": False, "orders": [], "fills": [], "summary": None}
         limits = ctx.india_execution_settings.pilot_limits \
             if ctx.india_execution_settings is not None else None
-        with ledger.db.transaction():
+        read_snapshot = getattr(ledger.db, "read_snapshot", ledger.db.transaction)
+        with read_snapshot():
             history = {"orders": ledger.orders(limit=limit), "fills": ledger.fills(limit=limit),
                        "episodes": ledger.episodes(limit=limit), "exit_orders": ledger.exit_orders(),
                        "exit_coordination": ledger.exit_coordinations(limit=limit),
                        "reconciliation": ledger.reconciliation(),
                        "monitor_events": ledger.monitor_events(limit=limit),
+                       "prior_day_reviews": ledger.prior_day_reviews(limit=limit),
                        "summary": ledger.execution_summary(), "pilot_usage": ledger.pilot_usage()}
         return {"configured": True, **history,
                 "pilot_limits": ({
@@ -1777,6 +1858,46 @@ def create_app(ctx: ApiContext) -> FastAPI:
         except IndiaLiveLedgerError as exc:
             raise HTTPException(409, str(exc)) from exc
         return {"approval": approval, "order_submission": "NOT_SUBMITTED"}
+
+    @app.post("/india/live/episodes/{episode_id}/review-prior-session", dependencies=[Depends(auth)])
+    def review_india_prior_session_exposure(episode_id: str,
+                                          body: IndiaPriorSessionExposureEvidenceBody) -> dict[str, Any]:
+        ledger = ctx.india_live_ledger
+        if ledger is None:
+            raise HTTPException(503, "separate India live ledger is not configured")
+        try:
+            ledger.review_prior_session_exposure(episode_id, body.model_dump(exclude_none=True))
+        except KeyError as exc:
+            raise HTTPException(404, "India episode not found") from exc
+        except IndiaLiveLedgerError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"status": "OPERATOR_RECOVERY_REQUIRED", "entries_paused": True}
+
+    @app.post("/india/live/episodes/{episode_id}/restore-prior-session-protection", dependencies=[Depends(auth)])
+    def restore_india_prior_session_protection(episode_id: str,
+                                             body: IndiaLiveApprovalDecisionBody) -> dict[str, Any]:
+        if ctx.india_live_executor is None:
+            raise HTTPException(503, "India execution service is not configured")
+        try:
+            return ctx.india_live_executor.restore_prior_session_protection(episode_id, actor=body.operator,
+                                                                            note=body.note)
+        except KeyError as exc:
+            raise HTTPException(404, "India episode not found") from exc
+        except Exception as exc:
+            raise HTTPException(409, str(exc)[:300]) from exc
+
+    @app.post("/india/live/orders/{client_order_id}/reconcile-prior-day", dependencies=[Depends(auth)])
+    def reconcile_india_prior_day_entry(client_order_id: str,
+                                        body: IndiaPriorDayEntryEvidenceBody) -> dict[str, Any]:
+        if ctx.india_live_ledger is None:
+            raise HTTPException(503, "separate India live ledger is not configured")
+        try:
+            order = ctx.india_live_ledger.reconcile_prior_day_zero_fill(client_order_id, body.model_dump())
+        except KeyError as exc:
+            raise HTTPException(404, "India entry order not found") from exc
+        except IndiaLiveLedgerError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"order": order, "entries_paused": True, "fresh_reconciliation_required": True}
 
     @app.post("/india/live/orders/reconcile-unknown", dependencies=[Depends(auth)])
     def reconcile_india_live_unknown_orders() -> dict[str, Any]:

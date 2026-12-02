@@ -456,6 +456,8 @@ class PaperPositionManager:
         self.evaluation_repository = evaluation_repository
         self._monitor_cursor = 0
         self._flight = Lock()
+        self.pending_entry_check = None
+        self.cancel_pending_entry = None
 
     def _monitoring_outcome(self, result: dict[str, Any]) -> dict[str, Any]:
         failed = result.get("incomplete") or any(
@@ -622,13 +624,28 @@ class PaperPositionManager:
             try:
                 if instrument is None:
                     raise PaperLifecycleError("pending order references unknown instrument")
-                if cancel_entries and order.trade_intent in {TradeIntent.BUY, TradeIntent.SHORT_SELL}:
+                guard = self.pending_entry_check
+                guarded = guard is not None and guard.applies(order) and order.broker_order_id is not None
+                reason = guard.deadline_reason(order) if guarded else None
+                if reason:
+                    self.cancel_pending_entry(order.broker_order_id, reason=reason)
+                    guard.record(order, reason)
+                    current = self.trading.order_manager.sync(order.client_order_id)
+                elif cancel_entries and order.trade_intent in {TradeIntent.BUY, TradeIntent.SHORT_SELL}:
                     current = self.trading.cancel(
                         order.client_order_id, actor="system:paper-position-manager")
                 elif self.markets.is_regular_session(instrument.market, now):
-                    price, timestamp = self._quote(instrument.instrument_id, prepared)
-                    _validate_quote(instrument, price, timestamp, now, self.max_age)
-                    self.update_price(instrument.instrument_id, price, timestamp)
+                    try:
+                        price, timestamp = self._quote(instrument.instrument_id, prepared)
+                        _validate_quote(instrument, price, timestamp, now, self.max_age)
+                    except PaperLifecycleError:
+                        if not guarded:
+                            raise
+                        reason = "PENDING_ENTRY_QUOTE_UNAVAILABLE"
+                        self.cancel_pending_entry(order.broker_order_id, reason=reason)
+                        guard.record(order, reason)
+                    else:
+                        self.update_price(instrument.instrument_id, price, timestamp)
                     current = self.trading.order_manager.sync(order.client_order_id)
                 else:
                     current = self.trading.order_manager.sync(order.client_order_id)

@@ -621,7 +621,15 @@ class CandidateAssessmentService:
                 f"shortlist digest exceeds AI input limit (chars={len(text)}, "
                 f"limit={self.analyst.max_input_chars}); no candidates were fabricated or truncated"))
             return record
-        result = self.analyst.analyze("stock_shortlist", text)
+        history = getattr(self, "synthetic_shadow_history", None)
+        lesson = history() if history is not None and market == "IN" else None
+        context = None
+        if lesson and lesson.get("learning") is not None and lesson["session"] < session:
+            context = {"synthetic_test_lesson": json.dumps(lesson, default=str)[:1200],
+                       "use": "Software testing context only. Do not use shadow outcomes as evidence "
+                              "of market profitability or to authorize entries."}
+        result = (self.analyst.analyze("stock_shortlist", text, context=context) if context
+                  else self.analyst.analyze("stock_shortlist", text))
         record.update(prompt_hash=result.prompt_hash, response_hash=result.response_hash,
                       ai_usage=_usage(result), evaluated_at=self._now().isoformat())
         output = result.output
@@ -633,12 +641,19 @@ class CandidateAssessmentService:
         if not isinstance(output, StockShortlistSchema):
             record.update(status="AI_INVALID", reason=result.error or "stock shortlist schema mismatch")
             return record
-        if not self._result_time_is_valid(result.created_at, self._now()) \
-                or output.market != market or output.session != session \
-                or any(item.instrument_id not in evidence_by_instrument
-                       or not set(item.evidence_ids).issubset(evidence_by_instrument[item.instrument_id])
-                       for item in output.candidates):
-            record.update(status="AI_INVALID", reason="shortlist identity, timestamp or evidence mismatch")
+        validation_issues = []
+        if not self._result_time_is_valid(result.created_at, self._now()):
+            validation_issues.append("SHORTLIST_RESPONSE_TIMESTAMP_INVALID")
+        if output.market != market or output.session != session:
+            validation_issues.append("SHORTLIST_MARKET_OR_SESSION_MISMATCH")
+        if any(item.instrument_id not in evidence_by_instrument for item in output.candidates):
+            validation_issues.append("SHORTLIST_INSTRUMENT_NOT_IN_DIGEST")
+        if any(item.instrument_id in evidence_by_instrument
+               and not set(item.evidence_ids).issubset(evidence_by_instrument[item.instrument_id])
+               for item in output.candidates):
+            validation_issues.append("SHORTLIST_EVIDENCE_NOT_IN_INSTRUMENT_DIGEST")
+        if validation_issues:
+            record.update(status="AI_INVALID", reason="; ".join(validation_issues))
             return record
         record["candidates"] = [item.model_dump() for item in output.candidates]
         record["data_gaps"] = list(output.data_gaps)

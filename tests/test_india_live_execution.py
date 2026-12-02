@@ -180,11 +180,90 @@ def test_manual_approval_reaches_injected_mock_once_and_persists_order(tmp_path)
     assert result["order"]["status"] == "ACCEPTED"
     assert result["order"]["broker_order_id"] == "B-1"
     assert len(broker.submissions) == 1
-
     duplicate = service.submit_approved_entry(approval["approval_id"])
     assert duplicate["submitted"] is False
     assert len(broker.submissions) == 1
     assert ledger.orders()[0]["client_order_id"] == result["order"]["client_order_id"]
+
+
+def test_approval_broker_wait_does_not_hold_monitor_write_lock(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    ledger, broker, service, approval = setup(tmp_path)
+    reading = Event()
+    release = Event()
+    current_positions = broker.positions
+
+    def blocked_positions():
+        reading.set()
+        assert release.wait(4)
+        return current_positions()
+
+    broker.positions = blocked_positions
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(service.submit_approved_entry, approval["approval_id"])
+        try:
+            assert reading.wait(4)
+            ledger.record_monitor_health(status="HEALTHY", detail="protective worker completed during broker read")
+        finally:
+            release.set()
+        assert pending.result(timeout=5)["submitted"]
+    assert len(broker.submissions) == 1
+
+def test_history_snapshot_does_not_take_protection_writer_lock(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    ledger, _, _, _ = setup(tmp_path)
+    writing, release = Event(), Event()
+
+    def hold_uncommitted_write():
+        with ledger.db.transaction():
+            ledger.pause_entries(actor="monitor", note="test write in progress")
+            writing.set()
+            assert release.wait(4)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(hold_uncommitted_write)
+        try:
+            assert writing.wait(4)
+            with ledger.db.read_snapshot():
+                assert ledger.control()["entries_paused"] is False
+        finally:
+            release.set()
+        pending.result(timeout=5)
+    assert ledger.control()["entries_paused"] is True
+
+
+def test_monitor_latches_storage_failure_and_reconciles_after_writer_releases(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from stockmarket.core.india_live_monitor import IndiaLiveMonitor
+
+    ledger, _, service, _ = setup(tmp_path)
+    monitor = IndiaLiveMonitor(service, clock=lambda: NOW)
+    writing, release = Event(), Event()
+
+    def hold_writer():
+        with ledger.db.transaction():
+            writing.set()
+            assert release.wait(8)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        writer = executor.submit(hold_writer)
+        try:
+            assert writing.wait(4)
+            outcome = monitor.run_once()
+            assert outcome["status"] == "FAILED" and "DATABASE_LOCK_TIMEOUT" in outcome["error"]
+            assert service.check_monitor_readiness() == "INDIA_PROTECTIVE_MONITOR_STORAGE_UNAVAILABLE"
+        finally:
+            release.set()
+        writer.result(timeout=5)
+    assert monitor.run_once()["status"] == "HEALTHY"
+    assert ledger.reconciliation()["status"] == "MATCHED"
+    assert ledger.control()["entries_paused"]
 
 
 def test_strategy_proposal_becomes_parameter_bound_pending_approval(tmp_path):
@@ -552,6 +631,19 @@ def test_account_reconciliation_detects_unmanaged_holdings(tmp_path):
 
     assert result["status"] == "FAILED"
     assert "BROKER_MANAGED_POSITION_QUANTITY_MISMATCH" in result["detail"]
+
+
+def test_account_reconciliation_accounts_for_verified_off_universe_holdings(tmp_path):
+    _, broker, service, _ = setup(tmp_path)
+    broker.extra_holdings = (
+        BrokerPosition("UNMANAGED:NSE:OTHER", "OTHER", PositionSide.LONG, 10, 100, "INR"),
+    )
+
+    result = service.reconcile_account_state()
+
+    assert result["status"] == "MATCHED"
+    assert "verified_unmanaged_holdings=1" in result["detail"]
+    assert not broker.submissions
 
 
 def test_target_exit_refuses_unconfirmed_stop_cancellation(tmp_path):

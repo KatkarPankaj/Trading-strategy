@@ -6,7 +6,9 @@ account remains behind manual-approval, data-permission, database and reconcilia
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -70,9 +72,11 @@ class KiteBrokerAdapter(BrokerAdapter):
         stream: KiteStreamingClient | None = None,
         streaming_required: bool = False,
         continuous_cutoffs: NseContinuousCutoffs | None = None,
+        personal_symbols: frozenset[str] = frozenset(),
     ) -> None:
         self._client = client
         self._instruments = dict(instruments)
+        self._personal_symbols = personal_symbols
         self._by_exchange_symbol = {
             (record.exchange, record.trading_symbol): instrument_id
             for instrument_id, record in self._instruments.items()
@@ -96,6 +100,8 @@ class KiteBrokerAdapter(BrokerAdapter):
         if self._streaming_required and self._stream is None:
             raise BrokerConfigError("KITE_STREAM_REQUIRED_BUT_NOT_CONFIGURED")
         self._connected = False
+        self._account_equities: dict[str, int] = {}
+        self._account_equities_date = None
         self._user_id = ""
         self._protection_scope = ContextVar("kite_managed_protection", default=None)
 
@@ -214,15 +220,52 @@ class KiteBrokerAdapter(BrokerAdapter):
             exchange = str(row.get("exchange", "")).upper()
             symbol = str(row.get("tradingsymbol", ""))
             instrument_id = self._by_exchange_symbol.get((exchange, symbol))
-            if instrument_id is None:
-                raise KiteReconciliationError("KITE_HOLDING_INSTRUMENT_UNMAPPED")
-            record = self._instruments[instrument_id]
-            if record.instrument_type != "EQ":
+            if exchange == "NSE" and symbol in self._personal_symbols and instrument_id is not None:
+                record = self._instruments[instrument_id]
+                if (t1_quantity or used_quantity or record.instrument_type != "EQ"
+                        or self._integer(row.get("instrument_token"), "KITE_HOLDING_TOKEN_INVALID")
+                        != record.instrument_token):
+                    raise KiteReconciliationError("KITE_PERSONAL_HOLDING_IDENTITY_OR_SETTLEMENT_AMBIGUOUS")
+                instrument_id = f"UNMANAGED:NSE:{symbol}"
+            elif instrument_id is None:
+                instrument_id = self._outside_universe_holding(exchange, symbol, row)
+            elif self._instruments[instrument_id].instrument_type != "EQ":
                 raise KiteReconciliationError("KITE_NON_EQUITY_HOLDING_FOUND")
             holdings.append(BrokerPosition(
                 instrument_id, symbol, PositionSide.LONG, total,
                 self._number(row.get("average_price"), "KITE_HOLDING_AVERAGE_INVALID"), "INR"))
         return tuple(holdings)
+
+    def _outside_universe_holding(
+        self, exchange: str, symbol: str, row: Mapping[str, Any],
+    ) -> str:
+        """Resolve settled off-universe NSE holdings solely for account reconciliation."""
+        download = getattr(self._client, "download_instrument_master", None)
+        if exchange != "NSE" or not callable(download):
+            raise KiteReconciliationError("KITE_HOLDING_INSTRUMENT_UNMAPPED")
+        if row.get("t1_quantity", 0) != 0 or row.get("used_quantity", 0) != 0:
+            raise KiteReconciliationError("KITE_UNMANAGED_HOLDING_SETTLEMENT_AMBIGUOUS")
+        today = self._clock().astimezone(ZoneInfo("Asia/Kolkata")).date()
+        if self._account_equities_date != today:
+            raw = download()
+            if not raw or len(raw) > 64 * 1024 * 1024:
+                raise KiteReconciliationError("KITE_ACCOUNT_INSTRUMENT_MASTER_INVALID")
+            equities: dict[str, int] = {}
+            for record in csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))):
+                if (record.get("exchange"), record.get("segment"),
+                        record.get("instrument_type")) != ("NSE", "NSE", "EQ"):
+                    continue
+                ticker = record.get("tradingsymbol")
+                token = record.get("instrument_token") or ""
+                if ticker and token.isdecimal() and int(token) > 0:
+                    equities[ticker] = 0 if ticker in equities else int(token)
+            self._account_equities = equities
+            self._account_equities_date = today
+        token = self._account_equities.get(symbol)
+        if not token or self._integer(
+                row.get("instrument_token"), "KITE_HOLDING_TOKEN_INVALID") != token:
+            raise KiteReconciliationError("KITE_HOLDING_INSTRUMENT_UNMAPPED")
+        return f"UNMANAGED:NSE:{symbol}"
 
     def managed_sellable_quantity(self, instrument_id: str,
                                   expected_managed_quantity: int) -> int:
@@ -242,8 +285,34 @@ class KiteBrokerAdapter(BrokerAdapter):
             raise KiteReconciliationError("KITE_MANAGED_POSITION_QUANTITY_MISMATCH")
         return positions[0].quantity
 
+    def verify_settled_cnc_sellable(self, instrument_id: str, expected: int) -> None:
+        """Validate broker-side conditions after separate durable ownership proof."""
+        record = self._verified_instrument(instrument_id)
+        if any(position.instrument_id == instrument_id for position in self.positions()):
+            raise KiteReconciliationError("KITE_CARRIED_POSITION_SOURCE_AMBIGUOUS")
+        data = self._call("GET", "/portfolio/holdings", "reconciliation", "verify settled CNC authorization")
+        if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
+            raise KiteReconciliationError("KITE_HOLDINGS_RESPONSE_INVALID")
+        rows = [row for row in data if row.get("tradingsymbol") == record.trading_symbol]
+        if len(rows) != 1:
+            raise KiteReconciliationError("KITE_SETTLED_HOLDING_OWNERSHIP_AMBIGUOUS")
+        row = rows[0]
+        zone = ZoneInfo("Asia/Kolkata")
+        mtf = row.get("mtf")
+        if (row.get("exchange") != "NSE" or row.get("product") != "CNC"
+                or row.get("instrument_token") != record.instrument_token or row.get("discrepancy") is not False
+                or any(row.get(key) != 0 for key in ("t1_quantity", "used_quantity", "collateral_quantity", "short_quantity"))
+                or mtf is not None and (not isinstance(mtf, dict) or mtf.get("quantity") != 0)
+                or self._integer(row.get("quantity"), "KITE_SETTLED_QUANTITY_INVALID") != expected
+                or self._integer(row.get("realised_quantity"), "KITE_SETTLED_QUANTITY_INVALID") != expected
+                or self._integer(row.get("authorised_quantity"), "KITE_SELL_AUTHORIZATION_INVALID") < expected
+                or parse_kite_timestamp(row.get("authorised_date")).astimezone(zone).date() != self._clock().astimezone(zone).date()):
+            raise KiteReconciliationError("KITE_SETTLEMENT_OR_CNC_AUTHORIZATION_UNVERIFIED")
+
     def submit_order(self, order: ManagedOrder) -> str:
         self._require_connected()
+        if order.instrument_id.removeprefix("XNSE:") in self._personal_symbols:
+            raise BrokerRejected("instrument is reserved for operator-confirmed personal holdings")
         session = self.instrument_market_status(order.instrument_id)
         if not session.is_open:
             raise BrokerRejected("India exchange session is not open")
@@ -392,6 +461,14 @@ class KiteBrokerAdapter(BrokerAdapter):
             raise KiteReconciliationError("KITE_TRADE_RESPONSE_INVALID")
         # Raw provider responses are returned to in-memory reconciliation only.
         return tuple(data)
+
+    def publisher_snapshot(self):
+        """Read the broker order and trade books for manual confirmation reconciliation."""
+        self._require_connected()
+        orders = self._orders()
+        if any(not isinstance(row, dict) for row in orders):
+            raise KiteReconciliationError("KITE_ORDER_ROW_INVALID")
+        return orders, list(self.trades()), self._personal_symbols
 
     def stream_quote(self, instrument_id: str):
         record = self._verified_instrument(instrument_id)

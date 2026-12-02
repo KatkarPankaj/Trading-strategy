@@ -75,14 +75,15 @@ class FakeKite:
         raise AssertionError((method, endpoint, category, purpose))
 
 
-def make_adapter(fake=None, *, open_market=True, quote_at=NOW, independent_quote=True):
+def make_adapter(fake=None, *, open_market=True, quote_at=NOW, independent_quote=True,
+                 personal_symbols=frozenset()):
     fake = fake or FakeKite()
     record = KiteInstrumentRecord("NSE", "SYNTH", 12345, "NSE", "", 1,
                                   0.05, "EQ", {})
     adapter = KiteBrokerAdapter(
         fake, {"XNSE:SYNTH": record},
         market_status=lambda market: MarketStatus(market, open_market, NOW, "REGULAR"),
-        clock=lambda: NOW,
+        clock=lambda: NOW, personal_symbols=personal_symbols,
         quote_timestamp=(lambda instrument_id: quote_at) if independent_quote else None,
     )
     fake.quote_at = quote_at
@@ -144,6 +145,41 @@ def test_unmapped_holding_fails_closed():
     fake.holdings_rows = [{"exchange": "NSE", "tradingsymbol": "UNKNOWN",
                            "quantity": 1, "t1_quantity": 0, "average_price": 10}]
     with pytest.raises(KiteReconciliationError, match="HOLDING_INSTRUMENT_UNMAPPED"):
+        adapter.holdings()
+
+
+def test_operator_confirmed_universe_holding_is_unmanaged_and_orders_are_blocked():
+    adapter, fake = make_adapter(personal_symbols=frozenset({"SYNTH"}))
+    fake.holdings_rows = [{"exchange": "NSE", "tradingsymbol": "SYNTH",
+                           "instrument_token": 12345, "quantity": 2, "average_price": 100}]
+    assert adapter.holdings()[0].instrument_id == "UNMANAGED:NSE:SYNTH"
+    from dataclasses import replace
+    for order in (make_order(), replace(make_order(), side=OrderSide.SELL,
+                                        trade_intent=TradeIntent.SELL_TO_CLOSE)):
+        with pytest.raises(BrokerRejected, match="personal holdings"):
+            adapter.submit_order(order)
+    assert fake.submissions == 0
+    fake.holdings_rows[0]["instrument_token"] = 42
+    with pytest.raises(KiteReconciliationError, match="PERSONAL_HOLDING_IDENTITY"):
+        adapter.holdings()
+
+
+def test_settled_off_universe_holding_is_account_only_and_requires_matching_token():
+    adapter, fake = make_adapter()
+    fake.download_instrument_master = lambda: (
+        b"exchange,segment,instrument_type,tradingsymbol,instrument_token\n"
+        b"NSE,NSE,EQ,PERSONAL,12345\n"
+    )
+    row = {"exchange": "NSE", "tradingsymbol": "PERSONAL", "instrument_token": 12345,
+           "quantity": 1, "t1_quantity": 0, "average_price": 10}
+    fake.holdings_rows = [row]
+    assert adapter.holdings()[0].instrument_id == "UNMANAGED:NSE:PERSONAL"
+    row["instrument_token"] = 12346
+    with pytest.raises(KiteReconciliationError, match="HOLDING_INSTRUMENT_UNMAPPED"):
+        adapter.holdings()
+    row["instrument_token"] = 12345
+    row["t1_quantity"] = 1
+    with pytest.raises(KiteReconciliationError, match="HOLDING_SETTLEMENT_AMBIGUOUS"):
         adapter.holdings()
 
 
@@ -342,6 +378,35 @@ def test_reviewed_cutoff_rejects_unverified_date_and_cas_order(tmp_path):
     when[0] += timedelta(days=1)
     assert broker.instrument_market_status("XNSE:OTHER").session == "CONTINUOUS_CUTOFF_UNVERIFIED"
     assert fake.submissions == 0
+
+
+def test_kite_budget_snapshot_is_available_during_research_write(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from stockmarket.core.data.kite_usage import KiteUsageController
+    from stockmarket.core.persistence import SQLiteDatabase, Store, migrate
+
+    db = SQLiteDatabase(str(tmp_path / "isolated.sqlite"), lock_timeout=0.1)
+    migrate(db)
+    usage = KiteUsageController(Store(db).kite_usage, clock=lambda: NOW)
+    locked, release = Event(), Event()
+
+    def write():
+        with db.transaction():
+            locked.set()
+            assert release.wait(3)
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            writer = executor.submit(write)
+            try:
+                assert locked.wait(2)
+                assert usage.snapshot()["tracked_rest_requests"] == 0
+            finally:
+                release.set()
+            writer.result(timeout=3)
+    finally:
+        db.close()
 
 
 def test_real_budget_admission_reserves_owned_history_cancel_and_fills():

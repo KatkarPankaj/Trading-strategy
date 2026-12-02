@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
 from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
@@ -106,6 +111,16 @@ def main() -> None:
     label, level = views.mode_banner(health)
     if personal:
         label = "INDIA RESEARCH · PAPER ORDERS DISABLED"
+    if worker == "IN" and health and health.get("trading_mode") == "PAPER":
+        provider = health.get("checks", {}).get("market_data_provider", {}).get("detail", "")
+        if provider.startswith("mock "):
+            india = _safe(client, "/india/live/readiness") or {}
+            if india.get("broker_adapter_wired") and not india.get("live_trading_enabled"):
+                label = "INDIA LIVE RESEARCH · BROKER READ-ONLY"
+                st.caption("The general quote and strategy views use the mock provider.")
+            elif not personal:
+                label = "INDIA SYNTHETIC PAPER"
+                st.caption("The mock provider supplies synthetic prices when seeded.")
     _banner(label, level)
     st.caption(
         "Research uses the platform API. Human decision only; no orders are submitted."
@@ -127,6 +142,36 @@ def main() -> None:
                 f"{' (' + last['status'] + ')' if last.get('status') else ''}"
                 f"{' at ' + last['at'] if last.get('at') else ''} | "
                 "When enabled, the loop may submit simulated orders through deterministic strategy and risk checks.")
+            progress = loop.get("progressive_research")
+            if worker == "IN" and progress:
+                with st.expander("Progressive Nifty 50 research", expanded=True):
+                    st.caption(f"Batch {progress['batch']} · {len(progress['assessed'])} assessed · "
+                               f"{progress['remaining']} remaining")
+                    st.write("Monitored: " + (", ".join(progress["monitored"]) or "None"))
+                    st.write("Qualified: " + (", ".join(progress["qualified"]) or "None"))
+                    if progress.get("stop_reason"):
+                        st.caption(progress["stop_reason"])
+                    _table(views.frame([{"symbol": symbol, **decision}
+                                       for symbol, decision in progress["decisions"].items()]),
+                           "No candidate decisions recorded in this round.")
+            shadow = loop.get("shadow_learning")
+            if worker == "IN" and shadow is not None:
+                with st.expander("Synthetic shadow monitoring"):
+                    st.caption("Software-testing evidence. Hypothetical outcomes are separate from paper trades.")
+                    st.write(f"Observed symbols: {shadow['observed_symbols']}")
+                    if shadow.get("error"):
+                        st.warning(f"Shadow sampling error: {shadow['error']}")
+                    summary = shadow.get("summary")
+                    if summary:
+                        st.write(summary["counts"])
+                        st.caption(summary["limits"])
+                        note = summary.get("learning") or {}
+                        if note.get("thesis"):
+                            st.write(note["thesis"])
+                            for point in note.get("supporting_points", []) + note.get("counterpoints", []):
+                                st.write(point)
+                        else:
+                            st.write(f"End-of-day AI review: {summary['learning_status']}")
         diagnostics = _safe(client, "/paper/diagnostics") if loop and loop.get("state") != "DISABLED" else None
         if diagnostics is not None:
             st.caption(views.paper_diagnostics_line(diagnostics))
@@ -135,11 +180,16 @@ def main() -> None:
             elif diagnostics.get("automatic_entries") == "BLOCKED_NO_VALIDATED_STRATEGY":
                 st.warning(diagnostics["detail"])
 
-    page = st.sidebar.radio("Navigate", [
+    pages = [
         "Overview", "Daily journal", "Research", "Signals", "Positions & orders", "Performance",
         "Strategies", "News & AI", "Risk & health", "Audit log", "Market Watch",
-    ])
-    if page == "Overview":
+    ]
+    if worker == "IN":
+        pages.insert(0, "India manual research")
+    page = st.sidebar.radio("Navigate", pages)
+    if page == "India manual research":
+        _india_manual_research(client)
+    elif page == "Overview":
         _overview(client, health, activity, worker, personal)
     elif page == "Daily journal":
         _daily_journal(client, health, personal)
@@ -168,7 +218,119 @@ def main() -> None:
     elif page == "Audit log":
         _audit(client)
     else:
-        _market_watch(client)
+        _market_watch(client, paper_loop=(activity or {}).get("loop"))
+
+
+def _india_manual_research(client: ApiClient) -> None:
+    st.title("India manual research")
+    st.caption("Recommendations are advisory. Journal fills are user-entered.")
+    with st.form("india_manual_add"):
+        symbol = st.text_input("NSE symbol")
+        if st.form_submit_button("Add to watchlist"):
+            try:
+                client.post("/watchlist", {"instrument_id": f"XNSE:{symbol.strip().upper()}"})
+            except ApiError as exc:
+                st.error(str(exc))
+    key_file = os.environ.get("INDIA_PUBLIC_RESEARCH_KEY_FILE")
+    universe_file = os.environ.get("INDIA_PUBLIC_RESEARCH_UNIVERSE_FILE")
+    if key_file and universe_file and st.button("Research Nifty 50 with OpenAI"):
+        script = Path(__file__).resolve().parents[3] / "scripts" / "india_public_research.py"
+        try:
+            with st.spinner("Searching public sources…"):
+                result = subprocess.run([sys.executable, str(script), "--universe", universe_file,
+                                         "--api-key-file", key_file], check=True, capture_output=True,
+                                        text=True, timeout=100)
+            st.session_state["india_manual_shortlist"] = json.loads(result.stdout)
+        except subprocess.TimeoutExpired:
+            st.error("Public web research timed out. You can still add symbols manually.")
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or "").strip()
+            safe = detail in {
+                "Public research returned an invalid shortlist.",
+                "Public research request failed to reach OpenAI.",
+                "Expected the reviewed 50-symbol NSE universe.",
+            }
+            if not safe and detail.startswith("Public research request failed with HTTP "):
+                status = detail.removeprefix("Public research request failed with HTTP ").rstrip(".")
+                safe = len(status) == 3 and status.isascii() and status.isdigit()
+            st.error(detail if safe else "The local public research command failed.")
+        except (OSError, ValueError):
+            st.error("The local public research command could not be read.")
+    upload = st.file_uploader("Import an OpenAI public research shortlist", type=["json"])
+    if upload is not None or "india_manual_shortlist" in st.session_state:
+        try:
+            data = (json.loads(upload.getvalue()) if upload is not None
+                    else st.session_state["india_manual_shortlist"])
+            candidates = [row for row in data["candidates"] if isinstance(row, dict)][:25]
+            st.caption(f"Research timestamp {data.get('research_timestamp', 'unavailable')}")
+            if candidates:
+                st.dataframe(candidates)
+            else:
+                st.info("No candidates met the public evidence checks in this run.")
+            if candidates and st.button("Add shortlist to watchlist"):
+                for candidate in candidates:
+                    try:
+                        client.post("/watchlist", {"instrument_id": f"XNSE:{candidate.get('symbol', '')}"})
+                    except ApiError as exc:
+                        st.warning(str(exc))
+        except (ValueError, TypeError, KeyError):
+            st.error("The file does not contain a readable shortlist.")
+
+    @st.fragment(run_every=30)
+    def show_candidates():
+        report = _safe(client, "/india/manual/research") or {}
+        rows = [row for row in report.get("candidates", [])
+                if row["symbol"] not in st.session_state.get("india_manual_rejected", [])]
+        _table(views.frame(rows), "Add a symbol to begin monitoring.")
+        for row in rows:
+            if row["decision"] != "BUY":
+                continue
+            st.warning(f"{row['symbol']} BUY · {row['quantity']} shares at ₹{row['entry']:.2f}")
+            st.button("Accept", key=f"manual_accept_{row['symbol']}", disabled=True,
+                      help="The official Publisher workflow awaits validation.")
+            if st.button("Reject", key=f"manual_reject_{row['symbol']}"):
+                st.session_state.setdefault("india_manual_rejected", []).append(row["symbol"])
+                st.rerun(scope="fragment")
+    show_candidates()
+
+    with st.expander("Kite Publisher reconciliation"):
+        st.caption("Confirming real orders is disabled. This check reads the broker order and trade books.")
+        with st.form("india_publisher_readonly"):
+            approval_id = st.text_input("Approval ID")
+            stop_order_id = st.text_input("Protective stop broker order ID")
+            exit_limit = st.number_input("Recorded SELL limit (INR)", min_value=0.0, step=0.05)
+            if st.form_submit_button("Verify broker fills and protection"):
+                if not approval_id.strip():
+                    st.error("Enter the approval ID.")
+                else:
+                    params = {}
+                    if stop_order_id.strip():
+                        params["stop_order_id"] = stop_order_id.strip()
+                    if exit_limit:
+                        params["exit_limit"] = exit_limit
+                    result = _safe(client, f"/india/manual/publisher/{quote(approval_id.strip(), safe='')}",
+                                   **params)
+                    if result is not None:
+                        st.json(result)
+
+    st.subheader("Manual fill journal")
+    with st.form("india_manual_fill"):
+        fill_symbol = st.text_input("Filled symbol")
+        side = st.selectbox("Side", ["BUY", "SELL"])
+        quantity = st.number_input("Filled quantity", min_value=1, max_value=100, step=1)
+        price = st.number_input("Fill price (INR)", min_value=0.01, step=0.05, format="%.2f")
+        reference = st.text_input("Unique fill reference")
+        if st.form_submit_button("Record fill"):
+            try:
+                client.post("/india/manual/fills", {
+                    "symbol": fill_symbol.strip().upper(), "side": side, "quantity": quantity,
+                    "price": price, "operator_reference": reference.strip(),
+                })
+                st.success("User-entered fill recorded.")
+            except ApiError as exc:
+                st.error(str(exc))
+    result = _safe(client, "/india/manual/fills") or {}
+    _table(views.frame(result.get("fills", [])), "No user-entered fills.")
 
 
 def _day_record_date(row: dict[str, Any], timezone_name: str) -> date | None:
@@ -612,7 +774,7 @@ def _overview(client: ApiClient, health: Any, activity: dict[str, Any] | None,
                     st.error(str(exc))
 
 
-def _market_watch(client: ApiClient) -> None:
+def _market_watch(client: ApiClient, *, paper_loop: dict | None = None) -> None:
     st.header("Market Watch")
     st.caption(
         "Shared canonical registry and watchlist. Quotes are observations, not orders or risk approvals. "
@@ -629,9 +791,44 @@ def _market_watch(client: ApiClient) -> None:
         st.caption(f"Execution worker: {readiness['execution_market']} | PAPER | SINGLE_MARKET. "
                    "Watch selection does not switch execution.")
         if market == "IN":
-            st.warning(f"India paper execution: {readiness['india_status']}. "
-                       "Fresh observation quotes are not execution authorization.")
-            st.json(readiness["india"])
+            with st.expander("Instrument-level paper readiness"):
+                st.json(readiness["india"])
+    if market == "IN":
+        diagnostics = _safe(client, "/paper/diagnostics") if paper_loop else None
+        if (diagnostics and diagnostics.get("selection_mode") == "EXPLORATORY_UNVALIDATED"
+                and paper_loop.get("market") == "IN"):
+            if paper_loop.get("entries_enabled") is True:
+                paper = "ENABLED — subject to strategy and risk checks"
+            else:
+                reason = paper_loop.get("entry_pause_reason") or paper_loop.get("state", "Unknown reason")
+                paper = f"BLOCKED — {reason}"
+        else:
+            paper = "UNAVAILABLE" if diagnostics is None else "NOT ACTIVE"
+        live = _safe(client, "/india/live/readiness") or {}
+        if live.get("mode") == "PAPER":
+            # The dedicated local India production API owns the live controls.
+            try:
+                production_client = ApiClient.from_env({
+                    **os.environ, "API_BASE_URL": "http://127.0.0.1:8001",
+                })
+                live = production_client.get("/india/live/readiness")
+            except ApiError:
+                live = {}
+        if live.get("live_trading_enabled") is False:
+            production = "BLOCKED — live trading disabled"
+        elif live.get("entries_paused") is True:
+            production = "BLOCKED — entries paused"
+        elif live.get("ready") is False:
+            production = "BLOCKED — readiness checks pending"
+        elif live.get("ready") is True and live.get("live_trading_enabled") is True:
+            production = "READY — approval required"
+        else:
+            production = "UNAVAILABLE"
+        ai = _safe(client, "/intelligence/prospective/readiness") or {}
+        st.write(f"**Experimental paper execution:** {paper}")
+        st.write(f"**Production execution:** {production}")
+        st.write(f"**Market data:** {profile.get('data_origin', 'UNAVAILABLE')}")
+        st.write(f"**AI learning:** {str(ai.get('mode', 'UNAVAILABLE')).replace('_', ' ')}")
     st.caption(
         f"{market} | {profile['currency']} | {profile['timezone']} | "
         f"Session: {profile['phase']} | Provider: {profile['provider']} | "
@@ -721,6 +918,11 @@ def _cycle_outcomes(activity: dict[str, Any]) -> None:
     st.caption(f"Cycle: {cycle['run_id']} | Status: {cycle['status']} | As-of: {cycle['as_of']}")
     if cycle["payload"].get("failure"):
         st.error(cycle["payload"]["failure"])
+    for candidate in cycle.get("candidates", []):
+        if candidate["status"] == "FAILED" and candidate["candidate_id"].startswith("XNSE:"):
+            trace = candidate["payload"].get("decision_trace") or {}
+            reason = trace.get("reason") or "See the candidate decision trace."
+            st.error(f"Candidate processing error for {candidate['candidate_id']}. {reason}")
     _table(
         views.cycle_candidates(cycle.get("candidates", [])),
         "Cycle is still processing. Refresh for updates or select a completed cycle."

@@ -209,6 +209,7 @@ class AutonomousPaperTradingService:
         operator: str,
         as_of: datetime | None = None,
         top_n: int | None = None,
+        research_run_id: str | None = None,
     ) -> dict[str, Any]:
         if not isinstance(universe_id, str) or not universe_id.strip():
             raise ValueError("universe_id must be non-empty")
@@ -236,6 +237,8 @@ class AutonomousPaperTradingService:
         timestamp = timestamp.astimezone(timezone.utc)
 
         if prior is not None:
+            if prior["payload"]["request"].get("research_run_id") != research_run_id:
+                raise AutonomousPaperCycleError("idempotency key was used for a different research run")
             request_hash = self._request_hash(
                 universe_id, timestamp, count, operator)
             if prior["request_hash"] != request_hash:
@@ -257,6 +260,15 @@ class AutonomousPaperTradingService:
             "as_of": timestamp.isoformat(),
             "top_n": count,
         }
+        if research_run_id is not None:
+            if not self.exploratory or universe_id != "IN_NIFTY50":
+                raise ValueError("explicit batches require experimental Nifty 50 paper")
+            scoped = self.research.get_run(research_run_id)
+            request_scope = ((scoped or {}).get("payload") or {}).get("request") or {}
+            if (request_scope.get("universe_id") != universe_id
+                    or request_scope.get("selection_scope") != "EXPERIMENTAL_RESEARCH"):
+                raise ValueError("research batch does not match the paper cycle")
+            request["research_run_id"] = research_run_id
         payload = {
             "request": request,
             "position_management": None,
@@ -295,12 +307,17 @@ class AutonomousPaperTradingService:
                 "paper cycle is already in progress") from exc
         return self._execute(run_id, owner_token, recovering=False)
 
-    def recover(self, run_id: str) -> dict[str, Any]:
+    def recover(self, run_id: str, *, close_interrupted_scan: bool = False) -> dict[str, Any]:
         run = self.repository.get_run(run_id)
         if run is None:
             raise KeyError(f"unknown autonomous paper cycle {run_id!r}")
         if run["status"] in {"COMPLETE", "FAILED"}:
             return self.get_run(run_id)
+        if close_interrupted_scan and (
+            not self.exploratory or run["universe_id"] != "IN_NIFTY50"
+            or not run["idempotency_key"].startswith("progress-")
+        ):
+            raise ValueError("Only interrupted India experimental scans can be closed without replay")
         owner_token = uuid4().hex
         if not self.repository.acquire_recovery(
             run_id,
@@ -309,6 +326,14 @@ class AutonomousPaperTradingService:
             now=self._now(),
         ):
             return self.get_run(run_id)
+        if close_interrupted_scan:
+            payload = dict(self.repository.get_run(run_id)["payload"])
+            payload["recovery_disposition"] = {
+                "reason": "INTERRUPTED_EXPERIMENTAL_SCAN_CLOSED_AFTER_PAPER_RECONCILIATION",
+                "at": self._now().isoformat(),
+                "entries_retried": False,
+            }
+            return self._finish(run_id, payload, "FAILED", "RECOVERY_OBSOLETE", owner_token)
         return self._execute(run_id, owner_token, recovering=True)
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
@@ -421,7 +446,11 @@ class AutonomousPaperTradingService:
                     "EXPLORATORY_UNVALIDATED" if self.exploratory else "VALIDATED_AUTOMATIC")
             deprioritized = tuple((payload.get("discovery") or {}).get("deprioritized") or ())
             try:
-                if self.session_shortlists:
+                if request.get("research_run_id"):
+                    research_result = self.research.get_run(request["research_run_id"])
+                    if research_result is None:
+                        raise AutonomousPaperCycleError("paper research batch is missing")
+                elif self.session_shortlists:
                     definition, _ = self.research.scanner.get_universe(request["universe_id"])
                     if len(definition.markets) != 1:
                         raise AutonomousPaperCycleError("session shortlist requires a single-market universe")
@@ -696,6 +725,8 @@ class AutonomousPaperTradingService:
             reason = reason or "Candidate was not selected for deterministic strategy evaluation."
         elif status in {"SIGNAL_REJECTED", "RISK_REJECTED", "EXECUTION_REJECTED", "FAILED"}:
             final = "BLOCKED" if status in {"EXECUTION_REJECTED", "FAILED"} else "REJECTED"
+            if status == "FAILED" and candidate_id.startswith("XNSE:"):
+                final, code = "ERROR", "FAILED_BLOCKER"
             if status == "SIGNAL_REJECTED":
                 reason = generation.get("reason") or reason
         elif order:

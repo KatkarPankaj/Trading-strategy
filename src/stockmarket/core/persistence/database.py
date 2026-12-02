@@ -8,6 +8,8 @@ import time
 from collections import deque
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
+from contextvars import ContextVar
+from pathlib import Path
 from threading import RLock
 from typing import Any, Iterator, Sequence
 from urllib.parse import urlparse
@@ -25,6 +27,10 @@ class Database(ABC):
 
     @abstractmethod
     def execute(self, sql: str, params: Sequence[Any] = ()) -> None: ...
+
+    def execute_many(self, sql: str, rows: Sequence[Sequence[Any]]) -> None:
+        for row in rows:
+            self.execute(sql, row)
 
     @abstractmethod
     def query(self, sql: str, params: Sequence[Any] = (
@@ -85,6 +91,7 @@ class SQLiteDatabase(Database):
             self._conn.execute("PRAGMA journal_mode = WAL")
         self._lock = RLock()
         self._depth = 0
+        self._snapshot_connection: ContextVar[sqlite3.Connection | None] = ContextVar("sqlite_snapshot", default=None)
         self.lock_timeout = lock_timeout
         self.statement_timeout = statement_timeout
         self.timings: deque[dict[str, Any]] = deque(maxlen=100)
@@ -106,9 +113,18 @@ class SQLiteDatabase(Database):
                 self._lock.release()
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> None:
+        if self._snapshot_connection.get() is not None:
+            raise DatabaseError("SQLITE_READ_SNAPSHOT_IS_READ_ONLY")
         with self._access("execute"):
             with self._statement():
                 self._conn.execute(sql, tuple(params))
+
+    def execute_many(self, sql: str, rows: Sequence[Sequence[Any]]) -> None:
+        if self._snapshot_connection.get() is not None:
+            raise DatabaseError("SQLITE_READ_SNAPSHOT_IS_READ_ONLY")
+        with self._access("execute_many"):
+            with self._statement():
+                self._conn.executemany(sql, rows)
 
     def history_revision(self) -> tuple[int, int]:
         """A transactional, history-only revision shared by every SQLite connection."""
@@ -132,9 +148,35 @@ class SQLiteDatabase(Database):
                 return (row[0], 0)
 
     def query(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
+        snapshot = self._snapshot_connection.get()
+        if snapshot is not None:
+            return [dict(row) for row in snapshot.execute(sql, tuple(params)).fetchall()]
         with self._access("query"):
             with self._statement():
                 return [dict(r) for r in self._conn.execute(sql, tuple(params)).fetchall()]
+
+    @contextmanager
+    def read_snapshot(self) -> Iterator[None]:
+        """Use a short WAL snapshot without taking the worker connection lock."""
+        if self._path == ":memory:":
+            with self.transaction():
+                yield
+            return
+        if self._snapshot_connection.get() is not None:
+            yield
+            return
+        uri = Path(self._path).resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=self.lock_timeout)
+        conn.row_factory = sqlite3.Row
+        deadline = time.perf_counter() + self.statement_timeout
+        conn.set_progress_handler(lambda: int(time.perf_counter() >= deadline), 1000)
+        token = self._snapshot_connection.set(conn)
+        try:
+            conn.execute("BEGIN")
+            yield
+        finally:
+            self._snapshot_connection.reset(token)
+            conn.close()
 
     @contextmanager
     def _statement(self) -> Iterator[None]:
@@ -151,6 +193,8 @@ class SQLiteDatabase(Database):
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
+        if self._snapshot_connection.get() is not None:
+            raise DatabaseError("SQLITE_READ_SNAPSHOT_IS_READ_ONLY")
         with self._access("transaction"):
             outer = self._depth == 0
             if outer:

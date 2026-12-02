@@ -269,6 +269,23 @@ class AutonomousPaperTradingTests(TestCase):
         self.assertFalse(recovered["payload"]["recovery_disposition"]["entries_retried"])
         self.assertGreater(len(recovered["events"]), len(failed["events"]))
 
+    def test_interrupted_india_experimental_scan_is_closed_without_entry_replay(self):
+        execution = _Execution()
+        service = _service(self.store, execution=execution)
+        service.exploratory = True
+        service.monitoring_check = lambda: {
+            "positions": [{"status": "MONITOR_FAILED", "error": "PROTECTIVE_MONITOR_NOT_READY"}]}
+        run = service.run("IN_NIFTY50", idempotency_key="progress-test", operator="fixture", top_n=1)
+        self.assertEqual(run["status"], "PARTIAL")
+        recovered = service.recover(run["run_id"], close_interrupted_scan=True)
+        self.assertEqual((recovered["status"], recovered["stage"]), ("FAILED", "RECOVERY_OBSOLETE"))
+        self.assertFalse(recovered["payload"]["recovery_disposition"]["entries_retried"])
+        self.assertEqual(recovered["payload"]["failure"], run["payload"]["failure"])
+        self.assertTrue(all(event in recovered["events"] for event in run["events"]))
+        self.assertEqual(len(recovered["events"]), len(run["events"]) + 1)
+        self.assertEqual(execution.calls, [])
+        self.assertEqual(self.store.autonomous_paper_cycles.unfinished(), [])
+
     def test_expired_cycle_cannot_submit_before_the_next_heartbeat(self):
         state = {"now": NOW}
 

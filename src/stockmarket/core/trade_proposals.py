@@ -15,6 +15,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from zoneinfo import ZoneInfo
 
 from .data.provider import interval_delta
+from .india_charges import estimate_cnc_leg, stress_cnc_leg
 from .markets import MarketRegistry, SessionPhase, UnknownMarket
 from .models import (
     Instrument,
@@ -72,6 +73,9 @@ class TradeProposalService:
         sector_of: Callable[[str], str | None] | None = None,
         settings: TradeProposalSettings = TradeProposalSettings(),
         clock: Callable[[], datetime] | None = None,
+        india_paper_charge_gate: bool = False,
+        india_paper_same_session_estimate: bool = False,
+        india_paper_slippage_bps: float | None = None,
     ) -> None:
         self.autonomous_repository = autonomous_repository
         self.research_repository = research_repository
@@ -92,6 +96,16 @@ class TradeProposalService:
         ))
         self.settings = settings
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.india_paper_charge_gate = india_paper_charge_gate
+        self.india_paper_same_session_estimate = india_paper_same_session_estimate
+        if india_paper_charge_gate and (
+            india_paper_slippage_bps is None
+            or not isfinite(india_paper_slippage_bps)
+            or india_paper_slippage_bps < 0
+        ):
+            raise ValueError("India paper charge gate requires configured slippage")
+        self.india_paper_slippage_bps = india_paper_slippage_bps
+        self.closed_india_proposal_ids: Callable[[], set[str]] | None = None
 
     def evaluate(
         self,
@@ -375,6 +389,28 @@ class TradeProposalService:
             take_profit=signal.take_profit * fx_rate
             if signal.take_profit is not None else None,
         )
+        estimated_fees = 0.0
+        if self.india_paper_charge_gate and instrument.market == "IN" and side is OrderSide.BUY:
+            target = base_signal.take_profit
+            limits = self.risk_engine.limits
+            def estimate(price: float, *, sell: bool) -> float:
+                if self.india_paper_same_session_estimate:
+                    return estimate_cnc_leg(sizing.quantity, price, sell=sell, delivery=False,
+                                            conservative=False)
+                return stress_cnc_leg(sizing.quantity, price, sell=sell)
+
+            estimated_fees = estimate(entry_base, sell=False)
+            if (target is None or limits is None or (target - entry_base) * sizing.quantity
+                    <= estimated_fees + estimate(target, sell=True)
+                    + (entry_base + target) * sizing.quantity
+                    * self.india_paper_slippage_bps / 10_000):
+                return self._reject(
+                    "EXPECTED_NET_PROFIT_AFTER_CHARGES_NOT_POSITIVE",
+                    signal=signal, generation=generation, run_id=run_id,
+                    candidate_id=instrument_id, evaluated_at=evaluated_at,
+                    started=started, context=base_input, fingerprint=fingerprint,
+                    idempotency_key=key, sizing=sizing,
+                )
         market_timezone = ZoneInfo(instrument.timezone)
         now_local_day = evaluated_at.astimezone(market_timezone).date()
         risk_context = RiskContext(
@@ -383,7 +419,7 @@ class TradeProposalService:
             market_data_valid=True,
             reference_price=entry_base,
             available_cash=account["available_cash"],
-            estimated_fees=0.0,
+            estimated_fees=estimated_fees,
             current_position_quantity=0,
             current_position_side=None,
             open_positions=account["open_positions"],
@@ -716,12 +752,14 @@ class TradeProposalService:
             )
 
         proposal_rows = self.proposal_repository.approved()
+        closed_india = (self.closed_india_proposal_ids() if instrument.instrument_id.startswith("XNSE:")
+                        and self.closed_india_proposal_ids is not None else set())
         reserved_proposal_exposure = 0.0
         reserved_proposal_cash = 0.0
         reserved_proposal_instruments: set[str] = set()
         for row in proposal_rows:
             proposal = row["payload"]
-            if proposal.get("signal_id"):
+            if proposal.get("signal_id") and proposal.get("proposal_id") not in closed_india:
                 reserved_proposal_instruments.add(proposal["instrument_id"])
                 reserved_proposal_exposure += float(
                     proposal.get("position_exposure", 0.0))

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import nullcontext
 from dataclasses import fields, is_dataclass
 from datetime import date, datetime, time, timezone, timedelta
 from enum import Enum
 from typing import Any, Callable, Iterable, Iterator, Mapping
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from .database import Database
+from .database import Database, SQLiteDatabase
 
 _SECRET_MARKERS = ("api_key", "apikey", "secret", "password", "passwd", "token",
                    "authorization", "credential", "private_key")
@@ -880,37 +881,42 @@ class CandidateResearchRepository(_Repository):
     """Persist source evidence separately from scanner and execution records."""
 
     def save_run(self, run: Any, snapshots: Iterable[Any]) -> None:
-        snapshots = tuple(snapshots)
+        run_row = (run.run_id, run.scan_id, ts(run.as_of), ts(run.created_at), run.status,
+                   run.requested_count, run.completed_count, run.failed_count,
+                   to_json(run.failure_summary), to_json(run))
+        snapshot_rows = []
+        evidence_rows = []
+        for snapshot in snapshots:
+            snapshot_rows.append((snapshot.snapshot_id, snapshot.run_id, snapshot.instrument_id,
+                                  snapshot.scanner_rank, snapshot.scanner_score, ts(snapshot.as_of),
+                                  snapshot.status, to_json(snapshot)))
+            evidence_rows.extend(
+                (item.evidence_id, snapshot.snapshot_id, item.component, ts(item.observed_at),
+                 ts(item.retrieved_at), item.source, item.quality.value, to_json(item))
+                for item in snapshot.evidence
+            )
         with self._db.transaction():
             self._db.execute(
                 """INSERT INTO research_runs
                    (run_id, scan_id, as_of, created_at, status, requested_count,
                     completed_count, failed_count, failure_summary, payload)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (run.run_id, run.scan_id, ts(run.as_of), ts(run.created_at), run.status,
-                 run.requested_count, run.completed_count, run.failed_count,
-                 to_json(run.failure_summary), to_json(run)),
+                run_row,
             )
-            for snapshot in snapshots:
-                self._db.execute(
-                    """INSERT INTO research_snapshots
-                       (snapshot_id, run_id, instrument_id, scanner_rank, scanner_score,
-                        as_of, status, payload)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (snapshot.snapshot_id, snapshot.run_id, snapshot.instrument_id,
-                     snapshot.scanner_rank, snapshot.scanner_score, ts(snapshot.as_of),
-                     snapshot.status, to_json(snapshot)),
-                )
-                for item in snapshot.evidence:
-                    self._db.execute(
-                        """INSERT INTO research_evidence
-                           (evidence_id, snapshot_id, component, observed_at,
-                            retrieved_at, source, quality, payload)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (item.evidence_id, snapshot.snapshot_id, item.component,
-                         ts(item.observed_at), ts(item.retrieved_at), item.source,
-                         item.quality.value, to_json(item)),
-                    )
+            self._db.execute_many(
+                """INSERT INTO research_snapshots
+                   (snapshot_id, run_id, instrument_id, scanner_rank, scanner_score,
+                    as_of, status, payload)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                snapshot_rows,
+            )
+            self._db.execute_many(
+                """INSERT INTO research_evidence
+                   (evidence_id, snapshot_id, component, observed_at,
+                    retrieved_at, source, quality, payload)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                evidence_rows,
+            )
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         rows = self._db.query(
@@ -2362,19 +2368,22 @@ class KiteUsageRepository(_Repository):
                 raise RuntimeError("KITE_USAGE_COMPLETION_NOT_PERSISTED")
 
     def snapshot(self, *, rolling_since: datetime) -> dict[str, Any]:
-        rows = self._db.query(
-            """SELECT COUNT(*) AS request_count,
+        snapshot = (self._db.read_snapshot() if isinstance(self._db, SQLiteDatabase)
+                    and self._db.path != ":memory:" else nullcontext())
+        with snapshot:
+            rows = self._db.query(
+                """SELECT COUNT(*) AS request_count,
                       SUM(CASE WHEN essential = 1 THEN 1 ELSE 0 END) AS essential_count,
                       SUM(CASE WHEN essential = 0 THEN 1 ELSE 0 END) AS nonessential_count,
                       SUM(CASE WHEN outcome = 'STARTED' THEN 1 ELSE 0 END) AS in_flight_count
                FROM kite_rest_usage WHERE requested_at >= ?""",
-            (ts(rolling_since),))
-        latest_error = self._db.query(
-            """SELECT requested_at, category, endpoint, response_status, outcome
+                (ts(rolling_since),))
+            latest_error = self._db.query(
+                """SELECT requested_at, category, endpoint, response_status, outcome
                FROM kite_rest_usage
                WHERE requested_at >= ? AND outcome NOT IN ('STARTED', 'HTTP_RESPONSE')
                ORDER BY requested_at DESC LIMIT 1""",
-            (ts(rolling_since),))
+                (ts(rolling_since),))
         row = rows[0]
         return {
             "tracked_rest_requests": row["request_count"] or 0,
