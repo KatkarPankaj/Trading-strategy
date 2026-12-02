@@ -11,8 +11,8 @@ from .india_charges import estimate_cnc_leg
 from .strategies.orb_vwap import OrbVwapConfig
 
 
-def paper_session_facts(store, day):
-    start = datetime.fromisoformat(day).replace(tzinfo=ZoneInfo("Asia/Kolkata"))
+def paper_session_facts(store, day, *, zone="Asia/Kolkata", universe="IN_NIFTY50", currency="INR"):
+    start = datetime.fromisoformat(day).replace(tzinfo=ZoneInfo(zone))
     bounds = (start.astimezone(timezone.utc).isoformat(),
               (start + timedelta(days=1)).astimezone(timezone.utc).isoformat())
     with store.db.read_snapshot():
@@ -24,25 +24,26 @@ def paper_session_facts(store, day):
         rows = store.db.query("""
             SELECT c.status, COUNT(*) AS n FROM autonomous_paper_cycle_candidates c
             JOIN autonomous_paper_cycles r USING (run_id)
-            WHERE r.universe_id = 'IN_NIFTY50' AND r.as_of >= ? AND r.as_of < ?
+            WHERE r.universe_id = ? AND r.as_of >= ? AND r.as_of < ?
             GROUP BY c.status
-            """, bounds)
+            """, (universe, *bounds))
         failures = store.db.query("""
             SELECT COUNT(*) AS n FROM autonomous_paper_cycle_events e
             JOIN autonomous_paper_cycles r USING (run_id)
-            WHERE r.universe_id = 'IN_NIFTY50' AND e.event_type = 'CANDIDATE_FAILED'
+            WHERE r.universe_id = ? AND e.event_type = 'CANDIDATE_FAILED'
             AND e.timestamp >= ? AND e.timestamp < ?
-            """, bounds)[0]["n"]
+            """, (universe, *bounds))[0]["n"]
     return {"fills": fills["fills"], "completed_trades": trades,
-            "charges_inr": round(fills["fees"], 2),
-            "realized_net_inr": round(fills["gross"] - fills["fees"], 2),
+            f"charges_{currency.lower()}": round(fills["fees"], 2),
+            f"realized_net_{currency.lower()}": round(fills["gross"] - fills["fees"], 2),
             "strategy_holds": sum(row["n"] for row in rows if row["status"] == "NON_ACTIONABLE"),
             "research_rejections": sum(row["n"] for row in rows if row["status"] == "RESEARCH_REJECTED"),
             "candidate_processing_errors": failures}
 
 
 class IndiaPaperShadow:
-    def __init__(self, *, audit, provider, instruments, analyst, slippage_bps, clock, session_facts=None):
+    def __init__(self, *, audit, provider, instruments, analyst, slippage_bps, clock, session_facts=None, market="IN", max_notional=5000,
+                 fee_estimator=None, strategy_config=None, max_quantity=None):
         self.audit = audit
         self.provider = provider
         self.instruments = instruments
@@ -50,7 +51,15 @@ class IndiaPaperShadow:
         self.slippage = slippage_bps / 10_000
         self.clock = clock
         self.session_facts = session_facts
-        self.config = OrbVwapConfig()
+        self.config = strategy_config or OrbVwapConfig()
+        self.market = market
+        self.tag = "INDIA" if market == "IN" else "US"
+        self.currency = "INR" if market == "IN" else "USD"
+        self.zone = ZoneInfo("Asia/Kolkata" if market == "IN" else "America/New_York")
+        self.max_notional = max_notional
+        self.max_quantity = max_quantity
+        self.fee_estimator = fee_estimator or (lambda qty, price, sell: estimate_cnc_leg(
+            qty, price, sell=sell, delivery=False, conservative=False))
         self.day = None
         self.rows = {}
         self.bucket = None
@@ -58,35 +67,35 @@ class IndiaPaperShadow:
         self.close_claimed = False
 
     def observe(self, now, *, regular, close_at, progress):
-        day = now.astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat()
-        entity = f"india-synthetic-shadow-{day}"
+        day = now.astimezone(self.zone).date().isoformat()
+        entity = f"{self.tag.lower()}-synthetic-shadow-{day}"
         if self.day != day:
             self.day, self.rows, self.bucket, self.summary = day, {}, None, None
             self.close_claimed = False
             for event in self.audit.entries(entity):
                 payload = json.loads(event["payload"])
-                if event["action"] == "INDIA_SHADOW_SAMPLE":
+                if event["action"] == f"{self.tag}_SHADOW_SAMPLE":
                     self.bucket, self.rows = payload["bucket"], payload["rows"]
-                elif event["action"] == "INDIA_SHADOW_CLOSE_STARTED":
+                elif event["action"] == f"{self.tag}_SHADOW_CLOSE_STARTED":
                     self.close_claimed = True
-                elif event["action"] == "INDIA_SHADOW_SUMMARY":
+                elif event["action"] == f"{self.tag}_SHADOW_SUMMARY":
                     self.summary = payload
-                elif event["action"] == "INDIA_SHADOW_LEARNING_SUPERSEDED" and self.summary:
+                elif event["action"] == f"{self.tag}_SHADOW_LEARNING_SUPERSEDED" and self.summary:
                     self.summary = {**self.summary, "learning_status": "SUPERSEDED", "learning": None}
         if regular:
             bucket = 2 * (int(now.timestamp()) // 300) + int(close_at - now <= timedelta(minutes=1))
             if self.bucket == bucket:
                 return
             self._sample(now, progress)
-            self.audit.append("paper-shadow", "INDIA_SHADOW_SAMPLE", "india_shadow", entity,
+            self.audit.append("paper-shadow", f"{self.tag}_SHADOW_SAMPLE", f"{self.tag.lower()}_shadow", entity,
                               {"bucket": bucket, "rows": self.rows}, timestamp=now)
             self.bucket = bucket
         elif now >= close_at and self.rows and not self.close_claimed:
             self.close_claimed = True
-            self.audit.append("paper-shadow", "INDIA_SHADOW_CLOSE_STARTED", "india_shadow", entity,
+            self.audit.append("paper-shadow", f"{self.tag}_SHADOW_CLOSE_STARTED", f"{self.tag.lower()}_shadow", entity,
                               timestamp=now)
             self.summary = self._summarize()
-            self.audit.append("paper-shadow", "INDIA_SHADOW_SUMMARY", "india_shadow", entity,
+            self.audit.append("paper-shadow", f"{self.tag}_SHADOW_SUMMARY", f"{self.tag.lower()}_shadow", entity,
                               self.summary, timestamp=now)
 
     def _sample(self, now, progress):
@@ -117,7 +126,9 @@ class IndiaPaperShadow:
                 row.setdefault("first_assessment", observation)
             if "entry" not in row:
                 entry = price * (1 + self.slippage)
-                quantity = int(5000 / entry)
+                quantity = int(self.max_notional / entry)
+                if self.max_quantity is not None:
+                    quantity = min(quantity, self.max_quantity)
                 if quantity < 1:
                     continue
                 row.update(entry=entry, entry_at=observation["timestamp"], quantity=quantity,
@@ -142,19 +153,19 @@ class IndiaPaperShadow:
                                             "reason": "LAST_OBSERVED"}
                 sell = exit_["price"] * (1 - self.slippage)
                 qty, buy = row["quantity"], row["entry"]
-                fees = (estimate_cnc_leg(qty, buy, sell=False, delivery=False, conservative=False)
-                        + estimate_cnc_leg(qty, sell, sell=True, delivery=False, conservative=False))
+                fees = self.fee_estimator(qty, buy, False) + self.fee_estimator(qty, sell, True)
                 item.update(entry=buy, exit=exit_, mfe_pct=row["mfe_pct"], mae_pct=row["mae_pct"],
                             hypothetical_net_pnl=round((sell - buy) * qty - fees, 2))
             rows.append(item)
         data = {"source": "SYNTHETIC_SOFTWARE_TEST_ONLY", "session": self.day, "rows": rows,
-                "limits": "Uses next observed sample, assumed slippage and same-day CNC fees. "
+                 "limits": ("Uses next observed sample, assumed slippage and same-day CNC fees. " if self.market == "IN"
+                           else "Uses next observed sample and the configured US simulator costs. ") +
                           "Sampled prices can miss intrabar events. Last observation is not an official close."}
         outcomes = [item for item in rows if item["hypothetical_net_pnl"] is not None]
         reasons = Counter(
             json.loads(event["payload"])["reason"]
-            for event in self.audit.entries(f"india-synthetic-shadow-{self.day}")
-            if event["action"] == "INDIA_PAPER_ENTRY_REVALIDATION")
+            for event in self.audit.entries(f"{self.tag.lower()}-synthetic-shadow-{self.day}")
+            if event["action"] == f"{self.tag}_PAPER_ENTRY_REVALIDATION")
         if reasons:
             data["entry_revalidation"] = dict(reasons)
         data["counts"] = {"observed": len(rows), "hypothetical_outcomes": len(outcomes),
@@ -178,7 +189,7 @@ class IndiaPaperShadow:
                 rank = assessment.get("rank") or {}
                 evidence.append((item["symbol"], rank.get("rank"), assessment["decision"]["status"],
                                  item["hypothetical_net_pnl"], item.get("exit", {}).get("reason")))
-            input_data = {"observation_fields": ["symbol", "rank", "decision", "net_inr", "exit"],
+            input_data = {"observation_fields": ["symbol", "rank", "decision", f"net_{self.currency.lower()}", "exit"],
                           "observations": evidence, "entry_revalidation": dict(reasons),
                           "ledger_facts": facts, "shadow_counts": data["counts"]}
             result = self.analyst.analyze("research_note", json.dumps(input_data, separators=(",", ":")), context={
@@ -198,7 +209,7 @@ class IndiaPaperShadow:
                        f"{counts['targets']} sampled targets and {counts['stops']} sampled stops."),
             "supporting_points": ([
                 f"Executed paper ledger: {facts['completed_trades']} completed trades, "
-                f"{facts['fills']} fills, INR {facts['realized_net_inr']:.2f} realized net.",
+                f"{facts['fills']} fills, {self.currency} {facts[f'realized_net_{self.currency.lower()}']:.2f} realized net.",
                 f"{facts['strategy_holds']} strategy holds, {facts['research_rejections']} research "
                 f"rejection rows and {facts['candidate_processing_errors']} candidate processing errors.",
             ] if facts is not None else ["No executed-paper ledger statistics were supplied."]) + suggestions,
@@ -207,10 +218,10 @@ class IndiaPaperShadow:
         return data
 
     def prior_learning(self):
-        event = self.audit.latest(("INDIA_SHADOW_SUMMARY", "INDIA_SHADOW_LEARNING_SUPERSEDED"))
+        event = self.audit.latest((f"{self.tag}_SHADOW_SUMMARY", f"{self.tag}_SHADOW_LEARNING_SUPERSEDED"))
         if event is None:
             return None
-        if event["action"] != "INDIA_SHADOW_SUMMARY":
+        if event["action"] != f"{self.tag}_SHADOW_SUMMARY":
             return None
         result = json.loads(event["payload"])
         if (result.get("source") == "SYNTHETIC_SOFTWARE_TEST_ONLY"

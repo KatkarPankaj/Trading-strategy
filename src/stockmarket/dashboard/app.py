@@ -143,8 +143,9 @@ def main() -> None:
                 f"{' at ' + last['at'] if last.get('at') else ''} | "
                 "When enabled, the loop may submit simulated orders through deterministic strategy and risk checks.")
             progress = loop.get("progressive_research")
-            if worker == "IN" and progress:
-                with st.expander("Progressive Nifty 50 research", expanded=True):
+            if worker in {"IN", "US"} and progress:
+                label = "Progressive Nifty 50 research" if worker == "IN" else "Progressive US research"
+                with st.expander(label, expanded=True):
                     st.caption(f"Batch {progress['batch']} · {len(progress['assessed'])} assessed · "
                                f"{progress['remaining']} remaining")
                     st.write("Monitored: " + (", ".join(progress["monitored"]) or "None"))
@@ -155,7 +156,7 @@ def main() -> None:
                                        for symbol, decision in progress["decisions"].items()]),
                            "No candidate decisions recorded in this round.")
             shadow = loop.get("shadow_learning")
-            if worker == "IN" and shadow is not None:
+            if worker in {"IN", "US"} and shadow is not None:
                 with st.expander("Synthetic shadow monitoring"):
                     st.caption("Software-testing evidence. Hypothetical outcomes are separate from paper trades.")
                     st.write(f"Observed symbols: {shadow['observed_symbols']}")
@@ -919,8 +920,10 @@ def _cycle_outcomes(activity: dict[str, Any]) -> None:
     if cycle["payload"].get("failure"):
         st.error(cycle["payload"]["failure"])
     for candidate in cycle.get("candidates", []):
-        if candidate["status"] == "FAILED" and candidate["candidate_id"].startswith("XNSE:"):
-            trace = candidate["payload"].get("decision_trace") or {}
+        trace = candidate["payload"].get("decision_trace") or {}
+        if candidate["status"] == "FAILED" and (
+            candidate["candidate_id"].startswith("XNSE:") or trace.get("final_status") == "ERROR"
+        ):
             reason = trace.get("reason") or "See the candidate decision trace."
             st.error(f"Candidate processing error for {candidate['candidate_id']}. {reason}")
     _table(

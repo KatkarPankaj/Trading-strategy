@@ -307,6 +307,98 @@ class PaperEndToEndTests(unittest.TestCase):
     def test_india_experimental_candidate_fills_and_books_net_target(self):
         self._india_experimental_candidate_exit("TAKE_PROFIT", 104.0)
 
+    def test_us_progressive_synthetic_session_books_stop_and_grounded_learning(self):
+        self._us_progressive_synthetic_session("STOP_LOSS", 100.0)
+
+    def test_us_synthetic_history_respects_the_existing_calendar_and_tick_grid(self):
+        market = default_markets().get("US")
+        instrument = market.instrument("AAPL", mic="XNAS", asset_class=AssetClass.EQUITY, tick_size=0.01)
+        close = datetime(2026, 11, 27, 18, tzinfo=timezone.utc)
+        feed = MockProvider({instrument.instrument_id: instrument}, synthetic_us=True, clock=lambda: close)
+        history = feed.get_ohlcv(instrument, "1d", close - timedelta(days=120), close)
+        self.assertGreater(len(history), 45)
+        intraday = feed.get_ohlcv(instrument, "5m", close - timedelta(days=1), close)
+        self.assertEqual(len(intraday), 42)
+        self.assertLess(intraday.index.max(), close)
+        for column in ("open", "high", "low", "close"):
+            self.assertTrue(intraday[column].map(instrument.is_valid_price).all())
+
+    def test_us_progressive_synthetic_session_books_target_and_grounded_learning(self):
+        self._us_progressive_synthetic_session("TAKE_PROFIT", 104.0)
+
+    def _us_progressive_synthetic_session(self, exit_reason, exit_price):
+        fixture = self.data
+        instrument = default_markets().get("US").instrument(
+            "AAPL", mic="XNAS", asset_class=AssetClass.EQUITY, tick_size=0.01)
+
+        class SessionFeed(MockProvider):
+            def get_ohlcv(self, current, interval, start, end):
+                return fixture.get_ohlcv(current, interval, start, end)
+
+            def get_quote(self, current):
+                return Quote(current.instrument_id, fixture.price, self._clock(), self.name)
+
+        self.data = SessionFeed({instrument.instrument_id: instrument},
+                                synthetic_us=True, clock=self.clock)
+        base_complete = self.ai.complete
+
+        def complete(system, user):
+            if '"shadow_counts"' in user and '"ledger_facts"' in user:
+                return json.dumps({"title": "Synthetic review", "thesis": "Review sample cadence.",
+                                   "supporting_points": ["REVIEW_SAMPLING"]})
+            return base_complete(system, user)
+
+        self.ai.complete = complete
+        ctx = self.context(auto_loop=True, experimental_selection=False, extra_env={
+            "US_SYNTHETIC_PAPER": "true", "PAPER_EXPLORATORY_AUTO_ENTRIES": "true",
+        })
+        loop = ctx.paper_loop
+        monitor = loop.protective_monitor
+        entry_at = self.clock.at
+        session_open = entry_at.replace(hour=13, minute=30)
+        close = session_open + timedelta(minutes=390)
+        self.clock.at = session_open
+        monitor.enable()
+        self.assertEqual(monitor.run_once()["status"], "HEALTHY")
+        with patch.object(loop, "tick", side_effect=loop._stop.set):
+            loop._run()
+        loop._stop.clear()
+        fixture.price = 101.99
+        while self.clock.at < entry_at:
+            monitor.run_once()
+            loop.tick()
+            self.clock.at += timedelta(minutes=1)
+        self.assertEqual(self.store.orders.all(), [])
+        tick = loop.tick()
+        self.assertEqual(tick["action"], "CYCLE", tick)
+        self.assertEqual(loop.status()["progressive_research"]["assessed"], [self.instrument_id])
+        self.assertEqual(self.store.fills.all(), [])
+        fixture.price = 102.0
+        self.clock.at += timedelta(seconds=1)
+        monitor.run_once()
+        self.assertEqual([fill["side"] for fill in self.store.fills.all()], ["BUY"])
+        fixture.price = exit_price
+        self.clock.at += timedelta(seconds=1)
+        monitor.run_once()
+        fills = self.store.fills.all()
+        self.assertEqual([fill["side"] for fill in fills], ["BUY", "SELL"])
+        self.assertEqual(sum(fill["fee"] for fill in fills), 0)
+        self.clock.at = entry_at + timedelta(minutes=1)
+        while self.clock.at < close:
+            monitor.run_once()
+            loop.tick()
+            self.clock.at += timedelta(minutes=1)
+        self.assertEqual(loop.tick()["action"], "MARKET_CLOSED")
+        summary = loop.status()["shadow_learning"]["summary"]
+        self.assertEqual(summary["ledger_facts"]["completed_trades"], 1)
+        outcome, = self.client(ctx).get("/paper/outcomes", headers=HEADERS).json()["outcomes"]
+        self.assertIn(exit_reason, outcome["exit_reasons"])
+        gross = (fills[1]["price"] - fills[0]["price"]) * fills[0]["quantity"]
+        self.assertAlmostEqual(outcome["net_pnl"], gross - sum(fill["fee"] for fill in fills))
+        self.assertEqual(summary["ledger_facts"]["realized_net_usd"], round(outcome["net_pnl"], 2))
+        self.assertEqual(summary["learning_status"], "COMPLETE")
+        self.assertEqual(summary["counts"]["observed"], 1)
+
     def _india_experimental_candidate_exit(self, exit_reason, exit_price):
         self.store = make_store()
         self.addCleanup(self.store.db.close)

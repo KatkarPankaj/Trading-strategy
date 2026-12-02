@@ -67,6 +67,7 @@ class AutonomousPaperTradingService:
         # Opt-in: unvalidated strategies may enter PAPER positions; every gate still applies and
         # every cycle is labelled EXPLORATORY_UNVALIDATED. It never qualifies a strategy.
         self.exploratory = exploratory
+        self.progressive_us_universe: str | None = None
         self.gate = gate
         self.account_id = account_id
         self.max_candidates = max_candidates
@@ -261,8 +262,8 @@ class AutonomousPaperTradingService:
             "top_n": count,
         }
         if research_run_id is not None:
-            if not self.exploratory or universe_id != "IN_NIFTY50":
-                raise ValueError("explicit batches require experimental Nifty 50 paper")
+            if not self.exploratory or universe_id not in {"IN_NIFTY50", self.progressive_us_universe}:
+                raise ValueError("explicit batches require a configured experimental paper universe")
             scoped = self.research.get_run(research_run_id)
             request_scope = ((scoped or {}).get("payload") or {}).get("request") or {}
             if (request_scope.get("universe_id") != universe_id
@@ -314,10 +315,11 @@ class AutonomousPaperTradingService:
         if run["status"] in {"COMPLETE", "FAILED"}:
             return self.get_run(run_id)
         if close_interrupted_scan and (
-            not self.exploratory or run["universe_id"] != "IN_NIFTY50"
+            not self.exploratory or (
+                run["universe_id"] not in {"IN_NIFTY50", self.progressive_us_universe})
             or not run["idempotency_key"].startswith("progress-")
         ):
-            raise ValueError("Only interrupted India experimental scans can be closed without replay")
+            raise ValueError("Only interrupted experimental scans can be closed without replay")
         owner_token = uuid4().hex
         if not self.repository.acquire_recovery(
             run_id,
@@ -725,7 +727,7 @@ class AutonomousPaperTradingService:
             reason = reason or "Candidate was not selected for deterministic strategy evaluation."
         elif status in {"SIGNAL_REJECTED", "RISK_REJECTED", "EXECUTION_REJECTED", "FAILED"}:
             final = "BLOCKED" if status in {"EXECUTION_REJECTED", "FAILED"} else "REJECTED"
-            if status == "FAILED" and candidate_id.startswith("XNSE:"):
+            if status == "FAILED" and (candidate_id.startswith("XNSE:") or self.progressive_us_universe):
                 final, code = "ERROR", "FAILED_BLOCKER"
             if status == "SIGNAL_REJECTED":
                 reason = generation.get("reason") or reason

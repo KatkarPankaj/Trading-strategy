@@ -325,12 +325,13 @@ def build_context(
         context.worker_lease = leases[0] if leases else None
         if not context.personal_research_mode and context.store.audit.latest(("PAPER_WORKER_BOUND",)) is None:
             source = os.environ if env is None else env
+            scope = {"data_scope": "US_SYNTHETIC"} if _env_bool(source, "US_SYNTHETIC_PAPER", False) else {}
             context.store.audit.append(
                 "system:startup", "PAPER_WORKER_BOUND", "paper-worker",
                 context.india_readiness.execution_market,
                 {"market": context.india_readiness.execution_market,
                  "base_currency": settings.base_currency,
-                 "starting_cash": float(source.get("PAPER_STARTING_CASH") or 100000)},
+                 "starting_cash": float(source.get("PAPER_STARTING_CASH") or 100000), **scope},
                 timestamp=clock() if clock else datetime.now(timezone.utc))
         complete = True
         return context
@@ -544,6 +545,12 @@ def _build_context(
     auto_migrate = (env.get("AUTO_MIGRATE") or (
         "false" if settings.environment in (Environment.STAGING, Environment.PRODUCTION) else "true")).lower() == "true"
     local_india = _env_bool(env, "INDIA_LOCAL_PRODUCTION", False)
+    synthetic_us = _env_bool(env, "US_SYNTHETIC_PAPER", False)
+    if synthetic_us and (
+            settings.markets != ("US",) or settings.base_currency != "USD"
+            or settings.data_provider != "mock" or settings.execution.mode is not TradingMode.PAPER
+            or _env_bool(env, "KITE_BROKER_ENABLED", False)):
+        raise ConfigurationError("US synthetic paper requires a US-only USD paper account and mock feed")
     if _env_bool(env, "INDIA_SYNTHETIC_PAPER", False) and (
             settings.markets != ("IN",) or settings.data_provider != "mock"
             or settings.execution.mode is not TradingMode.PAPER
@@ -571,6 +578,8 @@ def _build_context(
     if not personal_research_mode:
         binding = {"market": execution_market, "base_currency": settings.base_currency,
                    "starting_cash": float(env.get("PAPER_STARTING_CASH") or 100000)}
+        if synthetic_us:
+            binding["data_scope"] = "US_SYNTHETIC"
         previous = store.audit.latest(("PAPER_WORKER_BOUND",))
         if previous is not None and json.loads(previous["payload"]) != binding:
             raise ConfigurationError(["persisted paper worker market/currency/funding conflicts with startup configuration"])
@@ -580,7 +589,7 @@ def _build_context(
         if foreign:
             raise ConfigurationError(["paper history belongs to another market; use an isolated database"])
         if previous is None:
-            if execution_market != "US" or settings.base_currency != "USD":
+            if synthetic_us or execution_market != "US" or settings.base_currency != "USD":
                 if store.db.query("SELECT COUNT(*) AS n FROM fills")[0]["n"]:
                     raise ConfigurationError(["legacy non-USD funding identity is unverified; explicit account migration required"])
     if not personal_research_mode and any(
@@ -1043,6 +1052,42 @@ def _build_context(
             execution_market == "IN" and synthetic_india
             and autonomous_paper_trading.exploratory
             and paper_loop.settings.universe_id == "IN_NIFTY50")
+        if synthetic_us and autonomous_paper_trading.exploratory:
+            if not isinstance(raw_market_data, MockProvider):
+                raise ConfigurationError("US synthetic paper requires the mock provider")
+            universe = paper_loop.settings.universe_id
+            _, members = universe_provider.get_universe(universe)
+            paper_loop.settings = replace(
+                paper_loop.settings, interval_minutes=15, monitor_interval_seconds=60,
+                top_n=min(paper_loop.settings.top_n or 25, 25))
+            paper_loop.progressive_us_universe_size = len(members)
+            autonomous_paper_trading.progressive_us_universe = universe
+            # Apply the 25-name ceiling to each research shortlist, while leaving
+            # lower-scoring universe members eligible for the next batch.
+            autonomous_research.settings = replace(autonomous_research.settings, max_candidates=None)
+            candidate_research.settings = replace(candidate_research.settings, max_candidates=None)
+            paper_loop.paper_execution_reconciled = lambda: recovery.execution_ready
+            def no_simulator_fee(qty, price, sell):
+                return 0.0
+
+            entry_check = IndiaPaperEntryCheck(
+                store=store, signals=signal_generation, provider=market_data,
+                instruments=instruments, markets=registry, clock=now, market="US",
+                validity=timedelta(minutes=15), flatten_minutes=paper_loop.settings.eod_flatten_minutes,
+                slippage_bps=0.0, fee_estimator=no_simulator_fee, risk_cutoff=end)
+            broker.pending_entry_check = entry_check
+            paper_position_manager.pending_entry_check = entry_check
+            paper_position_manager.cancel_pending_entry = broker.cancel_order
+            orb = registered_research_strategies.get("orb_vwap")
+            paper_loop.india_shadow = IndiaPaperShadow(
+                audit=store.audit, provider=market_data, analyst=research_analyst,
+                instruments={item.instrument_id: item for item in members}, market="US",
+                slippage_bps=0.0, clock=now, max_notional=limits.max_order_notional,
+                max_quantity=limits.max_position_quantity, fee_estimator=no_simulator_fee,
+                strategy_config=orb.config if orb is not None else None,
+                session_facts=lambda day: paper_session_facts(
+                    store, day, zone="America/New_York", universe=universe, currency="USD"))
+            candidate_assessment.synthetic_shadow_history = paper_loop.india_shadow.prior_learning
         if paper_loop.progressive_india_research and raw_market_data.name == "mock":
             paper_loop.paper_execution_reconciled = lambda: recovery.execution_ready
             try:

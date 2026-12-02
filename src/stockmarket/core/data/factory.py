@@ -87,7 +87,8 @@ def _create_single(
         raise ValueError(f"{name.upper()}_SYMBOL_MAP must map canonical instrument IDs to nonempty vendor symbols")
     if name == "mock":
         return MockProvider(instruments, markets=markets,
-                            synthetic_india=env.get("INDIA_SYNTHETIC_PAPER") == "true")
+                            synthetic_india=env.get("INDIA_SYNTHETIC_PAPER") == "true",
+                            synthetic_us=env.get("US_SYNTHETIC_PAPER") == "true")
     if name == "yahoo":
         return YahooProvider(instruments, markets=markets, symbol_map=mapping)
     if name == "twelvedata":

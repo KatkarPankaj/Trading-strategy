@@ -622,7 +622,7 @@ class CandidateAssessmentService:
                 f"limit={self.analyst.max_input_chars}); no candidates were fabricated or truncated"))
             return record
         history = getattr(self, "synthetic_shadow_history", None)
-        lesson = history() if history is not None and market == "IN" else None
+        lesson = history() if history is not None and market in {"IN", "US"} else None
         context = None
         if lesson and lesson.get("learning") is not None and lesson["session"] < session:
             context = {"synthetic_test_lesson": json.dumps(lesson, default=str)[:1200],

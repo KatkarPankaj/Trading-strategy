@@ -90,6 +90,7 @@ class PaperTradingLoop:
         self._last_research: dict[str, Any] | None = None
         self._last_evidence: Any = None
         self.progressive_india_research = False
+        self.progressive_us_universe_size = 0
         self.paper_execution_reconciled: Callable[[], bool] | None = None
         self._progress: dict[str, Any] = {}
         self.india_shadow = None
@@ -135,6 +136,10 @@ class PaperTradingLoop:
         day = now.astimezone(zone).date()
         return datetime.combine(day, market.close_time_on(day), tzinfo=zone)
 
+    @property
+    def progressive_research(self) -> bool:
+        return self.progressive_india_research or self.progressive_us_universe_size > 0
+
     def recover_unfinished(self) -> list[str]:
         """Resume runs interrupted by a restart; a failing recovery is reported, not hidden."""
         with self._lock:
@@ -142,7 +147,7 @@ class PaperTradingLoop:
 
     def _recover_unfinished(self) -> list[str]:
         recovered: list[str] = []
-        if not self.progressive_india_research and (
+        if not self.progressive_research and (
             not self._entries_enabled or self._capacity_blocker() or self._entry_readiness_blocker()
         ):
             if self.reconcile_evidence is not None:
@@ -150,12 +155,12 @@ class PaperTradingLoop:
             return recovered
         for run in self.cycles.repository.unfinished():
             try:
-                if self.progressive_india_research:
+                if self.progressive_research:
                     if (self.paper_execution_reconciled is None
                             or not self.paper_execution_reconciled()
                             or self.protective_monitor is None
                             or self.protective_monitor.status()["state"] != "HEALTHY"):
-                        raise RuntimeError("India paper execution or protective reconciliation incomplete")
+                        raise RuntimeError("Paper execution or protective reconciliation incomplete")
                     result = self.cycles.recover(run["run_id"], close_interrupted_scan=True)
                 else:
                     result = self.cycles.recover(run["run_id"])
@@ -300,7 +305,7 @@ class PaperTradingLoop:
                         "reason": "INDEPENDENT_MONITOR_REQUIRED_FOR_SESSION_RESEARCH"}
         else:
             protection = monitor.status()
-        if self.progressive_india_research:
+        if self.progressive_research:
             return self._progressive_india_tick(now, protection)
         key = self.idempotency_key(self.bucket(now))
         capacity_blocker = self._capacity_blocker()
@@ -379,12 +384,13 @@ class PaperTradingLoop:
         blocked = self._capacity_blocker() or self.entry_blocker()
         if blocked:
             return {"action": "RESEARCH_ONLY", "reason": blocked, "supervisor": protection}
+        universe_size = self.progressive_us_universe_size or 50
         round_key = self.idempotency_key(self.bucket(now))
         minute = self.idempotency_key(now)
         state = self._progress
         if state.get("round") != round_key:
             state = self._progress = {"round": round_key, "batch": 0, "assessed": [],
-                                      "remaining": 50, "monitored": [], "decisions": {},
+                                      "remaining": universe_size, "monitored": [], "decisions": {},
                                       "rankings": {}, "qualified": [], "runs": [], "stop_reason": None}
         if state.get("minute") == minute:
             return {"action": "MONITOR", "run_id": self._last_scan_run, "supervisor": protection}
@@ -415,7 +421,7 @@ class PaperTradingLoop:
                     {row["instrument_id"]: {"batch": batch, "rank": row.get("rank"),
                                             "directional_bias": row.get("directional_bias")}
                      for row in shortlist["candidates"]})
-                state["remaining"] = 50 - len(state["assessed"])
+                state["remaining"] = universe_size - len(state["assessed"])
                 selected = [c["instrument_id"] for c in new_run.get("candidates", ())
                             if c.get("stage") == "STRATEGY_SELECTED"]
                 if selected:
@@ -429,7 +435,7 @@ class PaperTradingLoop:
             runs.append(new_run["run_id"])
         for research_id in runs:
             current = self.clock()
-            if (self.entry_blocker() or not self.markets.is_regular_session("IN", current)
+            if (self.entry_blocker() or not self.markets.is_regular_session(self.settings.market, current)
                     or current >= self._close_at(current) - timedelta(minutes=self.settings.eod_flatten_minutes)):
                 break
             cycle = self.cycles.run(self.settings.universe_id,
@@ -570,7 +576,7 @@ class PaperTradingLoop:
 
     def _run(self) -> None:
         try:
-            if self.progressive_india_research and self.protective_monitor is not None:
+            if self.progressive_research and self.protective_monitor is not None:
                 # The supervisor can reconcile orders and positions while entry admission stays closed.
                 while self.protective_monitor.status()["state"] != "HEALTHY":
                     if self._stop.wait(0.25):
@@ -584,7 +590,7 @@ class PaperTradingLoop:
         if self.protective_monitor is not None:
             self.protective_monitor.recovery_complete = (
                 not self._recovery_failures and self._state != "STOPPED_AFTER_FAILURES"
-                and (not self.progressive_india_research or (
+                and (not self.progressive_research or (
                     self.paper_execution_reconciled is not None
                     and self.paper_execution_reconciled()
                 )))
@@ -627,10 +633,10 @@ class PaperTradingLoop:
             "recovered_runs": list(self._recovered),
             "last": self._last,
             "research": self._last_research,
-            "research_schedule": ("PROGRESSIVE_15_MINUTE_ROUNDS" if self.progressive_india_research
+            "research_schedule": ("PROGRESSIVE_15_MINUTE_ROUNDS" if self.progressive_research
                                   else "ONCE_PER_MARKET_SESSION" if getattr(
                                       self.cycles, "session_shortlists", False) else "PER_ENTRY_CYCLE"),
-            **({"progressive_research": dict(self._progress)} if self.progressive_india_research else {}),
+            **({"progressive_research": dict(self._progress)} if self.progressive_research else {}),
             **({"shadow_learning": {"observed_symbols": len(self.india_shadow.rows),
                                     "error": self._shadow_error,
                                     "summary": self.india_shadow.summary}}

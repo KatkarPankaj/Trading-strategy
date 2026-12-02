@@ -28,6 +28,7 @@ class MockProvider(MarketDataProvider):
         markets: MarketRegistry | None = None,
         clock: Callable[[], datetime] | None = None,
         synthetic_india: bool = False,
+        synthetic_us: bool = False,
     ) -> None:
         self._instruments = dict(instruments)
         self._bars = dict(bars or {})
@@ -35,6 +36,11 @@ class MockProvider(MarketDataProvider):
         self._markets = markets or default_markets()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._synthetic_india = synthetic_india
+        self._synthetic_us = synthetic_us
+
+    def _synthetic(self, instrument: Instrument) -> bool:
+        return ((self._synthetic_india and instrument.market == "IN")
+                or (self._synthetic_us and instrument.market == "US"))
 
     def set_quote(self, instrument_id: str, price: float, timestamp: datetime | None = None, **extra: float) -> None:
         self._quotes[instrument_id] = Quote(
@@ -50,7 +56,7 @@ class MockProvider(MarketDataProvider):
         raise UnsupportedSymbol(f"unknown instrument {symbol!r}")
 
     def get_quote(self, instrument: Instrument) -> Quote:
-        if self._synthetic_india and instrument.market == "IN":
+        if self._synthetic(instrument):
             now = self._clock()
             stamp = pd.Timestamp(now).floor("min")
             price, volume = self._synthetic_sample(instrument, stamp)
@@ -63,16 +69,24 @@ class MockProvider(MarketDataProvider):
 
     def get_ohlcv(self, instrument: Instrument, interval: str, start: datetime, end: datetime) -> pd.DataFrame:
         step = interval_delta(interval)
-        if self._synthetic_india and instrument.market == "IN":
+        if self._synthetic(instrument):
             last = pd.Timestamp(min(end, self._clock())).floor(pd.Timedelta(step))
-            first = max(pd.Timestamp(start), last - pd.Timedelta(days=35)).ceil(pd.Timedelta(step))
+            history_days = 120 if instrument.market == "US" and step.days else 35
+            first = max(pd.Timestamp(start), last - pd.Timedelta(days=history_days)).ceil(pd.Timedelta(step))
             stamps = pd.date_range(first, last, freq=step)
-            local = stamps.tz_convert(ZoneInfo("Asia/Kolkata"))
-            minute = local.hour * 60 + local.minute
-            if step.days == 0:
-                stamps = stamps[(local.dayofweek < 5) & (minute >= 555) & (minute < 930)]
+            if instrument.market == "US":
+                calendar = self._markets.get("US").calendar_for(instrument.exchange)
+                local = stamps.tz_convert(ZoneInfo(instrument.timezone))
+                mask = [calendar.is_open(stamp) if step.days == 0
+                        else calendar.is_trading_day(stamp.date()) for stamp in local]
+                stamps = stamps[mask]
             else:
-                stamps = stamps[local.dayofweek < 5]
+                local = stamps.tz_convert(ZoneInfo("Asia/Kolkata"))
+                minute = local.hour * 60 + local.minute
+                if step.days == 0:
+                    stamps = stamps[(local.dayofweek < 5) & (minute >= 555) & (minute < 930)]
+                else:
+                    stamps = stamps[local.dayofweek < 5]
             rows = []
             for stamp in stamps:
                 close, volume = self._synthetic_sample(instrument, stamp)
