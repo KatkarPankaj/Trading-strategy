@@ -17,6 +17,7 @@ import streamlit as st
 
 from . import views
 from .client import ApiClient, ApiError
+from .india_overview import is_india_experimental, is_us_experimental, trading_overview
 from ..core.api_contract import dashboard_compatibility_problem
 
 _COLORS = {"paper": "#1f6feb", "live": "#d1242f", "unknown": "#6e7781"}
@@ -66,20 +67,16 @@ def main() -> None:
             "Market workspace",
             list(clients),
             format_func=lambda market: (
-                "India — research only (execution disabled)" if market == "IN"
+                "India" if market == "IN"
                 else "United States — paper trading"),
             key="market_api_context",
             help=(
-                "Choose a market workspace. India is currently research-only. "
-                "This switches dashboard API context only; it does not change a worker's "
-                "execution market or enable India execution."),
+                "Switches the dashboard to a different worker endpoint."),
         )
     elif len(clients) == 1:
         worker = next(iter(clients))
-        if worker != "DEFAULT":
-            st.caption(
-                "Market context: India — research only (execution disabled)"
-                if worker == "IN" else f"Market context: {worker} paper API")
+        if worker not in {"DEFAULT", "IN"}:
+            st.caption(f"Market context: {worker} paper API")
     client = clients[worker]
 
     try:
@@ -108,6 +105,20 @@ def main() -> None:
             st.rerun()
         return
     personal = bool(health and health.get("application_mode") == "PERSONAL_RESEARCH")
+    pages = [
+        "Overview", "Daily journal", "Research", "Signals", "Positions & orders", "Performance",
+        "Strategies", "News & AI", "Risk & health", "Audit log", "Market Watch",
+    ]
+    if worker == "IN":
+        pages.insert(0, "India manual research")
+    overview_market = ("IN" if is_india_experimental(health) else
+                       "US" if is_us_experimental(health) else None)
+    if overview_market:
+        pages.insert(0, "Trading Overview")
+    page = st.sidebar.radio("Navigate", pages, key=f"navigate_{worker}")
+    if page == "Trading Overview":
+        trading_overview(client, overview_market)
+        return
     label, level = views.mode_banner(health)
     if personal:
         label = "INDIA RESEARCH · PAPER ORDERS DISABLED"
@@ -121,6 +132,10 @@ def main() -> None:
             elif not personal:
                 label = "INDIA SYNTHETIC PAPER"
                 st.caption("The mock provider supplies synthetic prices when seeded.")
+    if worker == "US" and health and health.get("trading_mode") == "PAPER":
+        provider = health.get("checks", {}).get("market_data_provider", {}).get("detail", "")
+        if provider.startswith("mock "):
+            label = "US SYNTHETIC PAPER · USD"
     _banner(label, level)
     st.caption(
         "Research uses the platform API. Human decision only; no orders are submitted."
@@ -181,13 +196,6 @@ def main() -> None:
             elif diagnostics.get("automatic_entries") == "BLOCKED_NO_VALIDATED_STRATEGY":
                 st.warning(diagnostics["detail"])
 
-    pages = [
-        "Overview", "Daily journal", "Research", "Signals", "Positions & orders", "Performance",
-        "Strategies", "News & AI", "Risk & health", "Audit log", "Market Watch",
-    ]
-    if worker == "IN":
-        pages.insert(0, "India manual research")
-    page = st.sidebar.radio("Navigate", pages)
     if page == "India manual research":
         _india_manual_research(client)
     elif page == "Overview":
@@ -1434,6 +1442,8 @@ def _strategies(client: ApiClient, activity: dict[str, Any] | None = None) -> No
     _table(views.frame(outcomes["outcomes"]) if outcomes else None,
            "No fully closed paper position episodes recorded.")
     feedback = _safe(client, "/paper/strategy-performance")
+    if feedback and feedback.get("active_strategies"):
+        st.write("Active paper strategies: " + ", ".join(feedback["active_strategies"]))
     _table(views.frame(feedback["performance"]) if feedback else None,
            "No closed paper sample available.")
     st.subheader("AI strategy lifecycle - PAPER only")
@@ -1575,6 +1585,14 @@ def _risk(client: ApiClient) -> None:
 def _health(health: Any, activity: dict[str, Any] | None = None,
             *, client: ApiClient | None = None) -> None:
     st.subheader("System health")
+    if client is not None and isinstance(health, dict) and health.get("upstox_market_data"):
+        stream = _safe(client, "/market-data/upstox/status")
+        if isinstance(stream, dict) and "connected" in stream:
+            st.subheader("Upstox actual-market paper feed")
+            connection = "Connected" if stream["connected"] else "Disconnected"
+            st.caption(f"{connection} · {len(stream['quotes'])}/{stream['subscribed']} quotes · "
+                       f"{stream['reconnects']} reconnects")
+            _table(views.frame(stream["quotes"]))
     loop = (activity or {}).get("loop")
     if loop is not None:
         st.subheader("Paper loop and startup recovery")
@@ -1582,6 +1600,11 @@ def _health(health: Any, activity: dict[str, Any] | None = None,
         capacity = loop.get("monitoring_capacity")
         if capacity is not None:
             st.subheader("US paper data and monitoring capacity")
+            if capacity.get("data_kind") == "ACTUAL_MARKET_ONE_MINUTE_BAR":
+                stamp = capacity.get("latest_source_timestamp")
+                age = capacity.get("latest_source_age_seconds")
+                timing = f"{stamp} · observed age {age:.0f}s" if stamp and age is not None else "Awaiting source data"
+                st.caption(f"Twelve Data · Actual market one-minute bars · {timing}")
             st.json(capacity)
             if not capacity.get("monitoring_capacity_verified"):
                 st.error("US monitoring capacity is not verified. Automatic entries are blocked; "

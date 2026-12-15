@@ -170,7 +170,8 @@ class ProtectiveMonitor:
                 if failures or result.get("incomplete"):
                     raise RuntimeError("protective reconciliation incomplete or failed")
                 if (self.continuity_probe is not None and not result.get("positions")
-                        and not result.get("orders")):
+                        and not result.get("orders")
+                        and self.markets.is_regular_session(self.market, now)):
                     self.continuity_probe()
                     result["continuity_probe"] = "OBSERVED"
             except Exception as exc:

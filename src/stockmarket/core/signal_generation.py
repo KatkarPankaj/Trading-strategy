@@ -20,6 +20,8 @@ from .data.provider import (
     interval_delta,
 )
 from .data.quality import completed_intraday_bars, validate_bars
+from .strategies.india_intraday import INDIA_INTRADAY_SETUPS, US_INTRADAY_SETUPS, IndiaIntradayStrategy
+from .strategies.orb_vwap import OrbVwapStrategy
 from .market_session import MarketSession
 from .markets import MarketRegistry, SessionPhase, UnknownMarket
 from .models import Instrument, Signal, SignalSide, TradingStatus
@@ -27,6 +29,23 @@ from .regime import RegimeLabel
 from .strategies.base import Strategy, StrategyMetadata, strategy_parameters_hash
 
 logger = logging.getLogger(__name__)
+
+
+def breakout_watch_result(run_payload: Mapping[str, Any], candidate: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Return the last non-actionable observation for an eligible public shortlist watch."""
+    scope = (run_payload.get("request") or {}).get("session_shortlist") or {}
+    last = candidate.get("signal_generation") or {}
+    signal = last.get("signal") or {}
+    supported_scope = ((scope.get("market") == "IN" and scope.get("source") == "openai_web_search")
+                       or (scope.get("market") in {"IN", "US"}
+                           and scope.get("source") == "codex_subscription"))
+    if (supported_scope
+            and candidate.get("stage") == "SIGNAL_GENERATED" and candidate.get("ai_shortlist")
+            and last.get("status") == "SIGNAL_GENERATED" and not last.get("research_only")
+            and signal.get("intent") == "NO_TRADE"
+            and {"NO_CONFIRMED_BREAKOUT", "NO_APPLICABLE_SETUP"}.intersection(signal.get("reasons") or ())):
+        return last
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +104,7 @@ class SignalGenerationService:
         *,
         settings: SignalGenerationSettings = SignalGenerationSettings(),
         clock: Callable[[], datetime] | None = None,
+        india_setup_economics: Callable[[Instrument, Signal], dict[str, float] | None] | None = None,
     ) -> None:
         if not strategies or len(strategies) > 20:
             raise ValueError("strategies must contain between 1 and 20 entries")
@@ -104,6 +124,7 @@ class SignalGenerationService:
         self.settings = settings
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.strategy_refresh: Callable[[], None] | None = None
+        self.india_setup_economics = india_setup_economics
 
     def generate(
         self,
@@ -185,7 +206,8 @@ class SignalGenerationService:
                 evaluation_as_of=evaluation_as_of,
                 started=started,
             )
-        if candidate["stage"] == "SIGNAL_GENERATED" and not research_only:
+        waiting = None if research_only else breakout_watch_result(run_payload, candidate_payload)
+        if candidate["stage"] == "SIGNAL_GENERATED" and not research_only and waiting is None:
             generation_options = {"execution_only": True} if instrument_id.startswith("XNSE:") else {}
             existing = self.signal_repository.latest_for_candidate(
                 run_id, instrument_id, **generation_options)
@@ -199,9 +221,9 @@ class SignalGenerationService:
                 evaluation_as_of=evaluation_as_of,
                 started=started,
             )
-        if run["stage"] != "STRATEGY_SELECTED" \
-                or candidate["stage"] not in (
-                    {"STRATEGY_SELECTED", "SIGNAL_GENERATED"} if research_only else {"STRATEGY_SELECTED"}):
+        if run["stage"] != "STRATEGY_SELECTED" or (
+                candidate["stage"] != "STRATEGY_SELECTED"
+                and not (candidate["stage"] == "SIGNAL_GENERATED" and (research_only or waiting is not None))):
             return self._reject(
                 "INVALID_OPPORTUNITY_STATE",
                 run_id=run_id,
@@ -360,6 +382,17 @@ class SignalGenerationService:
         strategy_name = selected_strategy if isinstance(selected_strategy, str) else ""
         strategy = self.strategies.get(strategy_name)
         instrument = self.instruments.get(instrument_id)
+        subscription_selection = session_scope.get("source") == "codex_subscription"
+        proposed_metadata = getattr(strategy, "metadata", None)
+        orb = self.strategies.get("orb_vwap")
+        orb_metadata = getattr(orb, "metadata", None)
+        if (subscription_selection and session_watchlist_member and not research_only
+                and instrument is not None and isinstance(proposed_metadata, StrategyMetadata)
+                and instrument.asset_class not in proposed_metadata.supported_asset_classes
+                and "orb_vwap" in allowed_strategies and isinstance(orb_metadata, StrategyMetadata)
+                and instrument.asset_class in orb_metadata.supported_asset_classes):
+            strategy_name = "orb_vwap"
+            strategy = orb
         if strategy is None:
             return self._reject(
                 "STRATEGY_NOT_REGISTERED",
@@ -515,8 +548,9 @@ class SignalGenerationService:
             )
         market_date = evaluation_as_of.astimezone(
             ZoneInfo(market.timezone)).date()
-        if research_only and (session_scope.get("market") != instrument.market
-                              or session_scope.get("session") != market_date.isoformat()):
+        if (research_only or waiting is not None) and (
+                session_scope.get("market") != instrument.market
+                or session_scope.get("session") != market_date.isoformat()):
             return self._reject(
                 "SESSION_SHORTLIST_EXPIRED", run_id=run_id, candidate_id=instrument_id,
                 evaluation_as_of=evaluation_as_of, started=started)
@@ -586,6 +620,10 @@ class SignalGenerationService:
                 evaluation_as_of=evaluation_as_of,
                 started=started,
             )
+        if waiting is not None and not session.is_before_entry_cutoff(evaluation_as_of):
+            return self._reject(
+                "ENTRY_CUTOFF_REACHED", run_id=run_id, candidate_id=instrument_id,
+                evaluation_as_of=evaluation_as_of, started=started)
         if session.market_open != market.calendar.open_time \
                 or session.market_close != market.calendar.close_time:
             return self._reject(
@@ -646,6 +684,11 @@ class SignalGenerationService:
                 evaluation_as_of=evaluation_as_of,
                 started=started,
             )
+        previous_bar = None
+        if waiting is not None:
+            previous_bar = self._parse_time(waiting["provenance"]["data_timestamp"], "watch bar timestamp")
+            if evaluation_as_of < previous_bar + 2 * step:
+                return self._duplicate({"payload": waiting})
         window = max(
             timedelta(days=1),
             step * (volume_window + 2),
@@ -763,6 +806,15 @@ class SignalGenerationService:
                 strategy_version=metadata.version, evaluation_as_of=evaluation_as_of,
                 started=started, detail=",".join(completed_report.issues))
         data_timestamp = bars.index.max().to_pydatetime()
+        if previous_bar is not None and data_timestamp <= previous_bar:
+            return self._duplicate({"payload": waiting})
+        if waiting is not None:
+            last_attempt = self.signal_repository.latest_for_candidate(run_id, instrument_id)
+            last_payload = (last_attempt or {}).get("payload") or {}
+            last_bar = (last_payload.get("provenance") or {}).get("data_timestamp")
+            if (last_payload.get("reason") in {"STRATEGY_EVALUATION_FAILED", "INVALID_STRATEGY_OUTPUT"}
+                    and last_bar and self._parse_time(last_bar, "last attempted bar") == data_timestamp):
+                return self._duplicate({"payload": last_payload})
         if data_timestamp > evaluation_as_of:
             return self._reject(
                 "FUTURE_DATA_REJECTED",
@@ -776,6 +828,82 @@ class SignalGenerationService:
                 evaluation_as_of=evaluation_as_of,
                 started=started,
             )
+
+        setup_evaluations = []
+        strategy_signal = None
+        india_selection = (instrument.market == "IN" and session_scope.get("source")
+                           in {"openai_web_search", "codex_subscription"})
+        us_selection = (instrument.market == "US" and self.india_setup_economics is not None
+                        and all(name in self.strategies for name in US_INTRADAY_SETUPS))
+        if (session_watchlist_member and not research_only and (india_selection or us_selection)
+                and (strategy_name == "orb_vwap" or subscription_selection)):
+            registered = {item["name"]: item for item in context["registered_strategies"]}
+            setup_names = US_INTRADAY_SETUPS if us_selection else INDIA_INTRADAY_SETUPS
+            if subscription_selection:
+                setup_names = ("orb_vwap", *setup_names)
+            alternatives = [name for name in dict.fromkeys(setup_names)
+                            if name != strategy_name
+                            and name in self.strategies and name in registered
+                            and name in request.get("strategy_allowlist", ())]
+            if alternatives:
+                direction = (candidate_payload.get("ai_shortlist") or {}).get("directional_bias")
+                wanted = {"BULLISH": SignalSide.BUY, "BEARISH": SignalSide.SELL}.get(direction)
+                eligible_setups = []
+                for name in (strategy_name, *alternatives):
+                    setup = self.strategies[name]
+                    if (name not in registered
+                            or registered[name]["implementation"] != type(setup).__name__
+                            or registered[name]["version"] != setup.metadata.version
+                            or registered[name].get("parameters_hash") != strategy_parameters_hash(setup)):
+                        setup_evaluations.append({"strategy": name, "status": "REJECTED",
+                                                  "reasons": ["STRATEGY_REGISTRATION_MISMATCH"]})
+                        continue
+                    if (instrument.asset_class not in setup.metadata.supported_asset_classes
+                            or getattr(setup, "instrument_id", instrument_id) != instrument_id
+                            or getattr(setup, "available_from", evaluation_as_of) > evaluation_as_of
+                            or ("*" not in setup.metadata.supported_markets
+                                and instrument.market not in setup.metadata.supported_markets)):
+                        setup_evaluations.append({"strategy": name, "status": "REJECTED",
+                                                  "reasons": ["STRATEGY_INCOMPATIBLE_WITH_INSTRUMENT"]})
+                        continue
+                    try:
+                        failed_predicates = []
+                        diagnostic_arg = ({"diagnostics": failed_predicates}
+                                          if isinstance(setup, (OrbVwapStrategy, IndiaIntradayStrategy)) else {})
+                        signal = setup.evaluate(instrument, bars.copy(deep=True), session,
+                                                as_of=evaluation_as_of, **diagnostic_arg)
+                    except (DataQualityError, ValueError, TypeError) as exc:
+                        setup_evaluations.append({"strategy": name, "status": "REJECTED",
+                                                  "reasons": [type(exc).__name__]})
+                        continue
+                    accepted = signal.intent.is_entry and (signal.side is wanted or (us_selection and wanted is None))
+                    evaluation = {"strategy": name, "status": "ELIGIBLE" if accepted else "REJECTED",
+                                  "reasons": list(signal.reasons) if not signal.intent.is_entry
+                                  or accepted else ["AI_DIRECTION_MISMATCH"]}
+                    if failed_predicates:
+                        evaluation["failed_predicates"] = failed_predicates
+                    setup_evaluations.append(evaluation)
+                    if accepted and self.india_setup_economics is not None:
+                        economics = self.india_setup_economics(instrument, signal)
+                        if economics is None:
+                            evaluation.update(status="REJECTED", reasons=["SETUP_ECONOMICS_UNAVAILABLE"])
+                            continue
+                        if us_selection and economics["net_pnl"] <= 0:
+                            evaluation.update(status="REJECTED", reasons=["EXPECTED_NET_PROFIT_NON_POSITIVE"])
+                            continue
+                        evaluation["after_cost_economics"] = economics
+                        eligible_setups.append((signal, economics))
+                if eligible_setups:
+                    strategy_signal, _ = min(eligible_setups, key=lambda candidate: (
+                        -candidate[1]["net_reward_risk"], -candidate[1]["net_pnl"], candidate[0].strategy))
+                if strategy_signal is None:
+                    strategy_signal = Signal(
+                        instrument_id=instrument_id, symbol=instrument.symbol, timestamp=data_timestamp,
+                        strategy=strategy_name, side=SignalSide.HOLD, reasons=("NO_APPLICABLE_SETUP",))
+                else:
+                    strategy_name = strategy_signal.strategy
+                    strategy = self.strategies[strategy_name]
+                    metadata = strategy.metadata
 
         config = getattr(strategy, "config", None)
         try:
@@ -821,14 +949,17 @@ class SignalGenerationService:
         input_fingerprint = hashlib.sha256(json.dumps(
             input_material, sort_keys=True, separators=(",", ":"),
             default=self._json_default).encode("utf-8")).hexdigest()
-        idempotency_key = hashlib.sha256(json.dumps(
-            {
-                "opportunity_id": opportunity_id,
-                "strategy_version": metadata.version,
+        key_inputs = {"opportunity_id": opportunity_id, "strategy_version": metadata.version}
+        if waiting is not None:
+            key_inputs["watch_bar"] = data_timestamp.isoformat()
+        else:
+            key_inputs.update({
                 "evaluation_as_of": evaluation_as_of.isoformat(),
                 "input_fingerprint": input_fingerprint,
                 **({"research_only": True} if research_only else {}),
-            },
+            })
+        idempotency_key = hashlib.sha256(json.dumps(
+            key_inputs,
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")).hexdigest()
@@ -837,9 +968,9 @@ class SignalGenerationService:
             return self._duplicate(existing_result)
 
         try:
-            strategy_signal = strategy.evaluate(
-                instrument, bars.copy(deep=True), session,
-                as_of=evaluation_as_of)
+            if strategy_signal is None:
+                strategy_signal = strategy.evaluate(
+                    instrument, bars.copy(deep=True), session, as_of=evaluation_as_of)
         except Exception as exc:
             logger.error(
                 "deterministic strategy evaluation failed",
@@ -938,6 +1069,7 @@ class SignalGenerationService:
                     getattr(self.market_data, "research_only", False)),
                 "data_quality": "VALID",
                 "input_fingerprint": input_fingerprint,
+                **({"india_setup_evaluations": setup_evaluations} if setup_evaluations else {}),
                 "strategy_inputs": {
                     "reasons": strategy_signal.reasons,
                     "invalidation_conditions": strategy_signal.invalidation_conditions,
@@ -987,6 +1119,7 @@ class SignalGenerationService:
             signal=strategy_signal,
             generated_at=result["generated_at"],
             payload=result,
+            **({"previous_watch_generation_id": waiting["generation_id"]} if waiting is not None else {}),
         )
         return persisted["payload"]
 

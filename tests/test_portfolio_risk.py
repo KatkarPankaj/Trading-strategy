@@ -110,6 +110,23 @@ class PortfolioRiskTests(unittest.TestCase):
         self.assert_rejected(self.evaluate(portfolio=self.state(daily_pnl=-25_000.0)),
                              "MAX_DAILY_LOSS_BREACHED")
 
+    def test_paper_daily_override_expires_and_keeps_absolute_loss_limit(self):
+        self.engine = RiskEngine(
+            self.limits, portfolio_limits(max_daily_loss_pct=0.005),
+            paper_daily_loss_override=lambda at: 2_000 if at.date() == NOW.date() else None,
+        )
+        state = self.state(equity=99_212, peak_equity=100_000, daily_pnl=-788,
+                           gross_notional_exposure=0, sector_exposure={}, correlated_exposure=0)
+        self.assertEqual(self.evaluate(portfolio=state).status, RiskDecisionStatus.APPROVED)
+        self.assert_rejected(
+            self.evaluate(portfolio=replace(state, equity=98_000, daily_pnl=-2_000)),
+            "MAX_DAILY_LOSS_BREACHED")
+        tomorrow = timedelta(days=1)
+        self.assert_rejected(
+            self.evaluate(self.order(created_at=NOW + tomorrow), portfolio=state,
+                          assessed_at=NOW + tomorrow, market_data_timestamp=DATA_AT + tomorrow),
+            "MAX_DAILY_LOSS_BREACHED")
+
     def test_drawdown(self):
         self.assert_rejected(self.evaluate(portfolio=self.state(peak_equity=1_200_000.0)),
                              "MAX_DRAWDOWN_BREACHED")

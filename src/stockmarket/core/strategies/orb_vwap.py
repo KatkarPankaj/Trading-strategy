@@ -77,6 +77,7 @@ class OrbVwapStrategy:
         session: MarketSession,
         *,
         as_of: datetime,
+        diagnostics: list[str] | None = None,
     ) -> Signal:
         if not isinstance(as_of, datetime) or as_of.tzinfo is None or as_of.utcoffset() is None:
             raise ValueError("as_of must be timezone-aware")
@@ -155,6 +156,13 @@ class OrbVwapStrategy:
             return self._entry_signal(
                 instrument, latest_at, SignalSide.SELL, close,
                 ("ORB_BREAKOUT_BELOW", "CLOSE_BELOW_VWAP", "VOLUME_SPIKE"))
+        if diagnostics is not None:
+            for side, tests in (("long", {"opening_range_break": close > opening_high, "vwap_side": close > vwap}),
+                                ("short", {"opening_range_break": close < opening_low, "vwap_side": close < vwap})):
+                if side == "long" or self.config.allow_short:
+                    diagnostics.extend(f"{side}:{name}" for name, passed in tests.items() if not passed)
+            if not volume_spike:
+                diagnostics.append("volume_spike")
         return self._hold(instrument, latest_at, "NO_CONFIRMED_BREAKOUT")
 
     def _entry_signal(

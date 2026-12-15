@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import logging
 import math
 import time
 from collections import deque
@@ -10,10 +11,12 @@ from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from threading import RLock
+from threading import RLock, current_thread
 from typing import Any, Iterator, Sequence
 from urllib.parse import urlparse
 from ..paper_worker import PaperWorkerLease
+
+_LOG = logging.getLogger(__name__)
 
 
 class DatabaseError(Exception):
@@ -56,6 +59,26 @@ class Database(ABC):
 class SQLiteDatabase(Database):
     dialect = "sqlite"
 
+    def healthy(self) -> bool:
+        if self._closed:
+            return False
+        if self._path == ":memory:":
+            return super().healthy()
+        # The live writer and dashboard checks need independent WAL connections.
+        # Retry only transient SQLite contention from the read-only probe.
+        for attempt in range(2):
+            try:
+                with self.read_snapshot():
+                    return self.query("SELECT count(*) AS ok FROM sqlite_master")[0]["ok"] >= 0
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+                if code not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} or attempt:
+                    return False
+                time.sleep(0.025)
+            except (DatabaseError, sqlite3.DatabaseError, OSError):
+                return False
+        return False
+
     @property
     def path(self) -> str:
         return self._path
@@ -82,6 +105,7 @@ class SQLiteDatabase(Database):
             if isinstance(value, bool) or not math.isfinite(value) or not 0 < value <= 300:
                 raise ValueError("database timeouts must be finite and in (0, 300]")
         self._path = path
+        self._closed = False
         self._paper_worker_lease: PaperWorkerLease | None = None
         self._conn = sqlite3.connect(
             path, isolation_level=None, check_same_thread=False, timeout=busy_timeout)
@@ -90,6 +114,7 @@ class SQLiteDatabase(Database):
         if path != ":memory:":
             self._conn.execute("PRAGMA journal_mode = WAL")
         self._lock = RLock()
+        self._lock_owner: tuple[str, str, float] | None = None
         self._depth = 0
         self._snapshot_connection: ContextVar[sqlite3.Connection | None] = ContextVar("sqlite_snapshot", default=None)
         self.lock_timeout = lock_timeout
@@ -101,8 +126,16 @@ class SQLiteDatabase(Database):
         started = time.perf_counter()
         acquired = self._lock.acquire(timeout=self.lock_timeout)
         entered = time.perf_counter()
+        outer = acquired and self._lock_owner is None
+        if outer:
+            self._lock_owner = (operation, current_thread().name, entered)
         try:
             if not acquired:
+                owner = self._lock_owner
+                if owner is not None:
+                    _LOG.warning("SQLite worker lock timeout: waiting=%s owner_operation=%s "
+                                 "owner_thread=%s held_seconds=%.3f",
+                                 operation, owner[0], owner[1], entered - owner[2])
                 raise DatabaseError("DATABASE_LOCK_TIMEOUT")
             yield
         finally:
@@ -110,6 +143,8 @@ class SQLiteDatabase(Database):
                                  "wait_seconds": entered - started,
                                  "duration_seconds": time.perf_counter() - entered})
             if acquired:
+                if outer:
+                    self._lock_owner = None
                 self._lock.release()
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> None:
@@ -220,6 +255,7 @@ class SQLiteDatabase(Database):
     def close(self) -> None:
         with self._access("close"):
             self._conn.close()
+            self._closed = True
             if self._paper_worker_lease is not None:
                 self._paper_worker_lease.close()
 

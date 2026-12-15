@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from decimal import Decimal, ROUND_DOWN
 from math import floor, isfinite
 from typing import Mapping
 
@@ -34,6 +35,39 @@ class BrokerConstraints:
 
 
 @dataclass(frozen=True, slots=True)
+class PaperCapitalAllocation:
+    allocated_capital: float
+    cash_reserve: float
+    max_positions: int
+
+    def __post_init__(self) -> None:
+        _positive(self.allocated_capital, "allocated capital")
+        if not _finite(self.cash_reserve) or not 0 <= self.cash_reserve < self.allocated_capital:
+            raise ValueError("cash reserve must be nonnegative and below allocated capital")
+        if isinstance(self.max_positions, bool) or not isinstance(self.max_positions, int) or self.max_positions < 1:
+            raise ValueError("maximum concurrent positions must be a positive integer")
+        _positive(self.per_trade, "allocated investment per trade")
+
+    @property
+    def budget(self) -> float:
+        return float(Decimal(str(self.allocated_capital)) - Decimal(str(self.cash_reserve)))
+
+    @property
+    def per_trade(self) -> float:
+        return float((Decimal(str(self.budget)) / self.max_positions).quantize(
+            Decimal("0.01"), rounding=ROUND_DOWN))
+
+    def as_mapping(self) -> dict[str, float | int]:
+        return {
+            "allocated_investment_capital_inr": self.allocated_capital,
+            "cash_reserve_inr": self.cash_reserve,
+            "trading_budget_inr": self.budget,
+            "maximum_concurrent_positions": self.max_positions,
+            "maximum_investment_per_trade_inr": self.per_trade,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class SizingLimits:
     """Fractions are of equity; cash_requirement_rate is the cash share needed per unit notional."""
 
@@ -45,6 +79,8 @@ class SizingLimits:
     max_sector_exposure_pct: float | None = None
     max_participation_rate: float | None = None  # share of average daily volume
     broker: BrokerConstraints = field(default_factory=BrokerConstraints)
+    max_total_notional: float | None = None
+    allocation: PaperCapitalAllocation | None = None
 
     def __post_init__(self) -> None:
         _positive(self.risk_per_trade_pct, "risk_per_trade_pct")
@@ -52,6 +88,7 @@ class SizingLimits:
             raise ValueError("risk_per_trade_pct must not exceed 1")
         _positive(self.max_order_notional, "max_order_notional")
         _positive(self.cash_requirement_rate, "cash_requirement_rate")
+        _optional_positive(self.max_total_notional, "max_total_notional")
         for name in ("max_position_notional_pct", "max_total_notional_pct",
                      "max_sector_exposure_pct", "max_participation_rate"):
             _optional_positive(getattr(self, name), name)
@@ -121,6 +158,8 @@ def size_position(
     if limits.max_total_notional_pct is not None:
         caps["portfolio_exposure"] = (
             limits.max_total_notional_pct * equity - gross_exposure) / entry_price
+    if limits.max_total_notional is not None:
+        caps["absolute_portfolio_exposure"] = (limits.max_total_notional - gross_exposure) / entry_price
     if limits.max_sector_exposure_pct is not None:
         caps["sector_exposure"] = (
             limits.max_sector_exposure_pct * equity - sector_exposure) / entry_price

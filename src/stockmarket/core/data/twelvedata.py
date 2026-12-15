@@ -7,10 +7,12 @@ validated, and real-time/exchange coverage depends on the account's Twelve Data 
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any, Callable, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -268,8 +270,17 @@ class TwelveDataProvider(MarketDataProvider):
                 stamp = pd.Timestamp(row["datetime"])
                 stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
                 # Missing volume stays NaN so data validation can reject it.
-                rows.append({name: float(row[name]) if row.get(name) not in (None, "")
-                             else float("nan") for name in OHLCV})
+                prices = {name: float(row[name]) if row.get(name) not in (None, "")
+                          else float("nan") for name in OHLCV}
+                for name in ("open", "high", "low", "close"):
+                    value = prices[name]
+                    if math.isfinite(value):
+                        ticks = round(value / instrument.tick_size)
+                        grid = float(ticks * Decimal(str(instrument.tick_size)))
+                        # Correct vendor decimal tails, leaving genuinely off-grid observations intact.
+                        if abs(value - grid) <= instrument.tick_size / 100:
+                            prices[name] = grid
+                rows.append(prices)
             except (TypeError, ValueError):
                 raise DataUnavailable("Twelve Data returned a non-numeric bar") from None
             index.append(stamp)

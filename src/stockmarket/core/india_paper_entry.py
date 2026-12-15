@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 
 from .data.provider import DataProviderError, interval_delta
 from .data.quality import completed_intraday_bars
-from .india_charges import estimate_cnc_leg
+from .india_charges import estimate_cnc_leg, paper_entry_economics
 from .models import TradeIntent
 from .trade_proposals import TradeProposalService
 
@@ -13,12 +13,16 @@ from .trade_proposals import TradeProposalService
 class IndiaPaperEntryCheck:
     def __init__(self, *, store, signals, provider, instruments, markets, clock,
                  validity, flatten_minutes, slippage_bps, risk_cutoff=None,
-                 market="IN", fee_estimator=None):
+                 market="IN", fee_estimator=None, minimum_net_reward_risk=0.0,
+                 stop_stress_bps=0.0, remaining_daily_loss=None):
         self.store, self.signals, self.provider = store, signals, provider
         self.instruments, self.markets, self.clock = instruments, markets, clock
         self.validity, self.flatten_minutes = validity, flatten_minutes
         self.slippage = slippage_bps / 10_000
         self.risk_cutoff = risk_cutoff
+        self.minimum_net_reward_risk = minimum_net_reward_risk
+        self.stop_stress_bps = stop_stress_bps
+        self.remaining_daily_loss = remaining_daily_loss
         self.market = market
         self.fee_estimator = fee_estimator or (lambda qty, price, sell: estimate_cnc_leg(
             qty, price, sell=sell, delivery=False, conservative=False))
@@ -28,7 +32,8 @@ class IndiaPaperEntryCheck:
         return (instrument is not None and instrument.market == self.market
                 and (self.market != "IN" or instrument.exchange == "XNSE")
                 and (order.trade_intent is TradeIntent.BUY or
-                     (self.market == "US" and order.trade_intent is TradeIntent.SHORT_SELL)))
+                     (order.trade_intent is TradeIntent.SHORT_SELL
+                      and (self.market == "US" or instrument.shortable is True))))
 
     def deadline_reason(self, order):
         now = self.clock()
@@ -91,12 +96,16 @@ class IndiaPaperEntryCheck:
         if (fresh.intent is not order.trade_intent or fresh.entry_price is None
                 or (trigger_quote < fresh.entry_price if buy else trigger_quote > fresh.entry_price)):
             return "PENDING_ENTRY_STRATEGY_INVALIDATED"
-        qty = order.remaining_quantity
-        exit_price = signal.take_profit * (1 - self.slippage if buy else 1 + self.slippage)
-        fees = self.fee_estimator(qty, fill, not buy) + self.fee_estimator(qty, exit_price, buy)
-        gross = (exit_price - fill if buy else fill - exit_price) * qty
-        if gross <= fees:
+        estimate = paper_entry_economics(
+            order.remaining_quantity, fill, signal.take_profit, signal.stop_loss, buy=buy,
+            slippage=self.slippage, fee_estimator=self.fee_estimator, stop_stress_bps=self.stop_stress_bps)
+        if estimate["net_pnl"] <= 0:
             return "PENDING_ENTRY_NOT_PROFITABLE"
+        if estimate["net_reward_risk"] < self.minimum_net_reward_risk:
+            return "PENDING_ENTRY_NET_REWARD_RISK_TOO_LOW"
+        if (self.remaining_daily_loss is not None
+                and estimate["stressed_net_stop_loss"] > self.remaining_daily_loss(now)):
+            return "PENDING_ENTRY_DAILY_LOSS_BUDGET_EXCEEDED"
         return None
 
     def record(self, order, reason, anticipated_fill=None):

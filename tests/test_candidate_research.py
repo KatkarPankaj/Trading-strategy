@@ -737,3 +737,20 @@ class CandidateResearchTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+def test_us_synthetic_shortlist_momentum_uses_completed_session_bars():
+    from datetime import datetime, timedelta, timezone
+    from stockmarket.core.ai.candidate_assessment import synthetic_us_intraday_momentum
+    from stockmarket.core.data import MockProvider
+    from stockmarket.core.data.quality import completed_intraday_bars
+    from stockmarket.core.markets import default_markets
+    from stockmarket.core.models import AssetClass
+
+    registry = default_markets()
+    instrument = registry.get("US").instrument("AAPL", mic="XNAS", asset_class=AssetClass.EQUITY, tick_size=.01)
+    at = datetime(2026, 12, 10, 16, 0, tzinfo=timezone.utc)
+    feed = MockProvider({instrument.instrument_id: instrument}, synthetic_us=True, clock=lambda: at)
+    bars = completed_intraday_bars(feed.get_ohlcv(instrument, "5m", at - timedelta(minutes=35), at),
+                                  "5m", at)
+    expected = round((bars.close.iloc[-1] / bars.close.iloc[-4] - 1) * 10_000, 1)
+    assert synthetic_us_intraday_momentum(feed, registry, instrument, at) == expected
+    assert synthetic_us_intraday_momentum(feed, registry, instrument, at.replace(hour=14, minute=31)) is None

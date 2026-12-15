@@ -18,7 +18,9 @@ class IndiaPaperReadiness:
     def __init__(self, *, execution_market: str, instruments: Mapping[str, Instrument],
                  markets: MarketRegistry, portfolio: PortfolioManager, provider: object, recovery: RecoveryManager,
                  starting_cash_explicit: bool, clock: Callable[[], datetime],
-                 synthetic_paper_ids: frozenset[str] = frozenset(), synthetic_paper_feed: bool = False) -> None:
+                 synthetic_paper_ids: frozenset[str] = frozenset(), synthetic_paper_feed: bool = False,
+                 upstox_paper_ids: frozenset[str] = frozenset(),
+                 upstox_quote_ready: Callable[[str], bool] | None = None) -> None:
         self.execution_market = execution_market
         self.instruments = instruments
         self.markets = markets
@@ -29,6 +31,8 @@ class IndiaPaperReadiness:
         self.clock = clock
         self.synthetic_paper_ids = synthetic_paper_ids
         self.synthetic_paper_feed = synthetic_paper_feed
+        self.upstox_paper_ids = upstox_paper_ids
+        self.upstox_quote_ready = upstox_quote_ready
 
     def instrument_status(self, identity: str) -> dict[str, Any]:
         instrument = self.instruments[identity]
@@ -55,8 +59,9 @@ class IndiaPaperReadiness:
             "observation_enabled": True,
             "calendar_verified": bool(covered),
             "instrument_metadata_valid": bool(metadata),
-            "instrument_mapping_verified": False,
-            "provider_validated": False,
+            "instrument_mapping_verified": identity in self.upstox_paper_ids,
+            "provider_validated": bool(self.upstox_quote_ready and identity in self.upstox_paper_ids
+                                       and self.upstox_quote_ready(identity)),
             "funding_currency_validated": funding,
             "paper_recovery_complete": recovery,
             "worker_market_matches": self.execution_market == "IN",
@@ -85,7 +90,8 @@ class IndiaPaperReadiness:
             "checks": checks, "execution_eligible": not reasons,
             "status": "BLOCKED" if reasons else "PER_ORDER_VALIDATION_REQUIRED",
             "blockers": reasons, "provider": expected_provider_name(self.provider, instrument),
-            "validation_scope": "SYNTHETIC_PAPER_ONLY" if self.synthetic_paper_feed else "STANDARD",
+            "validation_scope": ("SYNTHETIC_PAPER_ONLY" if self.synthetic_paper_feed else
+                                 "UPSTOX_ACTUAL_MARKET_PAPER_ONLY" if self.upstox_paper_ids else "STANDARD"),
             "quote_status": "PER_ORDER_VALIDATION_REQUIRED", "risk_approval": False,
             "cross_currency_funding": "UNSUPPORTED", "execution": "NOT_SUBMITTED",
         }

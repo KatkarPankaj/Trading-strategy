@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sqlite3
+from time import sleep
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -47,6 +48,7 @@ def _local_daily_credits(ledger: Path, day: str) -> int:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--market", choices=("US", "IN"), default="US")
+    parser.add_argument("--quote-report", type=Path, help="Record a read-only SPY freshness check")
     parser.add_argument(
         "--emit-env", action="store_true",
         help="print validated TWELVEDATA_* key/value lines for the parent launcher",
@@ -68,6 +70,34 @@ def main() -> None:
         _fail("Twelve Data key file is empty; paper API was not started.")
 
     usage = _get_usage(api_key)
+    if args.quote_report:
+        quotes = []
+        if int(usage.get("plan_limit") or 0) > int(usage.get("current_usage") or 0):
+            request = Request("https://api.twelvedata.com/quote?symbol=SPY",
+                              headers={"Authorization": "apikey " + api_key})
+            for attempt in range(2):
+                if attempt:
+                    sleep(65)
+                try:
+                    with urlopen(request, timeout=15) as response:
+                        quote = json.load(response)
+                    row = {key: quote.get(key) for key in ("timestamp", "datetime", "is_market_open", "code")}
+                    if str(row["timestamp"]).isdigit():
+                        row["age_seconds"] = round(datetime.now(timezone.utc).timestamp() - int(row["timestamp"]), 2)
+                    quotes.append(row)
+                except (OSError, ValueError):
+                    quotes.append({"status": "UNAVAILABLE"})
+                    break
+        data = {
+            "checked_at": datetime.now(timezone.utc).isoformat(), "symbol": "SPY",
+            "usage": {key: usage.get(key) for key in ("plan_limit", "plan_daily_limit", "current_usage", "daily_usage")},
+            "quotes": quotes,
+            "advancing": len(quotes) == 2 and all(str(row.get("timestamp")).isdigit() for row in quotes)
+            and int(quotes[1]["timestamp"]) > int(quotes[0]["timestamp"]),
+            "worker_feed_changed": False,
+        }
+        args.quote_report.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        return
     try:
         minute_limit = int(usage["plan_limit"])
         daily_limit = int(usage["plan_daily_limit"])

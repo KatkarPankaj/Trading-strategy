@@ -17,6 +17,7 @@ from .executors import TradingMode
 from .autonomous_research import IdempotencyConflict
 from .paper_lifecycle import PaperLifecycleError
 from .persistence.repositories import to_json
+from .signal_generation import breakout_watch_result
 
 
 class AutonomousPaperCycleError(RuntimeError):
@@ -211,6 +212,7 @@ class AutonomousPaperTradingService:
         as_of: datetime | None = None,
         top_n: int | None = None,
         research_run_id: str | None = None,
+        entry_deadline: datetime | None = None,
     ) -> dict[str, Any]:
         if not isinstance(universe_id, str) or not universe_id.strip():
             raise ValueError("universe_id must be non-empty")
@@ -236,10 +238,15 @@ class AutonomousPaperTradingService:
         if timestamp > now:
             raise ValueError("as_of cannot be in the future")
         timestamp = timestamp.astimezone(timezone.utc)
+        deadline = (self._aware(entry_deadline, "entry_deadline").astimezone(timezone.utc).isoformat()
+                    if entry_deadline is not None else None)
 
         if prior is not None:
             if prior["payload"]["request"].get("research_run_id") != research_run_id:
                 raise AutonomousPaperCycleError("idempotency key was used for a different research run")
+            recorded_deadline = prior["payload"]["request"].get("entry_deadline")
+            if recorded_deadline is not None and recorded_deadline != deadline:
+                raise AutonomousPaperCycleError("idempotency key was used for a different entry deadline")
             request_hash = self._request_hash(
                 universe_id, timestamp, count, operator)
             if prior["request_hash"] != request_hash:
@@ -270,6 +277,8 @@ class AutonomousPaperTradingService:
                     or request_scope.get("selection_scope") != "EXPERIMENTAL_RESEARCH"):
                 raise ValueError("research batch does not match the paper cycle")
             request["research_run_id"] = research_run_id
+        if deadline is not None:
+            request["entry_deadline"] = deadline
         payload = {
             "request": request,
             "position_management": None,
@@ -482,6 +491,8 @@ class AutonomousPaperTradingService:
                 return self._finish(
                     run_id, payload, "FAILED", "RECOVERY_OBSOLETE", owner_token)
             evaluation_as_of = self._now()
+            entry_deadline = (datetime.fromisoformat(request["entry_deadline"])
+                              if request.get("entry_deadline") else None)
             research_run_id = str(research_result["run_id"])
             payload["research_run_id"] = research_run_id
             self.repository.update_run(
@@ -491,6 +502,7 @@ class AutonomousPaperTradingService:
             selected = [
                 candidate for candidate in research_result.get("candidates", [])
                 if candidate.get("stage") == "STRATEGY_SELECTED"
+                or breakout_watch_result(research_result.get("payload") or {}, candidate) is not None
             ]
             selected.sort(key=lambda item: (item.get("ai_shortlist") or {}).get("rank", 1000000))
             if request["top_n"] is not None:
@@ -545,6 +557,7 @@ class AutonomousPaperTradingService:
                         lease_lost=lease_lost,
                         lease_error=lease_error,
                         research_candidate=candidate,
+                        entry_deadline=entry_deadline,
                     )
                     self._save_candidate(
                         run_id, candidate_id, status=outcome["status"],
@@ -607,7 +620,20 @@ class AutonomousPaperTradingService:
         lease_lost: threading.Event,
         lease_error: list[str],
         research_candidate: Mapping[str, Any],
+        entry_deadline: datetime | None,
     ) -> dict[str, Any]:
+        shortlist = research_candidate.get("ai_shortlist") or {}
+        expiry = shortlist.get("expires_at")
+        if expiry:
+            shortlist_deadline = datetime.fromisoformat(expiry)
+            if self._now() >= shortlist_deadline:
+                return {"instrument_id": candidate_id, "status": "ENTRY_BLOCKED",
+                        "error": "AI_SHORTLIST_EXPIRED", "execution": "NOT_SUBMITTED"}
+            entry_deadline = (min(entry_deadline, shortlist_deadline)
+                              if entry_deadline is not None else shortlist_deadline)
+        if entry_deadline is not None and self._now() >= entry_deadline:
+            return {"instrument_id": candidate_id, "status": "ENTRY_BLOCKED",
+                    "error": "RESEARCH_ROUND_EXPIRED", "execution": "NOT_SUBMITTED"}
         assessment = (research_candidate.get("opportunity") or {}).get("assessment") or {}
         self._save_candidate(
             run_id, candidate_id, status="IN_PROGRESS",
@@ -627,7 +653,16 @@ class AutonomousPaperTradingService:
             outcome["error"] = signal_result.get(
                 "reason", "signal generation rejected")
             return outcome
+        if (signal_result.get("duplicate")
+                and signal_result.get("signal_type") == "NO_SIGNAL"
+                and {"NO_CONFIRMED_BREAKOUT", "NO_APPLICABLE_SETUP"}.intersection(
+                    (signal_result.get("reason") or "").split("; "))):
+            outcome.update(status="NON_ACTIONABLE", execution="NOT_SUBMITTED")
+            return outcome
 
+        if entry_deadline is not None and self._now() >= entry_deadline:
+            outcome.update(status="ENTRY_BLOCKED", error="RESEARCH_ROUND_EXPIRED", execution="NOT_SUBMITTED")
+            return outcome
         if self.entry_permission is not None:
             blocked = self.entry_permission()
             if blocked:
@@ -652,6 +687,9 @@ class AutonomousPaperTradingService:
 
         proposal_id = str(proposal["proposal_id"])
         outcome["proposal_id"] = proposal_id
+        if entry_deadline is not None and self._now() >= entry_deadline:
+            outcome.update(status="ENTRY_BLOCKED", error="RESEARCH_ROUND_EXPIRED", execution="NOT_SUBMITTED")
+            return outcome
         self._save_candidate(
             run_id, candidate_id, status="IN_PROGRESS",
             payload={**outcome, "stage": "ORDER_SUBMISSION"})

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from datetime import datetime, time, timedelta, timezone
 import json
 from unittest.mock import patch
@@ -12,12 +13,14 @@ from stockmarket.core.markets import default_markets
 from stockmarket.core.models import AssetClass, Signal, SignalSide
 from stockmarket.core.persistence import SQLiteDatabase, Store, migrate
 from stockmarket.core.signal_generation import (
+    breakout_watch_result,
     SignalGenerationService,
     SignalGenerationSettings,
     parse_signal_generation_settings,
 )
 from stockmarket.core.persistence.repositories import to_json
 from stockmarket.core.strategies.orb_vwap import OrbVwapConfig, OrbVwapStrategy
+from stockmarket.core.strategies.india_intraday import IndiaIntradayStrategy, US_INTRADAY_SETUPS
 from stockmarket.core.strategies.base import strategy_parameters_hash
 
 
@@ -28,6 +31,19 @@ OPPORTUNITY_AS_OF = EVALUATION_AS_OF - timedelta(minutes=5)
 SNAPSHOT_ID = "snapshot-1"
 OPPORTUNITY_ID = "opportunity-1"
 RUN_ID = "run-1"
+
+
+def test_codex_no_setup_remains_watchable_without_replaying_actionable_signals():
+    for market in ("IN", "US"):
+        scope = {"request": {"session_shortlist": {
+            "market": market, "source": "codex_subscription"}}}
+        last = {"status": "SIGNAL_GENERATED", "signal": {
+            "intent": "NO_TRADE", "reasons": ["NO_APPLICABLE_SETUP"]}}
+        candidate = {"stage": "SIGNAL_GENERATED", "ai_shortlist": {"rank": 1},
+                     "signal_generation": last}
+        assert breakout_watch_result(scope, candidate) is last
+        last["signal"]["intent"] = "BUY"
+        assert breakout_watch_result(scope, candidate) is None
 INSTRUMENT = default_markets().get("US").instrument(
     "AAPL", mic="XNAS", asset_class=AssetClass.EQUITY, tick_size=0.01)
 
@@ -235,6 +251,37 @@ class SignalGenerationTests(unittest.TestCase):
                          "SIGNAL_GENERATED")
         self.assertEqual(first["execution"], "NOT_SUBMITTED")
         self.assertEqual(first["risk_status"], "NOT_EVALUATED")
+
+    def test_subscription_etf_still_evaluates_applicable_orb_strategy(self):
+        iid = INSTRUMENT.instrument_id
+        self.service.instruments[iid] = replace(INSTRUMENT, asset_class=AssetClass.ETF)
+        self.service.india_setup_economics = lambda *_: {"net_reward_risk": 1.0, "net_pnl": 10.0}
+        for name in US_INTRADAY_SETUPS:
+            self.service.strategies[name] = IndiaIntradayStrategy(name, self.strategy.config)
+        assessment = self.autonomous_repository.candidate["payload"]["opportunity"]["assessment"]
+        assessment["recommended_strategy"] = "us_momentum"
+        context = assessment["input_context"]
+        context["asset_class"] = "ETF"
+        context["registered_strategies"] = [
+            {"name": name, "implementation": type(strategy).__name__, "version": strategy.version,
+             "parameters_hash": strategy_parameters_hash(strategy)}
+            for name, strategy in self.service.strategies.items()
+        ]
+        run = self.autonomous_repository.get_run(RUN_ID)
+        shortlist = {"instrument_id": iid, "directional_bias": "BULLISH"}
+        self.autonomous_repository.candidate["payload"]["ai_shortlist"] = shortlist
+        run["payload"]["shortlist"] = {"candidates": [shortlist]}
+        run["payload"]["request"].update(
+            asset_classes=["ETF"], strategy_allowlist=list(self.service.strategies),
+            session_shortlist={"market": "US", "session": EVALUATION_AS_OF.date().isoformat(),
+                               "source": "codex_subscription"})
+        with patch.object(self.autonomous_repository, "get_run", return_value=run):
+            result = self.service.generate(RUN_ID, iid, evaluation_as_of=EVALUATION_AS_OF)
+        self.assertEqual(result["status"], "SIGNAL_GENERATED")
+        evaluations = {row["strategy"]: row for row in result["provenance"]["india_setup_evaluations"]}
+        self.assertEqual(evaluations["orb_vwap"]["status"], "ELIGIBLE")
+        for name in US_INTRADAY_SETUPS:
+            self.assertEqual(evaluations[name]["reasons"], ["STRATEGY_INCOMPATIBLE_WITH_INSTRUMENT"])
 
     def test_rejects_unaware_and_future_evaluation_timestamps(self):
         with self.assertRaisesRegex(ValueError, "timezone-aware"):

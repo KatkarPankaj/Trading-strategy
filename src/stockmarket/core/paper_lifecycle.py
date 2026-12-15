@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from types import MappingProxyType
 from threading import Lock
 from math import isfinite
 from time import monotonic as system_monotonic
 from typing import Any, Callable, Mapping
 from uuid import NAMESPACE_URL, uuid5
+from zoneinfo import ZoneInfo
 
 from .audit_trail import AuditContext
 from .brokers import BrokerError
@@ -25,6 +27,7 @@ from .models import (
     TradeIntent,
 )
 from .risk import OrderIntent
+from .recovery import ReconciliationReport
 from .strategies.base import strategy_parameters
 from .order_management import InvalidOrderTransition, UnknownOrder
 from .trade_proposals import TradeProposalService
@@ -99,6 +102,7 @@ class PaperProposalExecutionService:
         max_age: timedelta,
         clock: Callable[[], datetime] | None = None,
         quote_provider: str = "unknown",
+        validate_india_bracket: bool = False,
     ) -> None:
         if trading.mode is not TradingMode.PAPER:
             raise ValueError("proposal execution requires PAPER mode")
@@ -114,6 +118,7 @@ class PaperProposalExecutionService:
         self.max_age = max_age
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.quote_provider = quote_provider
+        self.validate_india_bracket = validate_india_bracket
         self.strategy_refresh: Callable[[], None] | None = None
 
     def submit(
@@ -225,6 +230,7 @@ class PaperProposalExecutionService:
             raise PaperLifecycleError("an open order already targets the instrument", code="OPEN_ORDER_EXISTS")
 
         quote = self.quotes(instrument.instrument_id)
+        quote_checked_at = self._now()
         if quote is None:
             raise PaperLifecycleError("fresh market quote is unavailable", code="EXECUTION_QUOTE_MISSING")
         price, timestamp = quote
@@ -232,14 +238,21 @@ class PaperProposalExecutionService:
             "price": price if isinstance(price, (int, float)) and not isinstance(price, bool)
             and isfinite(price) else None, "source_timestamp": timestamp.isoformat()
             if isinstance(timestamp, datetime) else None,
-            "checked_at": now.isoformat(), "source": self.quote_provider,
+            "checked_at": quote_checked_at.isoformat(), "source": self.quote_provider,
             "instrument_id": instrument.instrument_id,
         }
         try:
-            _validate_quote(instrument, price, timestamp, now, self.max_age)
+            _validate_quote(instrument, price, timestamp, quote_checked_at, self.max_age)
         except PaperLifecycleError as exc:
             exc.details["execution_quote"] = quote_trace
             raise
+        if self.validate_india_bracket and instrument.market == "IN":
+            stop, target = signal.stop_loss, signal.take_profit
+            if stop is not None and target is not None and not min(stop, target) < price < max(stop, target):
+                raise PaperLifecycleError(
+                    "Fresh execution quote moved outside the approved stop and target",
+                    code="EXECUTION_QUOTE_OUTSIDE_PROTECTION",
+                    details={"execution_quote": quote_trace, "stop_loss": stop, "take_profit": target})
         self.update_price(instrument.instrument_id, price, timestamp)
 
         claimed = (
@@ -458,6 +471,7 @@ class PaperPositionManager:
         self._flight = Lock()
         self.pending_entry_check = None
         self.cancel_pending_entry = None
+        self.reconcile_execution: Callable[[], ReconciliationReport] | None = None
 
     def _monitoring_outcome(self, result: dict[str, Any]) -> dict[str, Any]:
         failed = result.get("incomplete") or any(
@@ -476,6 +490,9 @@ class PaperPositionManager:
     ) -> tuple[tuple[Any, ...], Mapping[str, PreparedQuote | Exception]]:
         with boundary():
             self.trading.monitoring_result("PROTECTIVE_RECONCILIATION_IN_PROGRESS")
+            if self.reconcile_execution is not None and self.store.execution_reservations.has_reservations():
+                if not self.reconcile_execution().clean:
+                    raise PaperLifecycleError("paper execution reconciliation remains incomplete")
             self._plan_monitoring(budget, market)
             state = self.trading.monitoring_state()
             ids = {
@@ -580,8 +597,7 @@ class PaperPositionManager:
         monotonic: Callable[[], float] | None, lock_timeout: float | None,
     ) -> dict[str, Any]:
         budget = _MonitoringBudget(max_items, deadline, monotonic)
-        boundary = (self.trading.paper_strategy_change if lock_timeout is None
-                    else lambda: self.trading.paper_monitoring(lock_timeout))
+        boundary = partial(self.trading.paper_monitoring, lock_timeout)
         state, prepared = self._prepare_monitoring(budget, boundary)
         with boundary():
             if state != self.trading.monitoring_state():
@@ -628,9 +644,10 @@ class PaperPositionManager:
                 guarded = guard is not None and guard.applies(order) and order.broker_order_id is not None
                 reason = guard.deadline_reason(order) if guarded else None
                 if reason:
-                    self.cancel_pending_entry(order.broker_order_id, reason=reason)
+                    with self.trading.paper_execution_change():
+                        self.cancel_pending_entry(order.broker_order_id, reason=reason)
+                        current = self.trading.order_manager.sync(order.client_order_id)
                     guard.record(order, reason)
-                    current = self.trading.order_manager.sync(order.client_order_id)
                 elif cancel_entries and order.trade_intent in {TradeIntent.BUY, TradeIntent.SHORT_SELL}:
                     current = self.trading.cancel(
                         order.client_order_id, actor="system:paper-position-manager")
@@ -642,13 +659,17 @@ class PaperPositionManager:
                         if not guarded:
                             raise
                         reason = "PENDING_ENTRY_QUOTE_UNAVAILABLE"
-                        self.cancel_pending_entry(order.broker_order_id, reason=reason)
+                        with self.trading.paper_execution_change():
+                            self.cancel_pending_entry(order.broker_order_id, reason=reason)
+                            current = self.trading.order_manager.sync(order.client_order_id)
                         guard.record(order, reason)
                     else:
-                        self.update_price(instrument.instrument_id, price, timestamp)
-                    current = self.trading.order_manager.sync(order.client_order_id)
+                        with self.trading.paper_execution_change():
+                            self.update_price(instrument.instrument_id, price, timestamp)
+                            current = self.trading.order_manager.sync(order.client_order_id)
                 else:
-                    current = self.trading.order_manager.sync(order.client_order_id)
+                    with self.trading.paper_execution_change():
+                        current = self.trading.order_manager.sync(order.client_order_id)
                 results.append({"client_order_id": order.client_order_id,
                                 "instrument_id": order.instrument_id, "status": current.status.value})
             except (PaperLifecycleError, InvalidOrderTransition, BrokerError) as exc:
@@ -700,7 +721,7 @@ class PaperPositionManager:
                     stop <= position.average_entry_price or target is not None and target >= position.average_entry_price)):
             raise PaperLifecycleError(
                 f"persisted exit levels contradict position direction for {instrument.instrument_id}")
-        self.update_price(instrument.instrument_id, price, timestamp)
+        self._mark_position(instrument.instrument_id, price, timestamp)
         position = self.trading.portfolio.positions().get(instrument.instrument_id)
         if position is None:
             self._record_evaluation(
@@ -710,6 +731,12 @@ class PaperPositionManager:
                                    "status": "CLOSED_DURING_MARKET_UPDATE",
                                    "quote_price": price, "quote_timestamp": timestamp}]}
         reason = _exit_trigger(position.side, price, stop, target)
+        if instrument.market == "IN" and getattr(self.pending_entry_check, "market", None) == "IN":
+            zone = ZoneInfo(instrument.timezone)
+            if position.opened_at.astimezone(zone).date() < now.astimezone(zone).date():
+                if timestamp.astimezone(zone).date() != now.astimezone(zone).date():
+                    raise PaperLifecycleError("carryover exit requires a current-session execution quote")
+                reason = "MISSED_SESSION_FLATTEN"
         if reason is None:
             self._record_evaluation(
                 position, entry, timestamp, "MONITORED", None, price=price, stop=stop, target=target)
@@ -723,6 +750,14 @@ class PaperPositionManager:
             price=price, stop=stop, target=target,
             exit_proposal_id=outcome.get("proposal_id"), exit_client_order_id=outcome.get("client_order_id"))
         return {"positions": [outcome]}
+
+    def _mark_position(self, instrument_id: str, price: float, timestamp: datetime) -> None:
+        # A quote for an instrument with a resting order can also execute that order.
+        if any(order.instrument_id == instrument_id for order in self.trading.order_manager.open_orders()):
+            with self.trading.paper_execution_change():
+                self.update_price(instrument_id, price, timestamp)
+        else:
+            self.update_price(instrument_id, price, timestamp)
 
     def flatten(
         self, *, reason: str = "END_OF_DAY_FLATTEN", market: str | None = None,
@@ -744,8 +779,7 @@ class PaperPositionManager:
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("flatten reason is required")
         budget = _MonitoringBudget(max_items, deadline, monotonic)
-        boundary = (self.trading.paper_strategy_change if lock_timeout is None
-                    else lambda: self.trading.paper_monitoring(lock_timeout))
+        boundary = partial(self.trading.paper_monitoring, lock_timeout)
         state, prepared = self._prepare_monitoring(budget, boundary, market)
         with boundary():
             if state != self.trading.monitoring_state():
@@ -798,7 +832,7 @@ class PaperPositionManager:
                     continue
                 price, timestamp = self._quote(instrument.instrument_id, prepared)
                 timestamp = _validate_quote(instrument, price, timestamp, now, self.max_age)
-                self.update_price(instrument.instrument_id, price, timestamp)
+                self._mark_position(instrument.instrument_id, price, timestamp)
                 current = self.trading.portfolio.positions().get(instrument.instrument_id)
                 if current is None:
                     results.append({"instrument_id": instrument.instrument_id,

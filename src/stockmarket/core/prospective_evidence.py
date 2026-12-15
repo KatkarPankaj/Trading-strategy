@@ -14,6 +14,7 @@ from .ai.candidate_assessment import AIResearchOpportunity
 from .persistence import Store
 from .persistence.repositories import ProspectiveRepository, to_json, ts
 from .strategies.base import strategy_parameters, strategy_parameters_hash
+from .strategies.india_intraday import INDIA_INTRADAY_SETUPS
 
 FEATURE_SCHEMA = "decision-research-features-v1"
 LABEL_SCHEMA = "selected-paper-episode-net-return-v1"
@@ -217,8 +218,23 @@ class ProspectiveEvidenceService:
                 and aware(execution["data_timestamp"]) > aware(execution["decision_timestamp"]):
             raise ValueError("execution evidence outside prospective observation")
         if entry:
-            frozen = decision["strategy_catalog"].get(decision["selected_strategy"])
-            if frozen is None or execution["strategy_name"] != decision["selected_strategy"] \
+            expected = decision["selected_strategy"]
+            actual = execution["strategy_name"]
+            provider = decision.get("assessment", {}).get("provider")
+            web_alternative = (decision["market"] == "IN" and expected == "orb_vwap"
+                               and actual in INDIA_INTRADAY_SETUPS and provider == "openai_web_search")
+            subscription_alternative = (decision["market"] in {"IN", "US"}
+                                        and provider == "codex_subscription"
+                                        and actual in decision["strategy_catalog"])
+            if (web_alternative or subscription_alternative) and execution.get("signal_id"):
+                generation = self.store.signal_generations.get_by_signal(execution["signal_id"])
+                if (generation and generation["opportunity_id"] == decision["opportunity_id"]
+                        and generation["strategy_name"] == actual
+                        and any(item["strategy"] == actual and item["status"] == "ELIGIBLE"
+                                for item in generation["payload"]["provenance"].get("india_setup_evaluations", ()))):
+                    expected = actual
+            frozen = decision["strategy_catalog"].get(expected)
+            if frozen is None or actual != expected \
                     or execution["strategy_version"] != frozen["version"] \
                     or execution["parameters_hash"] != frozen["parameters_hash"] \
                     or execution["timeframe"] != frozen["timeframe"]:

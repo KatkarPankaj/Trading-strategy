@@ -122,7 +122,7 @@ class KiteConnectClient:
 
     @classmethod
     def from_env(
-        cls, env: Mapping[str, str], usage: KiteUsageController,
+        cls, env: Mapping[str, str], usage: KiteUsageController, *, load_access_token: bool = True,
     ) -> "KiteConnectClient":
         api_key_secret = get_secret("KITE_API_KEY", env, required=False)
         api_key = api_key_secret.reveal() if api_key_secret is not None else ""
@@ -131,7 +131,7 @@ class KiteConnectClient:
         token_env = dict(env)
         if "KITE_ACCESS_TOKEN_FILE" not in env and token_file.is_file():
             token_env["KITE_ACCESS_TOKEN_FILE"] = str(token_file)
-        token = get_secret("KITE_ACCESS_TOKEN", token_env, required=False)
+        token = get_secret("KITE_ACCESS_TOKEN", token_env, required=False) if load_access_token else None
         try:
             timeout = float(env.get("KITE_REQUEST_TIMEOUT_SECONDS", "10"))
         except ValueError:

@@ -114,6 +114,7 @@ class PortfolioManager:
         self._day_baseline = float(initial_cash)
         self._month_baseline = float(initial_cash)
         self._mutation_version = 0
+        self.period_clock: Callable[[], datetime] | None = None
 
     @property
     def mutation_version(self) -> int:
@@ -356,6 +357,30 @@ class PortfolioManager:
     def fills(self) -> tuple[FillRecord, ...]:
         return tuple(self._fills)
 
+    def opening_trade_count(self, at: datetime) -> int:
+        """Count entry orders on the date of their first opening fill in this portfolio's timezone."""
+        day = at.astimezone(self._tz).date()
+        positions: dict[str, int] = {}
+        counted: set[str] = set()
+        openings = 0
+        for fill in self.fills:
+            if fill.timestamp > at:
+                continue
+            previous = positions.get(fill.instrument_id, 0)
+            change = fill.quantity if fill.side is OrderSide.BUY else -fill.quantity
+            positions[fill.instrument_id] = previous + change
+            # Closing fills shrink prior exposure. A reversal, if present in legacy data,
+            # has an opening component only for the quantity beyond the original position.
+            if previous * change < 0 and abs(change) <= abs(previous):
+                continue
+            if fill.client_order_id:
+                if fill.client_order_id in counted:
+                    continue
+                counted.add(fill.client_order_id)
+            if fill.timestamp.astimezone(self._tz).date() == day:
+                openings += 1
+        return openings
+
     @property
     def cash(self) -> dict[str, float]:
         return dict(self._cash)
@@ -363,6 +388,12 @@ class PortfolioManager:
     @property
     def cash_base(self) -> float:
         return sum(v * self._rate(c) for c, v in self._cash.items() if v != 0)
+
+    def short_cash_reserve(self, currency: str) -> float:
+        """Keep short-sale proceeds and matching marked collateral out of spendable cash."""
+        return sum(position.quantity * (position.average_entry_price + position.last_price)
+                   for position in self.positions().values()
+                   if position.side is PositionSide.SHORT and position.currency == currency.upper())
 
     @property
     def equity(self) -> float:
@@ -425,6 +456,9 @@ class PortfolioManager:
 
     @property
     def daily_pnl(self) -> float:
+        if self.period_clock is not None and self._day_key is not None:
+            if self.period_clock().astimezone(self._tz).date() > self._day_key:
+                return self.equity - self._last_equity
         return self.equity - self._day_baseline
 
     @property

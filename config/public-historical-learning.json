@@ -1,0 +1,12 @@
+{
+  "available_at": "2026-12-14T15:56:20+05:30",
+  "study": "public-history-track-a-20251215-to-20261214",
+  "findings": [
+    {"id":"IN-OPENING-FADE","market":"IN","date":"2026-02-03","guidance":"The Nifty 50 opened roughly 5% higher after trade-deal news and closed about 2.5% higher. Check whether current opening strength is holding before interpreting a gap as continuation.","source":"https://indianexpress.com/article/business/markets-jump-us-india-trade-deal-10511740/"},
+    {"id":"IN-GUIDANCE","market":"IN","date":"2026-10-26","guidance":"Infosys fell 2.7% intraday after lowering its revenue growth guidance even as the index was slightly positive. Compare guidance and the stock's reaction with market and sector direction.","source":"https://www.marketscreener.com/news/india-s-infosys-falls-after-cutting-revenue-growth-guidance-for-fiscal-2027-ce785cdfd08df224"},
+    {"id":"IN-ROTATION","market":"IN","date":"2026-11-30","guidance":"In November, Bank returned 18.47%, IT 2.57%, and Nifty 200 12.19%. Confirm current sector leadership before extrapolating an index move to an individual company.","source":"https://www.niftyindices.com/Index_Dashboard/Index_Dashboard_NOV2026.pdf"},
+    {"id":"US-EARNINGS-DISPERSION","market":"US","date":"2026-04-23","guidance":"Texas Instruments rose 19.4% after earnings while the S&P 500 fell 0.4%. An earnings catalyst can diverge from the broad tape; check current follow-through and trade economics.","source":"https://apnews.com/article/stock-markets-trump-iran-oil-7ad6e0497d1e0fd12486c69fcccf028e"},
+    {"id":"US-RATE-REVERSAL","market":"US","date":"2026-12-09","guidance":"The S&P 500 initially fell after the Fed decision and finished roughly flat. Confirm sustained direction after macro releases before ranking a continuation lead.","source":"https://apnews.com/article/0fc218e17a32a2ec3a4d9d17aee0137b"},
+    {"id":"US-ROTATION","market":"US","date":"2026-11-30","guidance":"In November, Communication Services gained 9.5% while Technology fell 9.7%. Compare current stock and sector strength independently of index direction.","source":"https://www.spglobal.com/spdji/en/documents/performance-reports/dashboard-us-2026-11.pdf"}
+  ]
+}

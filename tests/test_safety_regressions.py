@@ -84,6 +84,22 @@ class AuthenticationTests(Harness):
 
 
 class KillSwitchTests(Harness):
+    def test_protection_failure_latches_and_requires_explicit_reset(self):
+        ctx = self.context()
+        ctx.health.record_market_data(self.clock.at)
+        ctx.health.register_check("protection", lambda: False)
+        event = ctx.monitor.run_once()
+        self.assertIsNotNone(event)
+        self.assertTrue(ctx.kill_switch.active)
+        client = self.client(ctx)
+        body = {"operator": "safety-test", "note": "verified protection recovery"}
+        self.assertEqual(client.post("/kill-switch/reset", headers=HEADERS, json=body).status_code, 409)
+        ctx.health.register_check("protection", lambda: True)
+        self.assertTrue(ctx.kill_switch.active)
+        self.assertTrue(client.post("/recovery/reconcile", headers=HEADERS).json()["clean"])
+        self.assertEqual(client.post("/kill-switch/reset", headers=HEADERS, json=body).status_code, 200)
+        self.assertFalse(ctx.kill_switch.active)
+
     def test_kill_switch_blocks_entries_allows_exits_and_requires_audited_reset(self):
         client = self.client(self.context())
         proposal = self.e2e.propose(client)

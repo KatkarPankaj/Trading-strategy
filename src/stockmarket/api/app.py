@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from threading import RLock
@@ -22,6 +23,7 @@ from ..core.ai.candidate_assessment import (
     CandidateAssessmentError,
     CandidateAssessmentService,
 )
+from ..core.ai.market_audit_learning import audit_learning_receipt
 from ..core.autonomous_research import (
     AutonomousResearchError,
     AutonomousResearchService,
@@ -41,6 +43,7 @@ from ..core.paper_lifecycle import (
 from ..core.paper_diagnostics import paper_diagnostics
 from ..core.paper_experiment import PaperExperimentService
 from ..core.strategies.base import strategy_parameters, strategy_parameters_hash
+from ..core.strategies.india_intraday import INDIA_INTRADAY_SETUPS, US_INTRADAY_SETUPS
 from ..core.personal_research import PersonalResearchService
 from ..core.autonomous_paper_trading import (
     AutonomousPaperCycleError,
@@ -317,6 +320,13 @@ def create_app(ctx: ApiContext) -> FastAPI:
                     service.order_manager.open_orders())))
         return "".join(f"{name}{labels} {value}\n" for name, labels, value in rows)
 
+    @app.get("/market-data/upstox/status", dependencies=[Depends(auth)])
+    def upstox_feed_status() -> dict[str, Any]:
+        status = getattr(ctx.market_data, "upstox_status", lambda: None)()
+        if status is None:
+            raise HTTPException(404, "Upstox is not configured")
+        return status
+
     @app.get("/health")
     def health() -> JSONResponse:
         report = ctx.health.report()
@@ -328,6 +338,8 @@ def create_app(ctx: ApiContext) -> FastAPI:
         report["instrument_count"] = len(
             ctx.personal_research.instruments if ctx.personal_research else ctx.instruments)
         report["ai_research_configured"] = ctx.candidate_assessment is not None
+        if ctx.settings.data_provider == "upstox":
+            report["upstox_market_data"] = True
         at = datetime.fromisoformat(report["timestamp"])
         worker = ctx.india_readiness.status() if ctx.india_readiness is not None else None
         sessions = {}
@@ -722,7 +734,8 @@ def create_app(ctx: ApiContext) -> FastAPI:
     def get_autonomous_research(run_id: str) -> dict[str, Any]:
         if ctx.autonomous_research is None:
             raise HTTPException(503, "autonomous research is not configured")
-        result = ctx.autonomous_research.get_run(run_id)
+        with getattr(ctx.store.db, "read_snapshot", nullcontext)():
+            result = ctx.autonomous_research.get_run(run_id)
         if result is None:
             raise HTTPException(404, "unknown autonomous research run")
         return result
@@ -733,20 +746,35 @@ def create_app(ctx: ApiContext) -> FastAPI:
             return {"status": "NOT_SCHEDULED", "research_only": True, "execution": "NOT_SUBMITTED",
                     "reason": "No automatic single-market research worker is configured"}
         loop = ctx.paper_loop
-        run = ctx.autonomous_research.get_session_run(loop.settings.universe_id, loop.settings.market)
+        latest = loop.status().get("research") or {}
+        latest_id = latest.get("run_id")
+        with getattr(ctx.store.db, "read_snapshot", nullcontext)():
+            run = ctx.autonomous_research.get_run(latest_id) if latest_id else None
+            if run is not None:
+                request = run["payload"].get("request") or {}
+                scope = request.get("session_shortlist") or {}
+                zone = ZoneInfo(ctx.markets.get(loop.settings.market).timezone)
+                if (scope.get("market") != loop.settings.market
+                        or scope.get("session") != loop.clock().astimezone(zone).date().isoformat()):
+                    run = None
+            if run is None:
+                run = ctx.autonomous_research.get_session_run(loop.settings.universe_id, loop.settings.market)
         if run is None:
             return {"status": "NOT_RUN", "market": loop.settings.market,
                     "reason": "No persisted research shortlist for the current market session",
                     "research_only": True, "execution": "NOT_SUBMITTED"}
-        linked = next((
-            row for row in ctx.store.autonomous_paper_cycles.recent(50)
-            if row["payload"].get("research_run_id") == run["run_id"]), None)
+        with getattr(ctx.store.db, "read_snapshot", nullcontext)():
+            linked = next((
+                row for row in ctx.store.autonomous_paper_cycles.recent(50)
+                if row["payload"].get("research_run_id") == run["run_id"]), None)
+            paper_cycle = (ctx.autonomous_paper_trading.get_run(linked["run_id"])
+                           if linked is not None and ctx.autonomous_paper_trading is not None else None)
         return _plain({
             "market": loop.settings.market,
-            "status": (run["payload"].get("shortlist") or {}).get("status", "RESEARCH_FAILED"),
+            "status": ((run["payload"].get("shortlist") or {}).get("status", "RUNNING")
+                       if run["status"] not in {"RUNNING", "RECOVERING"} else "RUNNING"),
             "run": run, "entry_blocker": loop.entry_blocker(),
-            "paper_cycle": ctx.autonomous_paper_trading.get_run(linked["run_id"])
-            if linked is not None and ctx.autonomous_paper_trading is not None else None,
+            "paper_cycle": paper_cycle,
             "detail": "AI ranking and research-only signals never authorize orders. "
                       "An actual paper cycle must independently revalidate evidence, data, strategy and risk.",
         })
@@ -938,8 +966,9 @@ def create_app(ctx: ApiContext) -> FastAPI:
 
     @app.get("/paper/outcomes", dependencies=[Depends(auth)])
     def paper_outcomes(limit: int = Query(default=100, ge=1, le=1000)) -> dict[str, Any]:
-        return {"trading_mode": TradingMode.PAPER.value,
-                "outcomes": ctx.store.paper_outcomes.recent(limit)}
+        with getattr(ctx.store.db, "read_snapshot", nullcontext)():
+            return {"trading_mode": TradingMode.PAPER.value,
+                    "outcomes": ctx.store.paper_outcomes.recent(limit)}
 
     @app.get("/strategy-lab/proposals", dependencies=[Depends(auth)])
     def strategy_lab_proposals(limit: int = Query(default=100, ge=1, le=1000)) -> dict[str, Any]:
@@ -1008,8 +1037,21 @@ def create_app(ctx: ApiContext) -> FastAPI:
         if service is None:
             raise HTTPException(503, "Paper outcome feedback is not configured")
         as_of = service.clock()
-        return {"trading_mode": TradingMode.PAPER.value, "as_of": as_of.isoformat(),
-                "performance": service.performance(as_of)}
+        with getattr(ctx.store.db, "read_snapshot", nullcontext)():
+            result = {"trading_mode": TradingMode.PAPER.value, "as_of": as_of.isoformat(),
+                      "performance": service.performance(as_of)}
+            us_synthetic = ctx.paper_loop is not None and ctx.paper_loop.progressive_us_universe_size > 0
+            if us_synthetic or (ctx.trade_proposals is not None
+                                and ctx.trade_proposals.sizing_limits.allocation is not None):
+                registered = ctx.signal_generation.strategies if ctx.signal_generation is not None else {}
+                allowed = (ctx.autonomous_research.settings.strategy_allowlist
+                           if ctx.autonomous_research is not None else ())
+                catalog = US_INTRADAY_SETUPS if us_synthetic else INDIA_INTRADAY_SETUPS
+                result["active_strategies"] = [name for name in allowed if name in registered
+                                               and name in {"orb_vwap", *catalog}]
+                result["by_strategy"] = [row for row in service.performance(as_of, by_strategy=True)
+                                         if row["market"] == ("US" if us_synthetic else "IN")]
+            return result
 
     @app.post("/strategy-lab/comparisons", dependencies=[Depends(auth)])
     def compare_strategies(body: StrategyComparisonBody) -> dict[str, Any]:
@@ -1107,6 +1149,20 @@ def create_app(ctx: ApiContext) -> FastAPI:
     @app.get("/portfolio", dependencies=[Depends(auth)])
     def portfolio() -> dict[str, Any]:
         p = ctx.primary.portfolio
+        allocation_state = {}
+        proposals = ctx.trade_proposals
+        if proposals is not None and (allocation := proposals.sizing_limits.allocation) is not None:
+            allocation_state["capital_allocation"] = allocation.as_mapping()
+            reference = next((i for i in ctx.instruments.values() if i.market == "IN"), None)
+            if reference is not None:
+                account = proposals._account_context(reference, datetime.now(timezone.utc), include_market_stats=False)
+                if isinstance(account, dict):
+                    provenance = account["provenance"]
+                    allocation_state["capital_allocation"].update(
+                        available_cash_inr=account["available_cash"],
+                        reserved_cash_inr=provenance["reserved_cash_from_open_orders"]
+                        + provenance["proposal_reserved_cash"] + provenance["short_collateral"],
+                    )
         return _plain({
             "trading_mode": ctx.mode, "base_currency": p.base_currency, "equity": p.equity,
             "cash": p.cash, "cash_base": p.cash_base, "realized_pnl": p.realized_pnl,
@@ -1114,7 +1170,7 @@ def create_app(ctx: ApiContext) -> FastAPI:
             "gross_exposure": p.gross_exposure, "net_exposure": p.net_exposure,
             "sector_exposure": p.sector_exposure(), "currency_exposure": p.currency_exposure(),
             "peak_equity": p.peak_equity, "drawdown": p.drawdown,
-            "daily_pnl": p.daily_pnl, "monthly_pnl": p.monthly_pnl})
+            "daily_pnl": p.daily_pnl, "monthly_pnl": p.monthly_pnl, **allocation_state})
 
     @app.get("/performance", dependencies=[Depends(auth)])
     def performance() -> dict[str, Any]:
@@ -1395,7 +1451,28 @@ def create_app(ctx: ApiContext) -> FastAPI:
         if ctx.paper_loop is None:
             return {"state": "DISABLED", "trading_mode": TradingMode.PAPER.value,
                     "detail": "set PAPER_AUTO_LOOP=true (PAPER mode only) to enable"}
-        return _plain(ctx.paper_loop.status())
+        status = ctx.paper_loop.status()
+        research = ctx.autonomous_research
+        if research is not None and status.get("market") in {"IN", "US"}:
+            status["shortlist_provider"] = (
+                "codex_subscription" if research.codex_shortlist is not None
+                else "openai_web_search" if status.get("market") == "IN"
+                and research.india_web_research is not None
+                else research.candidate_assessment.analyst.provider_name)
+        if status.get("market") == "IN":
+            if ctx.trade_proposals is not None and ctx.trade_proposals.count_opening_trades:
+                status["daily_trade_counter"] = {
+                    "mode": "DISTINCT_OPENING_ORDERS",
+                    "used": ctx.primary.portfolio.opening_trade_count(ctx.paper_loop.clock()),
+                    "limit": ctx.trade_proposals.risk_engine.limits.max_trades_per_day,
+                }
+            status["runtime_checks"] = {
+                "audit_learning_receipt": audit_learning_receipt(datetime.now(timezone.utc)),
+                "sqlite_file_read_snapshots": (
+                    ctx.store.db.dialect == "sqlite" and getattr(ctx.store.db, "path", ":memory:") != ":memory:"
+                    and hasattr(ctx.store.db, "read_snapshot")),
+            }
+        return _plain(status)
 
     @app.get("/paper/diagnostics", dependencies=[Depends(auth)])
     def paper_cycle_diagnostics() -> dict[str, Any]:

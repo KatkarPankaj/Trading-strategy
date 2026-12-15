@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from math import isfinite
 import os
 from dataclasses import asdict, replace
 from datetime import date, datetime, time, timedelta, timezone
@@ -17,14 +18,15 @@ from ..core.instrument_master import bootstrap_instruments
 from ..core.personal_research import PersonalResearchService
 from ..core.market_profiles import default_research_sessions
 from ..core.executors import TradingMode
-from ..core.models import AssetClass, Instrument, OrderSide, TradingStatus, TradeIntent
-from ..core.india_charges import estimate_cnc_leg
+from ..core.models import AssetClass, Instrument, OrderSide, Signal, TradingStatus, TradeIntent
+from ..core.india_charges import estimate_cnc_leg, paper_entry_economics, paper_round_trip, stress_cnc_leg
+from ..core.us_paper_costs import US_PAPER_FRICTION_BPS, us_paper_fee
 from ..core.observability import CheckResult, ErrorCounter, HealthMonitor
 from ..core.order_management import OrderManager
 from ..core.market_session import MarketSession
 from ..core.markets import SessionPhase
 from ..core.ai import AIAnalyst
-from ..core.ai.candidate_assessment import CandidateAssessmentService
+from ..core.ai.candidate_assessment import CandidateAssessmentService, synthetic_us_intraday_momentum
 from ..core.autonomous_research import (
     AutonomousResearchService,
     parse_autonomous_research_settings,
@@ -35,6 +37,7 @@ from ..core.signal_generation import (
 )
 from ..core.trade_proposals import TradeProposalService, TradeProposalSettings
 from ..core.paper_lifecycle import (
+    PaperLifecycleError,
     PaperPositionManager,
     PaperProposalExecutionService,
 )
@@ -47,6 +50,8 @@ from ..core.risk import RiskEngine, RiskLimits
 from ..core.learning import StrategyConfigRegistry, StrategyVersionInfo
 from ..core.strategies.base import strategy_parameters_hash
 from ..core.strategies import OrbVwapStrategy, Strategy
+from ..core.strategies.orb_vwap import OrbVwapConfig
+from ..core.strategies.india_intraday import INDIA_INTRADAY_SETUPS, US_INTRADAY_SETUPS, IndiaIntradayStrategy
 from ..core.strategy_pipeline import StrategyResearchPipeline
 from ..core.market_intelligence import MarketIntelligenceOrchestrator
 from ..core.candidate_research import (
@@ -82,7 +87,7 @@ from ..core.scanner import (
     parse_scanner_settings,
     parse_universe_definitions,
 )
-from ..core.sizing import BrokerConstraints, SizingLimits
+from ..core.sizing import BrokerConstraints, PaperCapitalAllocation, SizingLimits
 from ..core.data.yahoo_fundamentals import YahooEarningsObservationProvider
 from ..core.data.nse_sector_indices import NSESectorIndexObservationProvider
 from ..news import FinnhubNewsProvider
@@ -101,7 +106,7 @@ from ..core.india_paper_entry import IndiaPaperEntryCheck
 from ..core.paper_worker import PaperWorkerLease
 from ..core.india_readiness import IndiaPaperReadiness
 from ..core.data.mock import MockProvider
-from ..core.india_live import IndiaExecutionMode, IndiaExecutionSettings
+from ..core.india_live import IndiaExecutionMode, IndiaExecutionSettings, IndiaPilotLimits
 from ..core.india_live_ledger import IndiaLiveLedger
 from ..core.india_live_execution import IndiaLiveExecutionService, estimate_india_pilot_leg
 from ..core.india_live_monitor import IndiaLiveMonitor
@@ -169,7 +174,12 @@ def _research_from_env(
     ai_configured = any((base_url, model, api_key_value, api_key_file, timeout_value))
     analyst: AIAnalyst | None = None
 
-    if ai_configured:
+    if (env.get("PAPER_SHORTLIST_PROVIDER") or "").strip() == "codex_subscription":
+        from ..core.ai.analyst import NullProvider
+
+        analyst = AIAnalyst(NullProvider(), max_retries=0)
+        ai_configured = True
+    elif ai_configured:
         if not base_url or not model or not (api_key_value or api_key_file):
             errors.append(
                 "AI_BASE_URL, AI_MODEL, and AI_API_KEY or AI_API_KEY_FILE must be configured together")
@@ -326,6 +336,10 @@ def build_context(
         if not context.personal_research_mode and context.store.audit.latest(("PAPER_WORKER_BOUND",)) is None:
             source = os.environ if env is None else env
             scope = {"data_scope": "US_SYNTHETIC"} if _env_bool(source, "US_SYNTHETIC_PAPER", False) else {}
+            if _env_bool(source, "US_REAL_MARKET_PAPER", False):
+                scope = {"data_scope": "US_REAL_MARKET_TWELVEDATA"}
+            if _env_bool(source, "INDIA_REAL_MARKET_PAPER", False):
+                scope = {"data_scope": "IN_REAL_MARKET_UPSTOX"}
             context.store.audit.append(
                 "system:startup", "PAPER_WORKER_BOUND", "paper-worker",
                 context.india_readiness.execution_market,
@@ -371,12 +385,18 @@ def _build_context(
     personal_research_mode = personal_value == "true"
     if personal_research_mode and settings.execution.mode is not TradingMode.PAPER:
         errors.append("PERSONAL_RESEARCH requires PAPER mode")
-    needed = {n: (env.get(n) or "").strip() for n in
-              ("ENTRY_WINDOW_START", "ENTRY_WINDOW_END", "MAX_POSITION_QUANTITY", "MAX_ORDER_NOTIONAL")}
+    real_market_india = _env_bool(env, "INDIA_REAL_MARKET_PAPER", False)
+    synthetic_india = _env_bool(env, "INDIA_SYNTHETIC_PAPER", False)
+    india_paper = real_market_india or synthetic_india
+    dynamic_allocation = india_paper and not personal_research_mode
+    required_risk = ["ENTRY_WINDOW_START", "ENTRY_WINDOW_END", "MAX_POSITION_QUANTITY"]
+    if not dynamic_allocation:
+        required_risk.append("MAX_ORDER_NOTIONAL")
+    needed = {n: (env.get(n) or "").strip() for n in required_risk}
     errors += [f"{n} is required" for n, v in needed.items() if not v]
     calendar_directory = (env.get("MARKET_CALENDAR_DIRECTORY") or "").strip()
     registry = default_markets(Path(calendar_directory) if calendar_directory else None)
-    if _env_bool(env, "INDIA_SYNTHETIC_PAPER", False):
+    if india_paper:
         india = registry.get("IN")
         nse = india.calendar_for("XNSE")
         registry = MarketRegistry()
@@ -519,8 +539,16 @@ def _build_context(
                         "ENTRY_WINDOW_START", errors)
     end = _parse_time(needed["ENTRY_WINDOW_END"], "ENTRY_WINDOW_END", errors)
     try:
-        max_qty, max_notional = int(needed["MAX_POSITION_QUANTITY"]), float(
-            needed["MAX_ORDER_NOTIONAL"])
+        allocation = None
+        if dynamic_allocation:
+            allocation = PaperCapitalAllocation(
+                float(env.get("PAPER_STARTING_CASH") or 100000),
+                float(env.get("INDIA_PILOT_MIN_CAPITAL_RESERVE_INR")
+                      or IndiaPilotLimits().minimum_capital_reserve_inr),
+                settings.risk.max_open_positions,
+            )
+        max_qty = int(needed["MAX_POSITION_QUANTITY"])
+        max_notional = allocation.per_trade if allocation else float(needed["MAX_ORDER_NOTIONAL"])
         limits = RiskLimits(
             max_position_quantity=max_qty, max_order_notional=max_notional,
             max_open_positions=settings.risk.max_open_positions,
@@ -533,6 +561,8 @@ def _build_context(
             max_position_notional_pct=settings.risk.max_position_notional_pct,
             max_total_notional_pct=settings.risk.max_total_notional_pct,
             max_sector_exposure_pct=settings.risk.max_sector_exposure_pct,
+            allocation=allocation,
+            max_total_notional=allocation.budget if allocation else None,
             broker=BrokerConstraints(
                 max_order_quantity=max_qty, max_order_notional=max_notional),
         )
@@ -546,6 +576,19 @@ def _build_context(
         "false" if settings.environment in (Environment.STAGING, Environment.PRODUCTION) else "true")).lower() == "true"
     local_india = _env_bool(env, "INDIA_LOCAL_PRODUCTION", False)
     synthetic_us = _env_bool(env, "US_SYNTHETIC_PAPER", False)
+    real_market_us = _env_bool(env, "US_REAL_MARKET_PAPER", False)
+    if real_market_india and (
+            synthetic_india or settings.markets != ("IN",) or settings.base_currency != "INR"
+            or settings.data_provider != "upstox" or settings.data_provider_routes
+            or settings.execution.mode is not TradingMode.PAPER or personal_research_mode
+            or _env_bool(env, "KITE_BROKER_ENABLED", False)):
+        raise ConfigurationError("India actual-market paper requires an India-only INR paper account and Upstox")
+    if real_market_us and (
+            synthetic_us or settings.markets != ("US",) or settings.base_currency != "USD"
+            or settings.data_provider != "twelvedata" or settings.execution.mode is not TradingMode.PAPER
+            or _env_bool(env, "KITE_BROKER_ENABLED", False)):
+        raise ConfigurationError("US real-market paper requires a US-only USD paper account and Twelve Data")
+    synthetic_india_shorts = _env_bool(env, "INDIA_SYNTHETIC_PAPER_SHORTS", False)
     if synthetic_us and (
             settings.markets != ("US",) or settings.base_currency != "USD"
             or settings.data_provider != "mock" or settings.execution.mode is not TradingMode.PAPER
@@ -556,6 +599,11 @@ def _build_context(
             or settings.execution.mode is not TradingMode.PAPER
             or _env_bool(env, "KITE_BROKER_ENABLED", False)):
         raise ConfigurationError("India synthetic paper requires an India-only mock feed without Kite")
+    if synthetic_india_shorts and (
+            not _env_bool(env, "INDIA_SYNTHETIC_PAPER", False)
+            or _env_bool(env, "ENABLE_LIVE_TRADING", False)
+            or settings.risk.max_leverage > 1):
+        raise ConfigurationError("India short entries require unleveraged, live-disabled synthetic paper")
     if local_india:
         if store is not None or auto_migrate or settings.environment is not Environment.PRODUCTION:
             raise ConfigurationError(["India local production requires managed storage and explicit migration"])
@@ -575,11 +623,25 @@ def _build_context(
         r) for r in store.instruments.list()}
     nifty50_definition = _configured_nifty50_universe(
         env, registry, research_markets, store, instruments, discovery)
+    if synthetic_india_shorts:
+        if nifty50_definition is None:
+            raise ConfigurationError("India synthetic shorts require the reviewed Nifty 50 universe")
+        for identity in nifty50_definition.instrument_ids:
+            instruments[identity] = replace(instruments[identity], shortable=True)
+        sizing_limits = replace(
+            sizing_limits,
+            max_total_notional=min(allocation.budget, allocation.allocated_capital
+                                   * settings.risk.max_total_notional_pct),
+        )
     if not personal_research_mode:
         binding = {"market": execution_market, "base_currency": settings.base_currency,
                    "starting_cash": float(env.get("PAPER_STARTING_CASH") or 100000)}
         if synthetic_us:
             binding["data_scope"] = "US_SYNTHETIC"
+        elif real_market_us:
+            binding["data_scope"] = "US_REAL_MARKET_TWELVEDATA"
+        elif real_market_india:
+            binding["data_scope"] = "IN_REAL_MARKET_UPSTOX"
         previous = store.audit.latest(("PAPER_WORKER_BOUND",))
         if previous is not None and json.loads(previous["payload"]) != binding:
             raise ConfigurationError(["persisted paper worker market/currency/funding conflicts with startup configuration"])
@@ -589,6 +651,8 @@ def _build_context(
         if foreign:
             raise ConfigurationError(["paper history belongs to another market; use an isolated database"])
         if previous is None:
+            if (real_market_us or real_market_india) and store.db.query("SELECT COUNT(*) AS n FROM orders")[0]["n"]:
+                raise ConfigurationError("Real-market paper requires a fresh or already bound ledger")
             if synthetic_us or execution_market != "US" or settings.base_currency != "USD":
                 if store.db.query("SELECT COUNT(*) AS n FROM fills")[0]["n"]:
                     raise ConfigurationError(["legacy non-USD funding identity is unverified; explicit account migration required"])
@@ -633,8 +697,12 @@ def _build_context(
         if "=" in pair:
             ccy, rate = pair.split("=", 1)
             fx_rates[ccy.strip().upper()] = float(rate)
-    portfolio = rebuild_portfolio(store, instruments, settings.base_currency,
-                                  float(env.get("PAPER_STARTING_CASH") or 100_000), fx_rates)
+    count_opening_trades = india_paper and _env_bool(env, "INDIA_PAPER_COUNT_OPENING_TRADES", False)
+    portfolio = rebuild_portfolio(
+        store, instruments, settings.base_currency, float(env.get("PAPER_STARTING_CASH") or 100_000),
+        fx_rates, timezone="Asia/Kolkata" if india_paper else "UTC")
+    if india_paper:
+        portfolio.period_clock = now
     outcome_feedback = OutcomeFeedbackService(store, clock=now)
     outcome_feedback.process()
     def persist_paper_fill(fill: Any) -> None:
@@ -650,25 +718,89 @@ def _build_context(
             outcome_feedback.process()
 
     portfolio.on_fill = persist_paper_fill
-    synthetic_india = _env_bool(env, "INDIA_SYNTHETIC_PAPER", False)
+    india_cumulative_loss = None
+    india_daily_loss = None
+    india_daily_override = None
+    india_min_net_rr = 0.0
+    india_stop_stress = 0.0
+    if india_paper:
+        try:
+            india_cumulative_loss = float(env.get("INDIA_SYNTHETIC_PAPER_CUMULATIVE_LOSS_INR") or 500)
+            if not isfinite(india_cumulative_loss) or india_cumulative_loss <= 0:
+                raise ValueError("cumulative cap must be finite and positive")
+            daily_setting = env.get("INDIA_SYNTHETIC_PAPER_DAILY_LOSS_INR")
+            india_daily_loss = float(daily_setting or 500)
+            if not isfinite(india_daily_loss) or india_daily_loss <= 0:
+                raise ValueError("daily cap must be finite and positive")
+            india_min_net_rr = float(env.get("INDIA_SYNTHETIC_PAPER_MIN_NET_REWARD_RISK") or 0)
+            india_stop_stress = float(env.get("INDIA_SYNTHETIC_PAPER_STOP_STRESS_BPS") or 40)
+            if not isfinite(india_min_net_rr) or india_min_net_rr < 0 or not 0 <= india_stop_stress < 10_000:
+                raise ValueError("net reward/risk and stop stress must be nonnegative finite values")
+            override_day = (env.get("INDIA_SYNTHETIC_PAPER_DAILY_OVERRIDE_DATE") or "").strip()
+            if override_day or daily_setting:
+                override_date = date.fromisoformat(override_day) if override_day else None
+                india_zone = ZoneInfo("Asia/Kolkata")
+
+                def india_daily_override(at: datetime) -> float | None:
+                    if at.astimezone(india_zone).date() == override_date:
+                        return india_cumulative_loss
+                    return india_daily_loss if daily_setting else None
+        except ValueError as exc:
+            raise ConfigurationError(f"Invalid India synthetic paper loss setting: {exc}") from exc
     def synthetic_cnc_fee(quantity: int, price: float, side: OrderSide) -> float:
         return estimate_cnc_leg(quantity, price, sell=side is OrderSide.SELL, delivery=False,
                                 conservative=False)
 
+    def india_remaining_daily_loss(at: datetime) -> float:
+        override = india_daily_override(at) if india_daily_override else None
+        pnl = portfolio.daily_pnl
+        opening_equity = portfolio.equity - pnl
+        limit = (min(500.0, opening_equity * settings.risk.max_daily_loss_pct)
+                 if override is None else override)
+        open_stop_risk = 0.0
+        for position in portfolio.positions().values():
+            try:
+                stop = paper_position_manager._entry_proposal(position)["proposal"]["stop_price"]
+            except (PaperLifecycleError, KeyError):
+                return 0.0
+            if stop is None:
+                return 0.0
+            buy = position.side.value == "LONG"
+            stressed = stop * (1 - india_stop_stress / 10_000 * (1 if buy else -1))
+            estimate = paper_round_trip(
+                position.quantity, position.last_price, stressed, buy=buy,
+                slippage=settings.risk.max_slippage_bps / 10_000,
+                fee_estimator=lambda qty, price, sell: synthetic_cnc_fee(
+                    qty, price, OrderSide.SELL if sell else OrderSide.BUY))
+            open_stop_risk += max(0.0, -estimate["net_pnl"] - estimate["entry_fee"])
+        return max(0.0, limit + min(0.0, pnl) - open_stop_risk)
+
+    def modeled_us_fee(quantity: int, price: float, side: OrderSide) -> float:
+        return us_paper_fee(quantity, price, side is OrderSide.SELL)
+
+    modeled_fee = synthetic_cnc_fee if india_paper else modeled_us_fee if synthetic_us or real_market_us else None
+    modeled_friction = (settings.risk.max_slippage_bps if india_paper
+                        else US_PAPER_FRICTION_BPS if synthetic_us or real_market_us else 0.0)
     broker = PaperBroker(portfolio, instruments, clock=now,
-        fee_estimator=synthetic_cnc_fee if synthetic_india else None,
-        cumulative_loss_limit_inr=500 if synthetic_india else None,
-        daily_loss_limit_inr=500 if synthetic_india else None,
-        max_entry_notional_inr=limits.max_order_notional if synthetic_india else None,
-        slippage_bps=settings.risk.max_slippage_bps if synthetic_india else 0.0,
+        fee_estimator=modeled_fee,
+        cumulative_loss_limit_inr=india_cumulative_loss,
+        daily_loss_limit_inr=india_daily_loss,
+        max_opening_trades_per_day=limits.max_trades_per_day if count_opening_trades else None,
+        daily_loss_override=india_daily_override,
+        max_entry_notional_inr=limits.max_order_notional if india_paper else None,
+        max_entry_gross_exposure_inr=sizing_limits.max_total_notional,
+        entry_cash_reserve_inr=allocation.cash_reserve if allocation else None,
+        slippage_bps=modeled_friction,
         market_status_fn=lambda m: registry.is_regular_session(m, now()),
         execution_repository=store.paper_execution,
         fills_repository=store.fills,
         max_quote_age=timedelta(seconds=settings.max_market_data_age_seconds))
     gate = TradingGate(clock=now)
-    order_manager = OrderManager(broker, clock=now)
+    order_manager = OrderManager(
+        broker, clock=now, reconcile_paper_entry_cancellations=india_paper)
     strategies = StrategyConfigRegistry(store.strategy_configs, clock=now)
-    risk_engine = RiskEngine(limits, settings.risk.to_portfolio_limits())
+    risk_engine = RiskEngine(limits, settings.risk.to_portfolio_limits(),
+                             paper_daily_loss_override=india_daily_override)
     health = HealthMonitor(max_market_data_age=timedelta(seconds=settings.max_market_data_age_seconds),
                            errors=ErrorCounter(), clock=now)
     health.register_check("database", store.db.healthy)
@@ -681,6 +813,20 @@ def _build_context(
     raw_market_data = market_data_provider or create_market_data_provider(
         settings.data_provider, instruments, markets=registry, env=env,
         routes=dict(settings.data_provider_routes))
+    if real_market_india:
+        from ..core.data.upstox import UpstoxProvider
+        from hashlib import sha256
+
+        if not isinstance(raw_market_data, UpstoxProvider) or len(instruments) != 50:
+            raise ConfigurationError("India actual-market paper requires 50 mapped equities and Upstox quotes")
+        master = Path(env.get("INSTRUMENT_MASTER_FILE", ""))
+        manifest = master.read_bytes()
+        if sha256(manifest).hexdigest() != env.get("INDIA_UPSTOX_MAPPING_SHA256"):
+            raise ConfigurationError("Upstox market-paper mapping checksum mismatch")
+        reviewed_keys = {f"XNSE:{row['symbol']}": row["provider_symbol"] for row in json.loads(manifest)}
+        if reviewed_keys != {iid: instrument.provider_symbol for iid, instrument in instruments.items()}:
+            raise ConfigurationError("Upstox market-paper registry differs from the reviewed mapping")
+        broker.execution_book = raw_market_data.execution_book
     india_raw = (raw_market_data.provider_for("IN")
                  if isinstance(raw_market_data, RoutedMarketDataProvider) else raw_market_data)
     if execution_market == "IN" and isinstance(india_raw, TwelveDataProvider):
@@ -783,8 +929,18 @@ def _build_context(
         clock=now,
     )
     registered_research_strategies = (
-        research_strategies or {"orb_vwap": OrbVwapStrategy()})
+        research_strategies or {"orb_vwap": OrbVwapStrategy(OrbVwapConfig(allow_short=synthetic_india_shorts))})
     registered_research_strategies = dict(registered_research_strategies)
+    india_multi_strategy = india_paper and _env_bool(env, "INDIA_PAPER_MULTI_STRATEGY", False)
+    us_multi_strategy = (synthetic_us or real_market_us) and _env_bool(env, "US_PAPER_MULTI_STRATEGY", False)
+    additional_strategies = (INDIA_INTRADAY_SETUPS if india_multi_strategy else
+                             US_INTRADAY_SETUPS if us_multi_strategy else ())
+    if additional_strategies:
+        orb = registered_research_strategies.get("orb_vwap")
+        if not isinstance(orb, OrbVwapStrategy):
+            raise ConfigurationError("Multi-strategy paper requires its configured ORB/VWAP baseline")
+        registered_research_strategies.update(
+            {name: IndiaIntradayStrategy(name, orb.config) for name in additional_strategies})
     paper_version_registry = dict(registered_research_strategies)
     candidate_assessment = (
         create_candidate_assessment_service(
@@ -798,6 +954,9 @@ def _build_context(
         )
         if research_analyst is not None else None
     )
+    if synthetic_us and candidate_assessment is not None:
+        candidate_assessment.synthetic_intraday_momentum = lambda instrument, as_of: synthetic_us_intraday_momentum(
+            market_data, registry, instrument, as_of)
     autonomous_research = None
     if candidate_assessment is not None:
         autonomous_settings = parse_autonomous_research_settings(
@@ -806,11 +965,41 @@ def _build_context(
             default_asset_classes=tuple(AssetClass),
             default_strategies=tuple(registered_research_strategies),
         )
+        if additional_strategies:
+            autonomous_settings = replace(
+                autonomous_settings, strategy_allowlist=tuple(dict.fromkeys(
+                    (*autonomous_settings.strategy_allowlist, *additional_strategies))))
         autonomous_research = AutonomousResearchService(
             scanner, candidate_research, candidate_assessment,
             store.autonomous_research, registry, autonomous_settings,
             clock=now,
         )
+        if (env.get("PAPER_SHORTLIST_PROVIDER") or "").strip() == "codex_subscription":
+            from ..core.ai.codex_shortlist import CodexShortlist
+
+            autonomous_research.codex_shortlist = CodexShortlist(
+                timeout_seconds=int(env.get("PAPER_CODEX_TIMEOUT_SECONDS", "120")),
+                use_paper_learning=not (real_market_us or real_market_india))
+    def india_setup_economics(instrument: Instrument, signal: Signal) -> dict[str, float] | None:
+        entry, stop, target = signal.entry_price, signal.stop_loss, signal.take_profit
+        if entry is None or stop is None or target is None or entry <= 0:
+            return None
+        buy = signal.intent is TradeIntent.BUY
+        slippage = (US_PAPER_FRICTION_BPS if us_multi_strategy else settings.risk.max_slippage_bps) / 10_000
+        fill = entry * (1 + slippage if buy else 1 - slippage)
+        if not (stop < fill < target if buy else target < fill < stop):
+            return None
+        quantity = min(max_qty, int(max_notional / fill))
+        quantity -= quantity % instrument.lot_size
+        if not instrument.is_valid_order_quantity(quantity):
+            return None
+        return paper_entry_economics(
+            quantity, fill, target, stop, buy=buy, slippage=slippage,
+            fee_estimator=(us_paper_fee if us_multi_strategy else
+                           lambda qty, price, sell: synthetic_cnc_fee(
+                               qty, price, OrderSide.SELL if sell else OrderSide.BUY)),
+            stop_stress_bps=0 if us_multi_strategy else india_stop_stress)
+
     signal_generation = SignalGenerationService(
         market_data,
         store.autonomous_research,
@@ -824,6 +1013,7 @@ def _build_context(
         settings=parse_signal_generation_settings(
             env.get("SIGNAL_GENERATION_SETTINGS")),
         clock=now,
+        india_setup_economics=india_setup_economics if additional_strategies else None,
     )
     trade_proposals = TradeProposalService(
         autonomous_repository=store.autonomous_research,
@@ -845,10 +1035,95 @@ def _build_context(
             max_market_data_age=signal_generation.settings.max_market_data_age,
         ),
         clock=now,
-        india_paper_charge_gate=_env_bool(env, "INDIA_SYNTHETIC_PAPER", False),
-        india_paper_same_session_estimate=synthetic_india and _exploratory_from_env(env),
+        india_paper_charge_gate=india_paper,
+        india_paper_same_session_estimate=india_paper and _exploratory_from_env(env),
         india_paper_slippage_bps=settings.risk.max_slippage_bps,
+        proposal_submission=store.proposal_submissions.get,
+        minimum_net_reward_risk=india_min_net_rr,
+        stop_stress_bps=india_stop_stress,
+        remaining_daily_loss=india_remaining_daily_loss if allocation else None,
+        count_opening_trades=count_opening_trades,
     )
+    if autonomous_research is not None and autonomous_research.codex_shortlist is None \
+            and synthetic_india and execution_market == "IN" and (
+            env.get("AI_BASE_URL") or "").strip().rstrip("/") == "https://api.openai.com/v1":
+        from ..core.ai.india_web_research import research_candidates
+        from ..core.ai.market_audit_learning import audit_learning_receipt
+
+        web_key = get_secret("AI_API_KEY", env)
+        objective_raw = (env.get("INDIA_PAPER_DESIRED_DAILY_PROFIT_INR") or "").strip()
+        objective = None
+        if objective_raw:
+            try:
+                objective = float(objective_raw)
+                if not isfinite(objective) or objective < 0:
+                    raise ValueError
+            except ValueError:
+                raise ConfigurationError([
+                    "INDIA_PAPER_DESIRED_DAILY_PROFIT_INR must be a finite nonnegative amount"
+                ]) from None
+        reference = next((instrument for instrument in instruments.values()
+                          if instrument.market == "IN" and instrument.exchange == "XNSE"), None)
+        if web_key is not None and reference is not None:
+            def capital_context(as_of: datetime) -> dict[str, Any]:
+                audit_receipt = audit_learning_receipt(as_of)
+                account = trade_proposals._account_context(reference, as_of, include_market_stats=False)
+                if isinstance(account, str):
+                    raise RuntimeError("India research cash reservations could not be verified")
+                maximum = min(sizing_limits.max_order_notional, limits.max_order_notional)
+                available = account["available_cash"]
+                indicative_notional = min(maximum, available)
+                fees = None
+                if indicative_notional > 0:
+                    if trade_proposals.india_paper_same_session_estimate:
+                        fees = sum(estimate_cnc_leg(1, indicative_notional, sell=sell,
+                                                    delivery=False, conservative=False)
+                                   for sell in (False, True))
+                    else:
+                        fees = sum(stress_cnc_leg(1, indicative_notional, sell=sell) for sell in (False, True))
+                orb = signal_generation.strategies.get("orb_vwap")
+                return {
+                    **(allocation.as_mapping() if allocation else {
+                        "allocated_investment_capital_inr": float(env["PAPER_STARTING_CASH"]),
+                    }),
+                    "available_cash_inr": round(available, 2),
+                    "maximum_investment_per_trade_inr": maximum,
+                    "desired_daily_profit_inr": objective,
+                    "audit_learning_ids": audit_receipt["ids"] if audit_receipt else [],
+                    "audit_learning_receipt": audit_receipt,
+                    "slippage_bps_per_leg": settings.risk.max_slippage_bps,
+                    "illustrative_notional_inr": round(indicative_notional, 2),
+                    "illustrative_round_trip_charges_inr": round(fees, 2) if fees is not None else None,
+                    "short_execution_enabled": bool(getattr(getattr(orb, "config", None), "allow_short", False)),
+                    "synthetic_strategy_lessons": {
+                        "evidence": "SYNTHETIC_PAPER_ONLY",
+                        "use": "Execution and cost observations only. Market rankings require independent news and market evidence.",
+                        "strategies": [
+                            {"strategy": row["strategy_id"], "closed_trades": row["trade_count"],
+                             "expectancy_inr": round(row["expectancy"], 2),
+                             "win_rate": row["win_rate"], "profit_factor": row["profit_factor"],
+                             "exit_reasons": row["exit_reasons"], "sample_status": row["sample_status"]}
+                            for row in outcome_feedback.performance(as_of, by_strategy=True)
+                            if row["market"] == "IN" and row["strategy_id"] in registered_research_strategies
+                        ],
+                    },
+                    "recent_synthetic_paper_outcomes": [
+                        {"symbol": row["instrument_id"], "side": row["side"],
+                         "strategy": (row.get("attribution") or {}).get("strategy_id"),
+                         "closed_at": row["closed_at"], "exit_reasons": row["exit_reasons"],
+                         "booked_net_inr": round(row["net_pnl"], 2),
+                         "expected_net_inr": row.get("expected_net_pnl"),
+                         "recorded_slippage_inr": round(row["slippage"], 2)}
+                        for row in store.paper_outcomes.recent(10)
+                        if row.get("market") == "IN" and datetime.fromisoformat(row["closed_at"]) <= as_of
+                        and datetime.fromisoformat(row["known_at"]) <= as_of
+                    ],
+                }
+
+            autonomous_research.india_web_capital_context = capital_context
+            autonomous_research.india_web_research = lambda symbols, as_of, **kwargs: research_candidates(
+                symbols, as_of, api_key=web_key.reveal(),
+                verify_evidence_time=_env_bool(env, "INDIA_PAPER_VERIFY_RESEARCH_TIMES", False), **kwargs)
     health.register_check("market_data_provider", lambda: CheckResult(
         market_data.breaker_state != "OPEN",
         f"{market_data.name} circuit {market_data.breaker_state.lower()}"))
@@ -917,7 +1192,9 @@ def _build_context(
         quotes=quotes,
         market_stats=market_stats, sector_of=sector_of, store=store, gate=gate,
         strategy_approval=strategies.check_live, provenance_source=paper_version_info,
-        sizing_limits=sizing_limits, clock=now, paper_strategy_gate=paper_strategy_gate)
+        sizing_limits=sizing_limits, clock=now, paper_strategy_gate=paper_strategy_gate,
+        allocation_account=trade_proposals._account_context if allocation else None,
+        count_opening_trades=count_opening_trades)
     max_execution_data_age = timedelta(
         seconds=settings.max_market_data_age_seconds)
     paper_proposal_execution = PaperProposalExecutionService(
@@ -931,6 +1208,7 @@ def _build_context(
         max_age=max_execution_data_age,
         clock=now,
         quote_provider=market_data.name,
+        validate_india_bracket=india_paper,
     )
     paper_position_manager = PaperPositionManager(
         store=store,
@@ -994,16 +1272,22 @@ def _build_context(
         if news_evidence_producer is not None:
             market_intelligence = MarketIntelligenceOrchestrator(research_pipeline)
     recovery = RecoveryManager(store=store, order_manager=order_manager, portfolio=portfolio,
-                               broker=broker, gate=gate, clock=now)
+                               broker=broker, gate=gate, clock=now,
+                               execution_boundary=paper.paper_monitoring)
     # connects the broker, restores orders, and halts entries on any discrepancy
     recovery.recover()
+    if india_paper and broker.durable_execution:
+        paper_position_manager.reconcile_execution = recovery.reconcile_interrupted_paper_execution
     india_readiness = IndiaPaperReadiness(
         execution_market=execution_market, instruments=instruments, markets=registry,
         portfolio=portfolio, provider=market_data, recovery=recovery,
         starting_cash_explicit=bool((env.get("PAPER_STARTING_CASH") or "").strip()), clock=now,
         synthetic_paper_feed=synthetic_india and isinstance(raw_market_data, MockProvider)
         and raw_market_data.synthetic_india,
-        synthetic_paper_ids=frozenset(nifty50_definition.instrument_ids if nifty50_definition else ()))
+        synthetic_paper_ids=frozenset(nifty50_definition.instrument_ids if nifty50_definition else ()),
+        upstox_paper_ids=frozenset(instruments) if real_market_india else frozenset(),
+        upstox_quote_ready=(lambda iid: raw_market_data.execution_book(iid) is not None)
+        if real_market_india else None)
     logger.info("paper worker scope configured", execution_market=execution_market,
                 base_currency=settings.base_currency, scheduling_scope="SINGLE_MARKET",
                 paper_auto_loop=env.get("PAPER_AUTO_LOOP", "false"))
@@ -1032,6 +1316,8 @@ def _build_context(
         continuity_instrument = _us_continuity_instrument(
             store, instruments, universe_provider, continuity_universe)
         us_monitoring.continuity_instrument_id = continuity_instrument.instrument_id
+    elif india_paper and execution_market == "IN":
+        continuity_instrument = instruments.get("XNSE:RELIANCE")
     paper_loop = _paper_loop_from_env(
         env, personal_research_mode=personal_research_mode,
         cycles=autonomous_paper_trading, positions=paper_position_manager,
@@ -1049,12 +1335,14 @@ def _build_context(
             paper_loop.entry_readiness_check = ai_entry_readiness
         autonomous_paper_trading.session_shortlists = True
         paper_loop.progressive_india_research = (
-            execution_market == "IN" and synthetic_india
+            execution_market == "IN" and india_paper
             and autonomous_paper_trading.exploratory
             and paper_loop.settings.universe_id == "IN_NIFTY50")
-        if synthetic_us and autonomous_paper_trading.exploratory:
-            if not isinstance(raw_market_data, MockProvider):
+        if (synthetic_us or real_market_us) and autonomous_paper_trading.exploratory:
+            if synthetic_us and not isinstance(raw_market_data, MockProvider):
                 raise ConfigurationError("US synthetic paper requires the mock provider")
+            if real_market_us and us_monitoring is None:
+                raise ConfigurationError("US real-market paper requires the quota-aware Twelve Data monitor")
             universe = paper_loop.settings.universe_id
             _, members = universe_provider.get_universe(universe)
             paper_loop.settings = replace(
@@ -1067,28 +1355,26 @@ def _build_context(
             autonomous_research.settings = replace(autonomous_research.settings, max_candidates=None)
             candidate_research.settings = replace(candidate_research.settings, max_candidates=None)
             paper_loop.paper_execution_reconciled = lambda: recovery.execution_ready
-            def no_simulator_fee(qty, price, sell):
-                return 0.0
-
             entry_check = IndiaPaperEntryCheck(
                 store=store, signals=signal_generation, provider=market_data,
                 instruments=instruments, markets=registry, clock=now, market="US",
                 validity=timedelta(minutes=15), flatten_minutes=paper_loop.settings.eod_flatten_minutes,
-                slippage_bps=0.0, fee_estimator=no_simulator_fee, risk_cutoff=end)
+                slippage_bps=US_PAPER_FRICTION_BPS, fee_estimator=us_paper_fee, risk_cutoff=end)
             broker.pending_entry_check = entry_check
             paper_position_manager.pending_entry_check = entry_check
             paper_position_manager.cancel_pending_entry = broker.cancel_order
             orb = registered_research_strategies.get("orb_vwap")
+        if synthetic_us and autonomous_paper_trading.exploratory:
             paper_loop.india_shadow = IndiaPaperShadow(
                 audit=store.audit, provider=market_data, analyst=research_analyst,
                 instruments={item.instrument_id: item for item in members}, market="US",
-                slippage_bps=0.0, clock=now, max_notional=limits.max_order_notional,
-                max_quantity=limits.max_position_quantity, fee_estimator=no_simulator_fee,
+                slippage_bps=US_PAPER_FRICTION_BPS, clock=now, max_notional=limits.max_order_notional,
+                max_quantity=limits.max_position_quantity, fee_estimator=us_paper_fee,
                 strategy_config=orb.config if orb is not None else None,
                 session_facts=lambda day: paper_session_facts(
                     store, day, zone="America/New_York", universe=universe, currency="USD"))
             candidate_assessment.synthetic_shadow_history = paper_loop.india_shadow.prior_learning
-        if paper_loop.progressive_india_research and raw_market_data.name == "mock":
+        if paper_loop.progressive_india_research and (real_market_india or raw_market_data.name == "mock"):
             paper_loop.paper_execution_reconciled = lambda: recovery.execution_ready
             try:
                 validity = int(env.get("INDIA_PAPER_PENDING_ENTRY_MINUTES", "15"))
@@ -1101,10 +1387,13 @@ def _build_context(
                 instruments=instruments, markets=registry, clock=now,
                 validity=timedelta(minutes=validity),
                 flatten_minutes=paper_loop.settings.eod_flatten_minutes,
-                slippage_bps=settings.risk.max_slippage_bps, risk_cutoff=end)
+                slippage_bps=settings.risk.max_slippage_bps, risk_cutoff=end,
+                minimum_net_reward_risk=india_min_net_rr, stop_stress_bps=india_stop_stress,
+                remaining_daily_loss=india_remaining_daily_loss)
             broker.pending_entry_check = entry_check
             paper_position_manager.pending_entry_check = entry_check
             paper_position_manager.cancel_pending_entry = broker.cancel_order
+        if paper_loop.progressive_india_research and synthetic_india and raw_market_data.name == "mock":
             paper_loop.india_shadow = IndiaPaperShadow(
                 audit=store.audit, provider=raw_market_data, analyst=research_analyst,
                 instruments={key: instrument for key, instrument in instruments.items()
@@ -1112,9 +1401,11 @@ def _build_context(
                 slippage_bps=settings.risk.max_slippage_bps, clock=now,
                 session_facts=lambda day: paper_session_facts(store, day))
             candidate_assessment.synthetic_shadow_history = paper_loop.india_shadow.prior_learning
-        autonomous_paper_trading.entry_permission = paper_loop.entry_blocker
+        if india_paper:
+            paper_loop.entry_account_check = broker.cumulative_entry_blocker
+        autonomous_paper_trading.entry_permission = paper_loop.submission_blocker
         autonomous_paper_trading.operational_status = lambda: {
-            "entry_pause_reason": paper_loop.entry_blocker(),
+            "entry_pause_reason": paper_loop.submission_blocker(),
             "monitoring_capacity": us_monitoring.status() if us_monitoring is not None else None,
             "protective_monitor": (
                 paper_loop.protective_monitor.status() if paper_loop.protective_monitor is not None else None),
@@ -1164,8 +1455,17 @@ def _build_context(
         paper_loop.record_failure = record_loop_failure
         protective_monitor = paper_loop.protective_monitor
         if protective_monitor is not None:
+            def protection_health() -> CheckResult:
+                status = protective_monitor.status()
+                state = status["state"]
+                failed = status["enabled"] and (state in {"STALLED", "STALE", "STOPPED"}
+                    or (state == "FAILED" and status["consecutive_failures"] >= 2))
+                return CheckResult(not failed, state)
+
+            health.register_check("protection", protection_health)
+
             def paper_entry_blocker() -> str | None:
-                return paper_loop.entry_blocker()
+                return paper_loop.submission_blocker()
 
             def paper_monitoring_check() -> dict[str, Any]:
                 reason = paper_entry_blocker()
@@ -1210,7 +1510,7 @@ def _build_context(
             provider=market_data.name)
         candidate_assessment.decision_snapshot = prospective.snapshot
         if paper_loop is not None:
-            paper_loop.reconcile_evidence = prospective.reconcile
+            paper_loop.reconcile_advisory_evidence = prospective.reconcile
         strategy_ranking = StrategyRankingService(store, outcome_feedback, clock=now)
         strategy_ranking.strategy_source = lambda: registered_research_strategies
         candidate_assessment.outcome_feedback = strategy_ranking.evidence
@@ -1659,7 +1959,7 @@ def _paper_loop_from_env(
             positions=positions, markets=markets, market=market,
             flatten_minutes=loop_settings.eod_flatten_minutes,
             settings=monitor_settings, clock=clock,
-            continuity_probe=continuity_probe if market == "US" else None)
+            continuity_probe=continuity_probe)
         return PaperTradingLoop(cycles=cycles, positions=positions, gate=gate,
                                 markets=markets, settings=loop_settings, clock=clock,
                                 protective_monitor=monitor)

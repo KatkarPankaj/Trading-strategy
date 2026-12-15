@@ -198,7 +198,11 @@ class PaperBroker(BrokerAdapter):
         fee_estimator: Callable[[int, float, OrderSide], float] | None = None,
         cumulative_loss_limit_inr: float | None = None,
         daily_loss_limit_inr: float | None = None,
+        max_opening_trades_per_day: int | None = None,
         max_entry_notional_inr: float | None = None,
+        max_entry_gross_exposure_inr: float | None = None,
+        entry_cash_reserve_inr: float | None = None,
+        daily_loss_override: Callable[[datetime], float | None] | None = None,
         clock: Callable[[], datetime] | None = None,
         market_status_fn: Callable[[str], bool] | None = None,
         execution_repository: object | None = None,
@@ -222,12 +226,24 @@ class PaperBroker(BrokerAdapter):
         if any(limit is not None and (
                 portfolio.base_currency != "INR" or not 0 < limit < float("inf"))
                 for limit in (cumulative_loss_limit_inr, daily_loss_limit_inr,
-                              max_entry_notional_inr)):
-            raise BrokerConfigError("A fixed INR loss limit requires an INR portfolio and positive finite limit")
+                              max_entry_notional_inr, max_entry_gross_exposure_inr)):
+            raise BrokerConfigError("Fixed INR limits require an INR portfolio and positive finite amounts")
+        if entry_cash_reserve_inr is not None and (
+                portfolio.base_currency != "INR" or not 0 <= entry_cash_reserve_inr < float("inf")):
+            raise BrokerConfigError("The INR cash reserve must be a nonnegative finite amount")
         self._cumulative_loss_limit_inr = cumulative_loss_limit_inr
         self._daily_loss_limit_inr = daily_loss_limit_inr
+        if max_opening_trades_per_day is not None and (
+                isinstance(max_opening_trades_per_day, bool)
+                or not isinstance(max_opening_trades_per_day, int) or max_opening_trades_per_day < 1):
+            raise BrokerConfigError("Opening-trade limit must be a positive integer")
+        self._max_opening_trades_per_day = max_opening_trades_per_day
+        self._daily_loss_override = daily_loss_override
         self._max_entry_notional_inr = max_entry_notional_inr
+        self._max_entry_gross_exposure_inr = max_entry_gross_exposure_inr
+        self._entry_cash_reserve_inr = entry_cash_reserve_inr
         self.pending_entry_check = None
+        self.execution_book = None
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._market_open = market_status_fn or (
             lambda market: True)  # paper default: always open
@@ -257,15 +273,24 @@ class PaperBroker(BrokerAdapter):
         if not self._connected:
             raise BrokerDisconnected("paper broker is not connected")
 
-    def _entry_loss_blocker(self, order: ManagedOrder) -> str | None:
-        if order.trade_intent not in {TradeIntent.BUY, TradeIntent.SHORT_SELL}:
-            return None
+    def cumulative_entry_blocker(self) -> str | None:
         limit = self._cumulative_loss_limit_inr
         if limit is not None and self._pf.fees - self._pf.realized_pnl >= limit:
             return "PAPER_CUMULATIVE_LOSS_LIMIT_REACHED"
-        daily = self._daily_loss_limit_inr
+        return None
+
+    def _entry_loss_blocker(self, order: ManagedOrder, *, continuation: bool = False) -> str | None:
+        if order.trade_intent not in {TradeIntent.BUY, TradeIntent.SHORT_SELL}:
+            return None
+        if reason := self.cumulative_entry_blocker():
+            return reason
+        override = self._daily_loss_override(self._clock()) if self._daily_loss_override is not None else None
+        daily = self._daily_loss_limit_inr if override is None else override
         if daily is not None and self._pf.daily_pnl <= -daily:
             return "PAPER_DAILY_LOSS_LIMIT_REACHED"
+        limit = self._max_opening_trades_per_day
+        if limit is not None and not continuation and self._pf.opening_trade_count(self._clock()) >= limit:
+            return "MAX_TRADES_PER_DAY_EXCEEDED"
         return None
 
     # ---- account ----
@@ -495,6 +520,12 @@ class PaperBroker(BrokerAdapter):
         if price is None or not self._quote_is_fresh(rec.order.instrument_id):
             return
         buy = rec.order.side is OrderSide.BUY
+        last_trade = price
+        if self.execution_book is not None:
+            book = self.execution_book(instrument.instrument_id)
+            if book is None:
+                return
+            price = book[1] if buy else book[0]
         kind = rec.order.order_type
         if kind is OrderType.MARKET:
             trigger = True
@@ -503,10 +534,10 @@ class PaperBroker(BrokerAdapter):
             trigger = price <= rec.limit_price if buy else price >= rec.limit_price
         else:
             # type: ignore[operator]
-            trigger = price >= rec.stop_price if buy else price <= rec.stop_price
+            trigger = last_trade >= rec.stop_price if buy else last_trade <= rec.stop_price
         if not trigger:
             return
-        if blocker := self._entry_loss_blocker(rec.order):
+        if blocker := self._entry_loss_blocker(rec.order, continuation=rec.filled > 0):
             rec.status, rec.error = OrderStatus.REJECTED, blocker
             if persist:
                 self._save_rec(rec)
@@ -529,12 +560,29 @@ class PaperBroker(BrokerAdapter):
             if persist:
                 self._save_rec(rec)
             return
+        if (self._max_entry_gross_exposure_inr is not None
+                and rec.order.trade_intent in {TradeIntent.BUY, TradeIntent.SHORT_SELL}
+                and self._pf.gross_exposure + fill_price * qty >
+                min(self._max_entry_gross_exposure_inr, self._pf.equity)):
+            rec.status, rec.error = OrderStatus.REJECTED, "PAPER_ENTRY_FILL_EXCEEDS_GROSS_EXPOSURE_LIMIT"
+            if persist:
+                self._save_rec(rec)
+            return
+        fee = (self._fee_estimator(qty, fill_price, rec.order.side)
+               if self._fee_estimator is not None else self._fee_rate * fill_price * qty)
+        if (self._entry_cash_reserve_inr is not None
+                and rec.order.trade_intent in {TradeIntent.BUY, TradeIntent.SHORT_SELL}
+                and fill_price * qty + fee > self._pf.cash_base
+                - self._pf.short_cash_reserve(instrument.currency) - self._entry_cash_reserve_inr):
+            rec.status, rec.error = OrderStatus.REJECTED, "PAPER_ENTRY_FILL_EXCEEDS_AVAILABLE_TRADING_CASH"
+            if persist:
+                self._save_rec(rec)
+            return
         try:
             self._pf.apply_fill(
                 instrument, rec.order.side, qty, fill_price, self._clock(),
-                fee=(self._fee_estimator(qty, fill_price, rec.order.side)
-                     if self._fee_estimator is not None else self._fee_rate * fill_price * qty),
-                slippage=abs(fill_price - price) * qty,
+                fee=fee,
+                slippage=abs(fill_price - last_trade) * qty,
                 client_order_id=rec.order.client_order_id,
                 fill_sequence=rec.fill_events + 1)
         except PortfolioError as exc:

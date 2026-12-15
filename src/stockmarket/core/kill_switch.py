@@ -210,8 +210,14 @@ class AutoTriggerMonitor:
         unexpected = sorted(self._unexpected())
         if unexpected:
             out.append(("UNEXPECTED_POSITION", ", ".join(unexpected)))
-        if self._health.report()["status"] == "DOWN":
-            out.append(("SYSTEM_HEALTH_FAILURE", "health report is DOWN"))
+        report = self._health.report()
+        if report["status"] == "DOWN":
+            failed = sorted(name for name, check in report.get("checks", {}).items()
+                            if name in {"database", "broker", "protection"} and not check["healthy"])
+            detail = "health report is DOWN"
+            if failed:
+                detail += ": " + ", ".join(failed)
+            out.append(("SYSTEM_HEALTH_FAILURE", detail))
         return out
 
     def run_once(self) -> KillSwitchEvent | None:

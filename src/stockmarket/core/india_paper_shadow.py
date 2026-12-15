@@ -17,10 +17,11 @@ def paper_session_facts(store, day, *, zone="Asia/Kolkata", universe="IN_NIFTY50
               (start + timedelta(days=1)).astimezone(timezone.utc).isoformat())
     with store.db.read_snapshot():
         fills = store.db.query(
-            "SELECT COUNT(*) AS fills, COALESCE(SUM(fee), 0) AS fees, "
-            "COALESCE(SUM(realized_pnl), 0) AS gross FROM fills WHERE timestamp >= ? AND timestamp < ?", bounds)[0]
-        trades = store.db.query(
-            "SELECT COUNT(*) AS n FROM paper_outcomes WHERE closed_at >= ? AND closed_at < ?", bounds)[0]["n"]
+            "SELECT COUNT(*) AS fills FROM fills WHERE timestamp >= ? AND timestamp < ?", bounds)[0]
+        outcomes = store.db.query(
+            "SELECT payload FROM paper_outcomes WHERE closed_at >= ? AND closed_at < ?", bounds)
+        completed = [json.loads(row["payload"]) for row in outcomes]
+        completed = [trade for trade in completed if trade["currency"] == currency]
         rows = store.db.query("""
             SELECT c.status, COUNT(*) AS n FROM autonomous_paper_cycle_candidates c
             JOIN autonomous_paper_cycles r USING (run_id)
@@ -33,9 +34,9 @@ def paper_session_facts(store, day, *, zone="Asia/Kolkata", universe="IN_NIFTY50
             WHERE r.universe_id = ? AND e.event_type = 'CANDIDATE_FAILED'
             AND e.timestamp >= ? AND e.timestamp < ?
             """, (universe, *bounds))[0]["n"]
-    return {"fills": fills["fills"], "completed_trades": trades,
-            f"charges_{currency.lower()}": round(fills["fees"], 2),
-            f"realized_net_{currency.lower()}": round(fills["gross"] - fills["fees"], 2),
+    return {"fills": fills["fills"], "completed_trades": len(completed),
+            f"charges_{currency.lower()}": round(sum(trade["fees"] for trade in completed), 2),
+            f"realized_net_{currency.lower()}": round(sum(trade["net_pnl"] for trade in completed), 2),
             "strategy_holds": sum(row["n"] for row in rows if row["status"] == "NON_ACTIONABLE"),
             "research_rejections": sum(row["n"] for row in rows if row["status"] == "RESEARCH_REJECTED"),
             "candidate_processing_errors": failures}
@@ -79,7 +80,7 @@ class IndiaPaperShadow:
                 elif event["action"] == f"{self.tag}_SHADOW_CLOSE_STARTED":
                     self.close_claimed = True
                 elif event["action"] == f"{self.tag}_SHADOW_SUMMARY":
-                    self.summary = payload
+                    self.summary = self._reconcile_legacy_summary(payload)
                 elif event["action"] == f"{self.tag}_SHADOW_LEARNING_SUPERSEDED" and self.summary:
                     self.summary = {**self.summary, "learning_status": "SUPERSEDED", "learning": None}
         if regular:
@@ -175,7 +176,7 @@ class IndiaPaperShadow:
                           "stops": sum(item["exit"]["reason"] == "STOP_OBSERVED" for item in outcomes)}
         facts = self.session_facts(self.day) if self.session_facts is not None else None
         data["ledger_facts"] = facts
-        data["learning_version"] = "ledger-grounded-v1"
+        data["learning_version"] = "ledger-grounded-v2"
         observations = {
             "REVIEW_DATA_QUALITY": "Review rejected price and evidence inputs against their source.",
             "REVIEW_SELECTION": "Compare shortlist decisions with sampled shadow results and strategy decisions.",
@@ -208,8 +209,7 @@ class IndiaPaperShadow:
             "thesis": (f"{counts['hypothetical_outcomes']} independent shadow outcomes, "
                        f"{counts['targets']} sampled targets and {counts['stops']} sampled stops."),
             "supporting_points": ([
-                f"Executed paper ledger: {facts['completed_trades']} completed trades, "
-                f"{facts['fills']} fills, {self.currency} {facts[f'realized_net_{self.currency.lower()}']:.2f} realized net.",
+                self._ledger_summary(facts),
                 f"{facts['strategy_holds']} strategy holds, {facts['research_rejections']} research "
                 f"rejection rows and {facts['candidate_processing_errors']} candidate processing errors.",
             ] if facts is not None else ["No executed-paper ledger statistics were supplied."]) + suggestions,
@@ -217,15 +217,30 @@ class IndiaPaperShadow:
         }
         return data
 
+    def _ledger_summary(self, facts):
+        net = facts[f"realized_net_{self.currency.lower()}"]
+        return (f"Executed paper ledger: {facts['completed_trades']} completed trades, "
+                f"{facts['fills']} fills, {self.currency} {net:.2f} realized net.")
+
+    def _reconcile_legacy_summary(self, result):
+        if (result.get("learning_version") != "ledger-grounded-v1" or self.session_facts is None
+                or result.get("ledger_facts") is None or not result.get("learning")):
+            return result
+        facts = self.session_facts(result["session"])
+        learning = result["learning"]
+        points = learning.get("supporting_points", [])
+        return {**result, "ledger_facts": facts, "learning_version": "ledger-grounded-v2",
+                "learning": {**learning, "supporting_points": [self._ledger_summary(facts), *points[1:]]}}
+
     def prior_learning(self):
         event = self.audit.latest((f"{self.tag}_SHADOW_SUMMARY", f"{self.tag}_SHADOW_LEARNING_SUPERSEDED"))
         if event is None:
             return None
         if event["action"] != f"{self.tag}_SHADOW_SUMMARY":
             return None
-        result = json.loads(event["payload"])
+        result = self._reconcile_legacy_summary(json.loads(event["payload"]))
         if (result.get("source") == "SYNTHETIC_SOFTWARE_TEST_ONLY"
-                and result.get("learning_version") == "ledger-grounded-v1"
+                and result.get("learning_version") == "ledger-grounded-v2"
                 and result.get("ledger_facts") is not None):
             return {"source": result["source"], "session": result["session"],
                     "learning": result.get("learning")}

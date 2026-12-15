@@ -1,5 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest import TestCase
@@ -165,6 +167,35 @@ class PreparedEntryTests(TestCase):
 
 
 class DatabaseIsolationTests(TestCase):
+    def test_file_snapshot_reader_does_not_wait_for_worker_transaction(self):
+        with TemporaryDirectory() as folder:
+            db = SQLiteDatabase(str(Path(folder) / "paper.db"), lock_timeout=.02)
+            entered, release = Event(), Event()
+            try:
+                db.execute("CREATE TABLE fixture (value INTEGER)")
+                db.execute("INSERT INTO fixture VALUES (1)")
+
+                def hold():
+                    with db.transaction():
+                        db.execute("INSERT INTO fixture VALUES (2)")
+                        entered.set()
+                        if not release.wait(5):
+                            raise RuntimeError("test transaction not released")
+
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    future = worker.submit(hold)
+                    try:
+                        self.assertTrue(entered.wait(5))
+                        with db.read_snapshot():
+                            self.assertEqual(db.query("SELECT value FROM fixture"), [{"value": 1}])
+                    finally:
+                        release.set()
+                    future.result(timeout=5)
+                self.assertEqual(db.query("SELECT value FROM fixture ORDER BY value"),
+                                 [{"value": 1}, {"value": 2}])
+            finally:
+                db.close()
+
     def test_contention_is_bounded_and_then_recovers(self):
         db = SQLiteDatabase(lock_timeout=.01)
         self.addCleanup(db.close)
@@ -180,8 +211,10 @@ class DatabaseIsolationTests(TestCase):
             future = worker.submit(hold)
             try:
                 self.assertTrue(entered.wait(5))
-                with self.assertRaisesRegex(DatabaseError, "DATABASE_LOCK_TIMEOUT"):
-                    db.query("SELECT 1")
+                with self.assertLogs("stockmarket.core.persistence.database", level="WARNING") as logged:
+                    with self.assertRaisesRegex(DatabaseError, "DATABASE_LOCK_TIMEOUT"):
+                        db.query("SELECT 1")
+                self.assertIn("waiting=query owner_operation=transaction", logged.output[0])
             finally:
                 release.set()
             future.result(timeout=5)

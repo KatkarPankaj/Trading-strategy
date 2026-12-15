@@ -201,12 +201,14 @@ class OrderManager:
         clock: Callable[[], datetime] | None = None,
         max_risk_decision_age: timedelta = timedelta(seconds=60),
         on_change: Callable[[ManagedOrder, OrderEvent], None] | None = None,
+        reconcile_paper_entry_cancellations: bool = False,
     ) -> None:
         if max_risk_decision_age <= timedelta(0):
             raise ValueError("max_risk_decision_age must be positive")
         # Called after every transition, before the next step; used for write-ahead persistence.
         self.on_change = on_change
         self._gateway = gateway
+        self._reconcile_paper_entry_cancellations = reconcile_paper_entry_cancellations
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._max_age = max_risk_decision_age
         self._orders: dict[str, ManagedOrder] = {}
@@ -366,9 +368,24 @@ class OrderManager:
                     order.filled_quantity
                 price = (status.average_fill_price *
                          status.filled_quantity - previous) / delta
-                return self.apply_fill(client_order_id, delta, price)
-            if status.status is OrderStatus.CANCELLED and order.status is OrderStatus.CANCEL_PENDING:
-                return self.confirm_cancel(client_order_id)
+                order = self.apply_fill(client_order_id, delta, price)
+                if not self._reconcile_paper_entry_cancellations or order.is_terminal:
+                    return order
+            if status.status is OrderStatus.CANCELLED:
+                if (self._reconcile_paper_entry_cancellations
+                        and order.trade_intent in {TradeIntent.BUY, TradeIntent.SHORT_SELL}
+                        and order.instrument_id.startswith("XNSE:")
+                        and status.client_order_id == order.client_order_id
+                        and status.broker_order_id == order.broker_order_id
+                        and status.filled_quantity == order.filled_quantity):
+                    if OrderStatus.CANCEL_PENDING in TRANSITIONS[order.status]:
+                        order = self._move(order, OrderStatus.CANCEL_PENDING,
+                                           detail="simulator reported entry cancellation")
+                    if order.status is OrderStatus.CANCEL_PENDING:
+                        return self._move(order, OrderStatus.CANCELLED, detail="simulator confirmed",
+                                          error=status.error)
+                if order.status is OrderStatus.CANCEL_PENDING:
+                    return self.confirm_cancel(client_order_id)
             return order
 
     def confirm_cancel(self, client_order_id: str) -> ManagedOrder:

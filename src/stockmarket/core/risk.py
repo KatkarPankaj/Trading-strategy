@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, time, timedelta, timezone
 from enum import Enum
 from math import isclose, isfinite
-from typing import Any
+from typing import Any, Callable
 from uuid import UUID
 
 from .models import (
@@ -24,7 +24,7 @@ from .models import (
     TradingStatus,
 )
 from .market_session import MarketSession
-from .risk_portfolio import PortfolioRiskLimits, check_portfolio_limits
+from .risk_portfolio import PortfolioRiskLimits, PortfolioRiskState, check_portfolio_limits
 
 
 class OrderIntent(str, Enum):
@@ -190,6 +190,7 @@ class RiskEngine:
         self,
         limits: RiskLimits | None,
         portfolio_limits: PortfolioRiskLimits | None = None,
+        paper_daily_loss_override: Callable[[datetime], float | None] | None = None,
     ) -> None:
         if portfolio_limits is not None and not isinstance(
             portfolio_limits, PortfolioRiskLimits
@@ -197,6 +198,7 @@ class RiskEngine:
             raise TypeError("portfolio_limits must be a PortfolioRiskLimits")
         self._limits = limits
         self._portfolio_limits = portfolio_limits
+        self._paper_daily_loss_override = paper_daily_loss_override
 
     @property
     def limits(self) -> RiskLimits | None:
@@ -712,8 +714,16 @@ class RiskEngine:
                 context,
             )
         if self._portfolio_limits is not None:
+            portfolio_limits = self._portfolio_limits
+            override = (self._paper_daily_loss_override(context.assessed_at)
+                        if self._paper_daily_loss_override is not None else None)
+            if override is not None and isinstance(context.portfolio, PortfolioRiskState):
+                opening_equity = context.portfolio.equity - context.portfolio.daily_pnl
+                if opening_equity > 0:
+                    portfolio_limits = replace(portfolio_limits,
+                                               max_daily_loss_pct=min(1.0, override / opening_equity))
             breach = check_portfolio_limits(
-                self._portfolio_limits,
+                portfolio_limits,
                 context.portfolio,
                 order,
                 reference_price=float(context.reference_price),

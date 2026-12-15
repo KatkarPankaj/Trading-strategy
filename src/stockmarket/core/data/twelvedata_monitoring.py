@@ -404,6 +404,7 @@ class USMonitoringFeed(MarketDataProvider):
             if not valid or advances < 2 or iid in errors:
                 blockers.append("US_POSITION_FEED_STALE_MISSING_OR_NOT_ESTABLISHED")
         connected = success is not None and timedelta(0) <= now - success <= self.max_age and not failure
+        newest_quote = max((quote.timestamp for quote, _ in quotes.values()), default=None)
         established = any(
             count >= 2 and iid in quotes and validate_quote(quotes[iid][0], now, self.max_age).ok
             for iid, (_, count) in observations.items())
@@ -429,6 +430,9 @@ class USMonitoringFeed(MarketDataProvider):
                           "required_configured_symbol_slots": slots,
                           "subscription_credits_per_symbol": None, "available_symbol_slots": None},
             "connectivity": "RECENT_VALID_QUOTE" if connected else "UNKNOWN_OR_UNAVAILABLE",
+            "data_kind": "ACTUAL_MARKET_ONE_MINUTE_BAR",
+            "latest_source_timestamp": newest_quote.isoformat() if newest_quote is not None else None,
+            "latest_source_age_seconds": (now - newest_quote).total_seconds() if newest_quote is not None else None,
             "last_valid_received_at": success.isoformat() if success else None,
             "last_error": failure, "monitoring_capacity_verified": not blockers,
             "protective_monitor": {

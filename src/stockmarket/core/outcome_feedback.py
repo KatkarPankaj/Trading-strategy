@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 from math import isclose, isfinite, sqrt
 from statistics import mean, stdev
@@ -142,16 +142,20 @@ class OutcomeFeedbackService:
             "gross_pnl": 0.0, "fees": 0.0, "slippage": 0.0,
         }
 
-    def performance(self, as_of: datetime) -> list[dict[str, Any]]:
+    def performance(self, as_of: datetime, *, by_strategy: bool = False) -> list[dict[str, Any]]:
         groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for outcome in self.store.paper_outcomes.available(as_of):
-            key = json.dumps([outcome["market"], outcome["currency"], outcome["attribution"],
-                              outcome["attribution_status"]], sort_keys=True)
+            attribution = outcome["attribution"]
+            if by_strategy:
+                attribution = {"strategy_id": attribution.get("strategy_id")}
+            key = json.dumps([outcome["market"], outcome["currency"], attribution,
+                              "COMBINED" if by_strategy else outcome["attribution_status"]], sort_keys=True)
             groups[key].append(outcome)
         results = []
         for key, outcomes in sorted(groups.items()):
             market, currency, attribution, status = json.loads(key)
             pnls = [o["net_pnl"] for o in outcomes]
+            fully_attributed = all(o["attribution_status"] == "COMPLETE" for o in outcomes)
             returns = [o["net_pnl"] / o["entry_notional"] for o in outcomes]
             count = len(pnls)
             wins = sum(p for p in pnls if p > 0)
@@ -165,11 +169,13 @@ class OutcomeFeedbackService:
             results.append({
                 **attribution, "market": market, "currency": currency,
                 "attribution_status": status, "trade_count": count,
-                "sample_status": "QUALIFIED_PAPER_SAMPLE" if count >= 30 and status == "COMPLETE"
+                "sample_status": "QUALIFIED_PAPER_SAMPLE" if count >= 30 and fully_attributed
                     else "INSUFFICIENT_EVIDENCE",
                 "win_rate": sum(p > 0 for p in pnls) / count,
                 "expectancy": mean(pnls), "gross_pnl": sum(o["gross_pnl"] for o in outcomes),
                 "fees": sum(o["fees"] for o in outcomes), "net_pnl": sum(pnls),
+                "exit_reasons": dict(Counter(reason for o in outcomes
+                                             for reason in set(o.get("exit_reasons") or ()))),
                 "profit_factor": wins / losses if losses else None,
                 "profit_factor_status": "DEFINED" if losses else "NO_LOSSES",
                 "max_closed_pnl_drawdown": drawdown,

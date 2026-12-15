@@ -172,12 +172,18 @@ class ResilientProvider:
     def get_market_status(self, market: str) -> MarketStatus:
         return self._call(lambda: self._p.get_market_status(market))
 
+    def upstox_status(self) -> dict | None:
+        return self._p.status() if self._p.name == "upstox" else None
+
     def close(self) -> None:
         with self._lifecycle_lock:
             self._closed = True
             self._pool.shutdown(wait=False, cancel_futures=True)
         if self._quote_lane is not None:
             self._quote_lane.close()
+        close_stream = getattr(self._p, "close", None)
+        if callable(close_stream):
+            close_stream()
 
     # ---- internals ----
     def _call(self, fn: Callable[[], Any]) -> Any:

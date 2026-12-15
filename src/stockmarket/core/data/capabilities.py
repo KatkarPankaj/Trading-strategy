@@ -72,6 +72,11 @@ PROVIDER_CAPABILITIES: Mapping[str, ProviderCapabilities] = {
         max_history={}, max_bars_per_request=5000,
         entitlement_note="exchange coverage and real-time access depend on the account plan; "
                          "set TWELVEDATA_ENTITLED_EXCHANGES to the MICs the plan includes"),
+    "upstox": ProviderCapabilities(
+        name="upstox", research_only=True, live_eligible=False, markets=frozenset({"IN"}),
+        exchanges=frozenset({"XNSE"}), intervals=frozenset({"1m", "5m", "15m", "30m", "1h", "1d"}),
+        streaming=True, credentials=("UPSTOX_ANALYTICS_TOKEN",), max_history={},
+        max_bars_per_request=None, entitlement_note="private local NSE equity paper evaluation"),
 }
 
 ENTITLEMENT_ENV = {"twelvedata": "TWELVEDATA_ENTITLED_EXCHANGES"}

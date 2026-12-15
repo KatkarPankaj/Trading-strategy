@@ -76,6 +76,66 @@ class ResearchNoteSchema(_Strict):
     data_gaps: list[str] = Field(default_factory=list, max_length=10)
 
 
+class TradeReviewSchema(_Strict):
+    recommendation: Literal["APPROVE", "WAIT", "REJECT"]
+    confidence: float = Field(ge=0, le=1, allow_inf_nan=False)
+    reasoning: str = Field(min_length=1, max_length=1000)
+    entry: float | None = Field(gt=0, allow_inf_nan=False)
+    target: float | None = Field(gt=0, allow_inf_nan=False)
+    stop: float | None = Field(gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _complete_bracket(self) -> TradeReviewSchema:
+        prices = (self.entry, self.target, self.stop)
+        if (self.recommendation == "APPROVE" or any(price is not None for price in prices)) \
+                and any(price is None for price in prices):
+            raise ValueError("a proposed bracket requires all three levels")
+        return self
+
+
+class ShadowOpportunity(_Strict):
+    instrument_id: str = Field(min_length=1, max_length=60)
+    direction: Literal["BUY", "SHORT_SELL"]
+    strategy: Literal["orb_vwap", "india_momentum", "india_trend_pullback", "india_range_reversion",
+                      "us_momentum", "us_trend_pullback", "us_range_reversion"]
+    entry_conditions: str = Field(min_length=1, max_length=400)
+    entry: float = Field(gt=0, allow_inf_nan=False)
+    target: float = Field(gt=0, allow_inf_nan=False)
+    stop: float = Field(gt=0, allow_inf_nan=False)
+    expected_move_pct: float = Field(gt=0, allow_inf_nan=False)
+    expected_net_inr: float | None = Field(allow_inf_nan=False)
+    expected_net_usd: float | None = Field(default=None, allow_inf_nan=False)
+    thesis: str = Field(min_length=1, max_length=600)
+    invalidation: str = Field(min_length=1, max_length=400)
+
+    @model_validator(mode="after")
+    def _directional_bracket(self) -> ShadowOpportunity:
+        ordered = (self.stop < self.entry < self.target if self.direction == "BUY"
+                   else self.target < self.entry < self.stop)
+        if not ordered:
+            raise ValueError("invalid directional bracket")
+        if (self.expected_net_inr is None) == (self.expected_net_usd is None):
+            raise ValueError("supply expected net in exactly one currency")
+        return self
+
+
+class ShadowDiscoverySchema(_Strict):
+    opportunities: list[ShadowOpportunity] = Field(max_length=3)
+
+
+class TradeLearningFinding(_Strict):
+    evidence_id: str = Field(min_length=1, max_length=80)
+    sample_size: int = Field(ge=0, strict=True)
+    finding: str = _Item
+
+
+class TradeLearningSchema(_Strict):
+    findings: list[TradeLearningFinding] = Field(max_length=8)
+    proposed_tests: list[Literal["ENTRY_TIMING", "COST_SENSITIVITY", "PRICE_EXCURSIONS",
+                                 "MATCHED_AI_RANKING", "REVIEW_ABSTENTION", "REGIME_CONDITIONING"]] = Field(max_length=5)
+    evidence_limits: list[Annotated[str, _Item]] = Field(max_length=8)
+
+
 class StrategyRankSchema(_Strict):
     strategy: str = Field(min_length=1, max_length=80)
     confidence: float = Field(ge=0, le=1, allow_inf_nan=False)
@@ -219,6 +279,33 @@ class StrategyProposalSchema(_Strict):
 
 
 TASKS: dict[str, tuple[type[_Strict], str]] = {
+    "shadow_opportunity_discovery": (
+        ShadowDiscoverySchema,
+        "Discover up to three synthetic opportunities using only supplied completed candle observations. "
+        "Specify the canonical instrument ID, direction, one existing strategy, measurable entry conditions, "
+        "entry, target, stop, expected percentage move, expected net in the supplied currency "
+        "at the supplied notional and costs (use null for the other currency), "
+        "thesis and invalidation. Abstain when evidence or remaining after-cost upside is insufficient. "
+        "All levels are hypotheses for deterministic verification. Do not use external facts or claim approval.",
+    ),
+    "trade_review": (
+        TradeReviewSchema,
+        "Review the supplied deterministic setup in a synthetic shadow experiment. Return APPROVE, WAIT "
+        "or REJECT with model-reported confidence and reasoning citing the supplied measurements. "
+        "Consider completed candles, momentum, volume, volatility, regime, relative strength, friction "
+        "and remaining room within the entry window. Prefer WAIT or REJECT if evidence is weak or "
+        "the remaining move is unlikely to cover costs. Entry, stop and target are hypothetical levels "
+        "only. Provide all three or use null for all three. Do not infer outcomes, use external facts, "
+        "invent missing inputs, suggest sizes or claim risk approval. An APPROVE is a shadow opinion.",
+    ),
+    "trade_learning": (
+        TradeLearningSchema,
+        "Analyze completed and rejected synthetic opportunities using the supplied evidence table. "
+        "Every finding must cite one exact evidence ID and copy its exact sample size. Use qualitative "
+        "findings and evidence limits without digits. Rejected opportunities have unknown counterfactual "
+        "P&L. Choose relevant offline test categories from the schema. Never claim live profitability, "
+        "tune on holdout data, relax limits or request trading changes.",
+    ),
     "stock_shortlist": (
         StockShortlistSchema,
         "Rank up to 25 of the supplied eligible instruments for potential research opportunity, "

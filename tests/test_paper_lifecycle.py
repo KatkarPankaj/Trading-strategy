@@ -239,6 +239,29 @@ class PaperProposalExecutionTests(TestCase):
             "ORDER_FILLED",
         )
 
+    def test_terminal_reconciliation_is_audited_once_and_requires_matching_fills(self):
+        from stockmarket.core.persistence.database import SQLiteDatabase
+        from stockmarket.core.persistence.repositories import Store
+        from stockmarket.core.persistence.migrations import migrate
+        from stockmarket.core.recovery import RecoveryManager
+
+        db = SQLiteDatabase()
+        self.addCleanup(db.close)
+        migrate(db)
+        store = Store(db)
+        finished = {"proposal_id": "amd", "client_order_id": "amd-order",
+                    "state": "ORDER_FILLED", "status": "FILLED", "error": None,
+                    "filled_quantity": 2, "durable_fill_quantity": 2}
+        incomplete = dict(finished, proposal_id="wrong-fill", durable_fill_quantity=1)
+        store.proposal_submissions.terminal_order_matches = lambda: [finished, incomplete]
+        recovery = RecoveryManager(store=store, order_manager=None, portfolio=None, broker=None, gate=None)
+        self.assertEqual(len(recovery._reconcile_terminal_proposals()), 1)
+        restored = RecoveryManager(store=Store(db), order_manager=None, portfolio=None, broker=None, gate=None)
+        restored._store.proposal_submissions.terminal_order_matches = lambda: [finished, incomplete]
+        self.assertEqual(restored._reconcile_terminal_proposals(), [])
+        self.assertEqual(len(store.audit.entries("amd")), 1)
+        self.assertEqual(store.audit.entries("wrong-fill"), [])
+
     def test_stale_proposal_is_rejected_before_claim_or_order(self):
         self.service.clock = lambda: NOW + timedelta(minutes=10)
         with self.assertRaisesRegex(PaperLifecycleError, "stale"):
@@ -248,6 +271,29 @@ class PaperProposalExecutionTests(TestCase):
                 sizing_mode="MANUAL_OVERRIDE",
                 quantity=5,
             )
+        self.trading.submit_signal.assert_not_called()
+        self.assertEqual(self.store.proposal_submissions.records, {})
+
+    def test_quote_stamped_during_fetch_is_fresh(self):
+        checked = NOW + timedelta(milliseconds=2)
+        self.service.clock = Mock(side_effect=[NOW, checked])
+        self.service.quotes = lambda _: (100.0, NOW + timedelta(milliseconds=1))
+        self.service.submit("proposal-1", operator="operator", sizing_mode="MANUAL_OVERRIDE", quantity=5)
+        self.trading.submit_signal.assert_called_once()
+
+    def test_quote_remains_rejected_if_future_or_stale_at_validation(self):
+        checked = NOW + timedelta(milliseconds=2)
+        for stamp, code in (
+            (checked + timedelta(microseconds=1), "EXECUTION_QUOTE_FUTURE"),
+            (checked - self.service.max_age - timedelta(microseconds=1), "EXECUTION_QUOTE_STALE"),
+        ):
+            with self.subTest(code=code):
+                self.service.clock = Mock(side_effect=[NOW, checked])
+                self.service.quotes = lambda _: (100.0, stamp)
+                with self.assertRaises(PaperLifecycleError) as caught:
+                    self.service.submit("proposal-1", operator="operator", sizing_mode="MANUAL_OVERRIDE", quantity=5)
+                self.assertEqual(caught.exception.code, code)
+                self.assertEqual(caught.exception.details["execution_quote"]["checked_at"], checked.isoformat())
         self.trading.submit_signal.assert_not_called()
         self.assertEqual(self.store.proposal_submissions.records, {})
 
@@ -333,7 +379,7 @@ class PaperPositionManagerTests(TestCase):
         })
         trading = SimpleNamespace(
             mode=TradingMode.PAPER,
-            paper_strategy_change=nullcontext,
+            paper_monitoring=lambda timeout: nullcontext(),
             monitoring_state=lambda: (),
             monitoring_result=Mock(),
             order_manager=SimpleNamespace(open_orders=lambda: ()),
@@ -398,7 +444,7 @@ class PaperPositionManagerTests(TestCase):
         )
         trading = SimpleNamespace(
             mode=TradingMode.PAPER,
-            paper_strategy_change=nullcontext,
+            paper_monitoring=lambda timeout: nullcontext(),
             monitoring_state=lambda: (),
             monitoring_result=Mock(),
             order_manager=SimpleNamespace(open_orders=lambda: ()),
@@ -433,7 +479,7 @@ class PaperPositionManagerTests(TestCase):
         )
         trading = SimpleNamespace(
             mode=TradingMode.PAPER,
-            paper_strategy_change=nullcontext,
+            paper_monitoring=lambda timeout: nullcontext(),
             monitoring_state=lambda: (),
             monitoring_result=Mock(),
             order_manager=SimpleNamespace(open_orders=lambda: ()),
@@ -469,6 +515,19 @@ class PaperPositionManagerTests(TestCase):
 
 
 class PaperPositionFlattenTests(TestCase):
+    def test_india_carryover_closes_on_first_eligible_quote_within_original_bracket(self):
+        manager, trading, _ = self._manager()
+        manager.instruments[INSTRUMENT.instrument_id] = replace(
+            INSTRUMENT, market="IN", timezone="Asia/Kolkata")
+        manager.pending_entry_check = SimpleNamespace(market="IN")
+        position = trading.portfolio.positions()[INSTRUMENT.instrument_id]
+        position.opened_at -= timedelta(days=1)
+
+        result = manager.manage()
+
+        self.assertEqual(result["positions"][0]["trigger_reason"], "MISSED_SESSION_FLATTEN")
+        self.assertEqual(trading.submit.call_args.args[0].trade_intent.value, "SELL_TO_CLOSE")
+
     def test_bad_quote_for_one_position_does_not_prevent_another_target_exit(self):
         manager, trading, _ = self._manager()
         first = INSTRUMENT
@@ -524,7 +583,7 @@ class PaperPositionFlattenTests(TestCase):
         })
         trading = SimpleNamespace(
             mode=TradingMode.PAPER,
-            paper_strategy_change=nullcontext,
+            paper_monitoring=lambda timeout: nullcontext(),
             monitoring_state=lambda: (),
             monitoring_result=Mock(),
             order_manager=SimpleNamespace(open_orders=lambda: ()),

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from math import isclose
@@ -78,9 +80,11 @@ def rebuild_portfolio(
     base_currency: str,
     starting_cash: float,
     fx_rates: Mapping[str, float] | None = None,
+    *,
+    timezone: str = "UTC",
 ) -> PortfolioManager:
     """Replay persisted fills in time order onto a fresh portfolio; deterministic for a given history."""
-    portfolio = PortfolioManager(base_currency, starting_cash)
+    portfolio = PortfolioManager(base_currency, starting_cash, timezone=timezone)
     for ccy, rate in (fx_rates or {}).items():
         portfolio.set_fx_rate(ccy, rate)
     for row in store.fills.iter_all():
@@ -259,11 +263,13 @@ class RecoveryManager:
         retry: RetryPolicy = RetryPolicy(),
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], datetime] | None = None,
+        execution_boundary: Callable[[], Any] = nullcontext,
     ) -> None:
         self._store, self._orders, self._portfolio = store, order_manager, portfolio
         self._broker, self._gate, self._log, self._alerts = broker, gate, logger, alerts
         self._retry, self._sleep = retry, sleep
         self._clock = clock or _now
+        self._execution_boundary = execution_boundary
         self._replay_complete = False
         self._clean_reconciliation = False
 
@@ -301,10 +307,18 @@ class RecoveryManager:
         return report
 
     def reconcile(self) -> ReconciliationReport:
-        self._clean_reconciliation = False
-        report = self._reconcile(0)
-        self._clean_reconciliation = report.clean
-        return report
+        with self._execution_boundary():
+            self._clean_reconciliation = False
+            report = self._reconcile(0)
+            self._clean_reconciliation = report.clean
+            return report
+
+    def reconcile_interrupted_paper_execution(self) -> ReconciliationReport:
+        """Recover under the paper execution lock, including a deferred startup replay."""
+        with self._execution_boundary():
+            if not self._replay_complete:
+                return self._active_execution_report(0) or self.recover()
+            return self.reconcile()
 
     def resume(self, operator: str, note: str, acknowledged: Iterable[str] = ()) -> ReconciliationReport:
         """Explicit recovery: re-check, and clear the halt only if every remaining discrepancy is acknowledged."""
@@ -348,6 +362,22 @@ class RecoveryManager:
         blocked = self._active_execution_report(restored)
         if blocked is not None:
             return blocked
+        durable_fills = {
+            (row["client_order_id"], row["fill_sequence"], row["instrument_id"], row["side"],
+             row["quantity"], row["price"], row["fee"], row["slippage"], row["currency"],
+             row["realized_pnl"], datetime.fromisoformat(row["timestamp"]))
+            for row in self._store.fills.execution_state()
+        }
+        local_fills = {
+            (fill.client_order_id, fill.fill_sequence, fill.instrument_id, fill.side.value,
+             fill.quantity, fill.price, fill.fee, fill.slippage, fill.currency,
+             fill.realized_pnl, fill.timestamp)
+            for fill in self._portfolio.fills
+        }
+        if durable_fills != local_fills:
+            return ReconciliationReport(self._clock(), (Discrepancy(
+                "HISTORY:FILL_MISMATCH", "FILL_MISMATCH", "history", "", "",
+                "durable and in-memory fills differ; restart and replay before recovery"),), restored)
         try:
             order_issues, actions = reconcile_orders(
                 self._orders, self._broker, store=self._store)
@@ -364,6 +394,7 @@ class RecoveryManager:
                 "BROKER:QUERY_FAILED", "BROKER_ERROR", "broker", "", "", str(exc)),), restored)
         issues = order_issues + position_issues
         if not issues:
+            actions.extend(self._reconcile_terminal_proposals())
             try:
                 recovered = self._store.execution_reservations.recover(self._clock())
                 actions.extend(f"reconciled execution reservation for {account}" for account in recovered)
@@ -372,6 +403,31 @@ class RecoveryManager:
                 issues.append(Discrepancy(
                     "EXECUTION:RESERVED", "EXECUTION_RESERVED", "account", "", "", str(exc)))
         return ReconciliationReport(self._clock(), tuple(issues), restored, tuple(actions))
+
+    def _reconcile_terminal_proposals(self) -> list[str]:
+        actions = []
+        for match in self._store.proposal_submissions.terminal_order_matches():
+            if (match["durable_fill_quantity"] != match["filled_quantity"]
+                    or (match["status"] == "FILLED" and not match["filled_quantity"])):
+                continue
+            proposal_id = match["proposal_id"]
+            state = f"ORDER_{match['status']}"
+            with self._store.db.transaction():
+                if match["state"] != state:
+                    self._store.proposal_submissions.set_state(proposal_id, state=state, error=match["error"])
+                logged = any(
+                    row["action"] == "PAPER_PROPOSAL_TERMINAL_RECONCILED"
+                    and json.loads(row["payload"])["state"] == state
+                    for row in self._store.audit.entries(proposal_id))
+                if not logged:
+                    self._store.audit.append("recovery", "PAPER_PROPOSAL_TERMINAL_RECONCILED",
+                                             "proposal", proposal_id, {
+                                                 "state": state, "previous_state": match["state"],
+                                                 "client_order_id": match["client_order_id"],
+                                                 "durable_fill_quantity": match["durable_fill_quantity"],
+                                             })
+                    actions.append(f"{proposal_id}: verified terminal proposal as {state}")
+        return actions
 
     def _active_execution_report(self, restored: int) -> ReconciliationReport | None:
         try:

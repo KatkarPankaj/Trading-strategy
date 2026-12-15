@@ -13,6 +13,7 @@ import test_paper_end_to_end as fixtures
 from stockmarket.api.bootstrap import build_context
 from stockmarket.core.executors import TradingMode
 from stockmarket.core.markets import default_markets
+from stockmarket.core.persistence.database import DatabaseError
 from stockmarket.core.protective_monitor import ProtectiveMonitor, ProtectiveMonitorSettings
 from stockmarket.core.settings import ConfigurationError, load_settings
 
@@ -407,6 +408,49 @@ class ProtectiveMonitorTests(TestCase):
         with patch.object(self.ctx.paper_position_manager, "quotes",
                           return_value=(100., self.f.clock.at - timedelta(minutes=10))):
             self.assertEqual(self.monitor.run_once()["status"], "FAILED")
+        self.assertEqual(self.f.state(self.client), before)
+
+    def test_evaluation_fill_history_timeout_leaves_no_execution_reservation(self):
+        self.open_position()
+        self.ready()
+        manager = self.ctx.paper_position_manager
+        reservations = self.f.store.execution_reservations
+        before = self.f.state(self.client)
+        fills = self.f.store.fills
+        position = next(iter(self.ctx.paper.portfolio.positions().values()))
+        entry_fills = fills.for_position(position.instrument_id, position.opened_at)
+        with patch.object(fills, "for_position",
+                          side_effect=[entry_fills, DatabaseError("DATABASE_LOCK_TIMEOUT")]), \
+                patch.object(reservations, "acquire", wraps=reservations.acquire) as acquire:
+            failed = self.monitor.run_once()
+            self.assertEqual(failed["status"], "FAILED")
+            self.assertIn("DATABASE_LOCK_TIMEOUT", failed["error"])
+            acquire.assert_not_called()
+        self.assertFalse(reservations.has_reservations())
+        self.assertEqual(self.monitor.run_once()["status"], "HEALTHY")
+        self.assertEqual(self.f.state(self.client), before)
+
+    def test_protection_adopts_committed_fill_after_interrupted_submission(self):
+        proposal = self.f.propose(self.client)
+        self.ready()
+        manager = self.ctx.paper_position_manager
+        manager.reconcile_execution = self.ctx.recovery.reconcile_interrupted_paper_execution
+        reservations = self.f.store.execution_reservations
+        with patch.object(self.ctx.paper, "_record_broker_response",
+                          side_effect=DatabaseError("DATABASE_LOCK_TIMEOUT")):
+            with self.assertRaisesRegex(DatabaseError, "DATABASE_LOCK_TIMEOUT"):
+                self.f.submit(self.client, proposal["proposal_id"])
+        self.assertTrue(reservations.has_reservations())
+        before = self.f.state(self.client)
+        self.assertEqual(len(before["orders"]), 1)
+        self.assertEqual(len(before["fills"]), 1)
+        self.assertEqual(len(before["positions"]), 1)
+        self.assertEqual(self.monitor.run_once()["status"], "HEALTHY")
+        self.assertEqual(self.monitor.run_once()["status"], "HEALTHY")
+        self.assertFalse(reservations.has_reservations())
+        retry = self.f.submit(self.client, proposal["proposal_id"])
+        self.assertEqual(retry.status_code, 200)
+        self.assertTrue(retry.json()["duplicate"])
         self.assertEqual(self.f.state(self.client), before)
 
     def test_end_of_day_and_operator_pause_preserve_supervised_exits(self):

@@ -86,11 +86,20 @@ def _create_single(
             or len(value) > 128 for key, value in mapping.items()):
         raise ValueError(f"{name.upper()}_SYMBOL_MAP must map canonical instrument IDs to nonempty vendor symbols")
     if name == "mock":
+        # Deliberate synchronized gaps belong to offline stress runs.
+        gap_stress = (env.get("INDIA_SYNTHETIC_PAPER_STOP_GAP_STRESS") == "true"
+                      and (env.get("PAPER_AUTO_LOOP") or "").strip().lower() != "true")
         return MockProvider(instruments, markets=markets,
                             synthetic_india=env.get("INDIA_SYNTHETIC_PAPER") == "true",
-                            synthetic_us=env.get("US_SYNTHETIC_PAPER") == "true")
+                            synthetic_us=env.get("US_SYNTHETIC_PAPER") == "true",
+                            india_stop_gap_stress=gap_stress)
     if name == "yahoo":
         return YahooProvider(instruments, markets=markets, symbol_map=mapping)
+    if name == "upstox":
+        from .upstox import UpstoxProvider
+
+        token = get_secret("UPSTOX_ANALYTICS_TOKEN", env, required=True)
+        return UpstoxProvider(instruments, token.reveal(), markets=markets)
     if name == "twelvedata":
         key = get_secret("TWELVEDATA_API_KEY", env, required=False)
         if key is None:
@@ -104,4 +113,4 @@ def _create_single(
             instruments, key.reveal(), markets=markets, requests_per_minute=rpm,
             symbol_map=mapping)
     raise ValueError(
-        f"unsupported DATA_PROVIDER {name!r}; choose 'mock', 'yahoo' or 'twelvedata'")
+        f"unsupported DATA_PROVIDER {name!r}; choose 'mock', 'yahoo', 'twelvedata' or 'upstox'")

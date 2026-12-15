@@ -15,6 +15,8 @@ from zoneinfo import ZoneInfo
 
 from .analyst import AIAnalyst, AIResult
 from .schemas import CandidateAssessmentSchema, StockShortlistSchema
+from ..data import DataProviderError
+from ..data.quality import completed_intraday_bars, validate_bars
 from ..markets import MarketRegistry
 from ..models import Instrument
 from ..strategies.base import Strategy, strategy_parameters_hash
@@ -31,6 +33,26 @@ _COMPONENT_WEIGHTS = {
     "macro": 0.05,
     "sentiment": 0.05,
 }
+
+
+def synthetic_us_intraday_momentum(provider, markets, instrument, as_of) -> float | None:
+    """Use only contiguous, current-session completed bars for optional research evidence."""
+    if instrument.market != "US" or not markets.is_regular_session("US", as_of):
+        return None
+    step = timedelta(minutes=5)
+    try:
+        bars = provider.get_ohlcv(instrument, "5m", as_of - timedelta(minutes=35), as_of)
+    except DataProviderError:
+        return None
+    if not validate_bars(bars, "5m", timezone=instrument.timezone, now=as_of, max_age=step).ok:
+        return None
+    completed = completed_intraday_bars(bars, "5m", as_of).tail(4)
+    if (len(completed) != 4 or not step <= as_of - completed.index[-1] < 2 * step
+            or not completed.index.to_series().diff().dropna().eq(step).all()
+            or not all(markets.is_regular_session("US", stamp) for stamp in completed.index)):
+        return None
+    bps = (completed.close.iloc[-1] / completed.close.iloc[0] - 1) * 10_000
+    return round(float(bps), 1) if isfinite(bps) else None
 
 
 class AssessmentStatus(str, Enum):
@@ -275,6 +297,7 @@ class CandidateAssessmentService:
         # reason code. Left unwired, every automatic selection stays blocked.
         self.automatic_qualification: Callable[[str, str], str | None] | None = None
         self.automatic_evidence_max_age: timedelta | None = None  # operator-set; None blocks
+        self.synthetic_intraday_momentum: Callable[[Instrument, datetime], float | None] | None = None
 
     @property
     def configuration_fingerprint(self) -> str:
@@ -538,6 +561,32 @@ class CandidateAssessmentService:
         ) if assessment.opportunity_score is not None else None
         return self._persist(self._opportunity(assessment, state, ranking, assessed_at))
 
+    def web_ranked_opportunity(
+        self, snapshot_id: str, candidate: Mapping[str, Any], *, strategy: str,
+        model: str, prompt_version: str,
+    ) -> AIResearchOpportunity:
+        """Bind the web ranking to the configured deterministic paper strategy."""
+        context = self.snapshot_context(snapshot_id)
+        provider = candidate.get("provider", "openai_web_search")
+        markets = {"IN", "US"} if provider == "codex_subscription" else {"IN"}
+        if context.market not in markets or not any(
+                item["name"] == strategy for item in context.registered_strategies):
+            raise CandidateAssessmentError("Paper strategy is unavailable for this snapshot")
+        now = self._now()
+        assessment = AIResearchAssessment(
+            assessment_id=str(uuid4()), snapshot_id=snapshot_id,
+            instrument_id=context.instrument_id, status=AssessmentStatus.COMPLETE,
+            directional_bias=DirectionalBias(candidate["directional_bias"]), confidence=None,
+            opportunity_score=None, risk_flags=(), key_evidence=(),
+            invalidating_conditions=(), explanation=candidate["rationale"],
+            recommended_strategy=strategy, strategy_reason="Public research recommendation",
+            provider=provider, model_version=model, prompt_version=prompt_version,
+            schema_version=SCHEMA_VERSION, assessed_at=now, input_context=context,
+            qualitative_confidence=candidate["confidence"], sources=tuple(candidate["sources"]),
+        )
+        return self._persist(self._opportunity(
+            assessment, OpportunityState.STRATEGY_SELECTED, None, now))
+
     def shortlist(
         self, snapshot_ids: list[str], *, market: str, session: str,
     ) -> dict[str, Any]:
@@ -579,9 +628,14 @@ class CandidateAssessmentService:
                 "missing_evidence": list(context.missing_evidence),
                 "evidence": [{"id": item["evidence_id"], "source": item["source"],
                               "at": item["observed_at"]} for item in digest]})
+            scores = dict(context.technical_regime_scores)
+            if market == "US" and self.synthetic_intraday_momentum is not None:
+                change = self.synthetic_intraday_momentum(instrument, context.as_of)
+                if change is not None:
+                    scores["intraday_15m_bps"] = change
             inputs.append({
                 "instrument_id": context.instrument_id,
-                "as_of": context.as_of.isoformat(), "scores": dict(context.technical_regime_scores),
+                "as_of": context.as_of.isoformat(), "scores": scores,
                 "missing_components": [
                     item["name"] for item in context.components if item["status"] != "AVAILABLE"],
                 "evidence": [
@@ -603,8 +657,13 @@ class CandidateAssessmentService:
         if not inputs:
             record["reason"] = "NO_ELIGIBLE_CANDIDATES"
             return record
-        text = json.dumps({"market": market, "session": session, "candidates": inputs},
-                          sort_keys=True, separators=(",", ":"))
+        digest_payload = {"market": market, "session": session, "candidates": inputs}
+        if market == "US" and self.synthetic_intraday_momentum is not None:
+            digest_payload["research_context"] = (
+                "Synthetic US. intraday_15m_bps uses fresh completed five-minute bars; other scores "
+                "can be slower. Missing optional context should be disclosed. Abstain when evidence is insufficient.")
+            record["prompt_version"] = "us-synthetic-shortlist-intraday-v2"
+        text = json.dumps(digest_payload, sort_keys=True, separators=(",", ":"))
         if len(text) > self.analyst.max_input_chars:
             # Keep every eligible instrument; explicitly omit news instead of silently padding/shrinking the pool.
             for item in inputs:
@@ -613,8 +672,7 @@ class CandidateAssessmentService:
                 item["evidence"] = retained
                 evidence_by_instrument[item["instrument_id"]] = {e["id"] for e in retained}
             record["digest_scope"] = "TECHNICAL_REGIME_ONLY_NEWS_OMITTED_FOR_INPUT_BUDGET"
-            text = json.dumps({"market": market, "session": session, "candidates": inputs},
-                              sort_keys=True, separators=(",", ":"))
+            text = json.dumps(digest_payload, sort_keys=True, separators=(",", ":"))
         record["input_chars"] = len(text)
         if len(text) > self.analyst.max_input_chars:
             record.update(status="AI_INVALID", reason=(
@@ -625,6 +683,8 @@ class CandidateAssessmentService:
         lesson = history() if history is not None and market in {"IN", "US"} else None
         context = None
         if lesson and lesson.get("learning") is not None and lesson["session"] < session:
+            if market == "US":
+                record["learning_session"] = lesson["session"]
             context = {"synthetic_test_lesson": json.dumps(lesson, default=str)[:1200],
                        "use": "Software testing context only. Do not use shadow outcomes as evidence "
                               "of market profitability or to authorize entries."}

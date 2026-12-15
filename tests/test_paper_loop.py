@@ -128,6 +128,29 @@ class PaperLoopTests(TestCase):
         loop._progressive_india_tick(clock["now"], {})
         assert calls[-1] == ()
 
+    def test_empty_india_web_batch_researches_the_remaining_symbols(self):
+        loop, _, clock = _loop(IN_SESSION, interval_minutes=15)
+        loop.progressive_us_universe_size = 2
+        research = Mock(side_effect=[
+            {"status": "COMPLETE", "run_id": symbol, "payload": {"shortlist": {
+                "status": "RESEARCH_COMPLETE", "candidates": [],
+                "researched_instrument_ids": [symbol],
+            }}}
+            for symbol in ("XNSE:FIRST", "XNSE:SECOND")
+        ])
+        loop.cycles.research = SimpleNamespace(
+            india_web_research=True, get_run_by_idempotency_key=lambda _: None, run=research)
+
+        loop._progressive_india_tick(clock["now"], {})
+        assert loop._progress["remaining"] == 1
+        assert loop._progress["stop_reason"] is None
+
+        clock["now"] += timedelta(minutes=1)
+        loop._progressive_india_tick(clock["now"], {})
+        assert research.call_args.kwargs["shortlist_exclusions"] == ("XNSE:FIRST",)
+        assert loop._progress["remaining"] == 0
+        assert loop._progress["stop_reason"] == "NO_FURTHER_CREDIBLE_CANDIDATES"
+
     def test_half_hour_scan_does_not_skip_monitoring_or_close_window(self):
         loop, positions, clock = _loop(
             NEAR_CLOSE.replace(minute=30), interval_minutes=30)
@@ -210,6 +233,15 @@ class PaperLoopTests(TestCase):
         loop.tick()
         self.assertEqual(positions.manage.call_count, 2)
         self.assertFalse(loop._stop.is_set())
+
+    def test_advisory_replay_failure_keeps_entry_loop_running(self):
+        loop, _, _ = _loop(IN_SESSION, max_consecutive_failures=1)
+        loop.reconcile_advisory_evidence = Mock(side_effect=ValueError("legacy observation mismatch"))
+        self.assertEqual(loop.tick()["action"], "CYCLE")
+        self.assertEqual(loop.tick()["consecutive_failures"], 0)
+        self.assertTrue(loop.status()["entries_enabled"])
+        self.assertEqual(loop.status()["evidence_collection"]["status"], "ADVISORY_REPLAY_FAILED")
+        loop.reconcile_advisory_evidence.assert_called_once()
 
     def test_position_failure_blocks_scans_and_is_not_success_shaped(self):
         loop, positions, _ = _loop(IN_SESSION)

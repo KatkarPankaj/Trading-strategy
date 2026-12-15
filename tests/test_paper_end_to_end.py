@@ -382,7 +382,12 @@ class PaperEndToEndTests(unittest.TestCase):
         monitor.run_once()
         fills = self.store.fills.all()
         self.assertEqual([fill["side"] for fill in fills], ["BUY", "SELL"])
-        self.assertEqual(sum(fill["fee"] for fill in fills), 0)
+        from stockmarket.core.us_paper_costs import us_paper_fee
+
+        self.assertEqual(fills[0]["fee"], 0)
+        self.assertEqual(fills[1]["fee"], us_paper_fee(fills[1]["quantity"], fills[1]["price"], True))
+        self.assertGreater(fills[1]["fee"], 0)
+        self.assertTrue(all(fill["slippage"] > 0 for fill in fills))
         self.clock.at = entry_at + timedelta(minutes=1)
         while self.clock.at < close:
             monitor.run_once()
@@ -399,7 +404,20 @@ class PaperEndToEndTests(unittest.TestCase):
         self.assertEqual(summary["learning_status"], "COMPLETE")
         self.assertEqual(summary["counts"]["observed"], 1)
 
-    def _india_experimental_candidate_exit(self, exit_reason, exit_price):
+    def test_india_web_watch_reevaluates_new_bar_and_submits_only_one_buy(self):
+        self._india_experimental_candidate_exit("TAKE_PROFIT", 104.0, wait_for_breakout=True)
+
+    def test_india_synthetic_short_proposal_fills_and_covers_at_net_profit(self):
+        self._india_experimental_candidate_exit("TAKE_PROFIT", 96.5, short_entry=True)
+
+    def test_india_synthetic_short_is_covered_by_protective_stop(self):
+        self._india_experimental_candidate_exit("STOP_LOSS", 98.6, short_entry=True)
+
+    def test_india_multi_strategy_prefers_better_after_cost_setup_over_first_qualifier(self):
+        self._india_experimental_candidate_exit("TAKE_PROFIT", 96.5, short_entry=True, multi=True)
+
+    def _india_experimental_candidate_exit(self, exit_reason, exit_price, *, wait_for_breakout=False,
+                                           short_entry=False, multi=False):
         self.store = make_store()
         self.addCleanup(self.store.db.close)
         instrument = default_markets().get("IN").instrument(
@@ -415,6 +433,11 @@ class PaperEndToEndTests(unittest.TestCase):
         )
         self.data.intraday.index = pd.date_range(
             "2026-12-02 09:15", periods=len(self.data.intraday), freq="5min", tz="Asia/Kolkata")
+        if wait_for_breakout:
+            self.data.intraday.iloc[-2] = [100.0, 100.2, 99.8, 100.0, 1000.0]
+            self.data.intraday.iloc[-1] = [102.0, 102.2, 101.8, 102.0, 10000.0]
+        if short_entry:
+            self.data.intraday.iloc[-2] = [98.0, 98.2, 97.8, 98.0, 10000.0]
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         path = Path(directory.name)
@@ -452,10 +475,11 @@ class PaperEndToEndTests(unittest.TestCase):
             return base_complete(system, user)
 
         self.ai.complete = complete
-        ctx = self.context(auto_loop=True, experimental_selection=False, extra_env={
+        ctx = self.context(auto_loop=True, experimental_selection=False, allow_short=short_entry, extra_env={
             "MARKETS": "IN", "BASE_CURRENCY": "INR", "PAPER_STARTING_CASH": "20000",
             "INDIA_SYNTHETIC_PAPER": "true", "PAPER_EXPLORATORY_AUTO_ENTRIES": "true",
-            "MAX_ORDER_NOTIONAL": "5000", "MAX_SLIPPAGE_BPS": "20",
+            "INDIA_PAPER_MULTI_STRATEGY": "true" if multi else "false",
+            "MAX_ORDER_NOTIONAL": "", "MAX_OPEN_POSITIONS": "3", "MAX_SLIPPAGE_BPS": "20",
             "PAPER_AUTO_LOOP_MARKET": "IN", "PAPER_AUTO_LOOP_UNIVERSE": "IN_NIFTY50",
             "PAPER_AUTO_LOOP_INTERVAL_MINUTES": "15",
             "INDIA_NIFTY50_CONSTITUENTS_FILE": str(constituents),
@@ -465,7 +489,40 @@ class PaperEndToEndTests(unittest.TestCase):
             "RESEARCH_SESSIONS": json.dumps({"IN": {
                 "opening_range_minutes": 15, "entry_cutoff": "15:00",
                 "square_off": "15:20", "late_entry_start": "12:00"}}),
+            **({"INDIA_SYNTHETIC_PAPER_SHORTS": "true", "PAPER_STARTING_CASH": "100000",
+                "MAX_TOTAL_NOTIONAL_PCT": "0.75", "MAX_TRADES_PER_DAY": "10", "MAX_LEVERAGE": "1"}
+               if short_entry else {}),
         })
+        allocation = self.client(ctx).get("/portfolio", headers=HEADERS).json()["capital_allocation"]
+        budget, per_trade = (95_000, 31_666.66) if short_entry else (15_000, 5_000)
+        self.assertEqual(allocation["cash_reserve_inr"], 5_000)
+        self.assertEqual(allocation["trading_budget_inr"], budget)
+        self.assertEqual(allocation["maximum_concurrent_positions"], 3)
+        self.assertEqual(allocation["maximum_investment_per_trade_inr"], per_trade)
+        self.assertEqual(allocation["available_cash_inr"], budget)
+        self.assertEqual(ctx.trade_proposals.sizing_limits.max_order_notional, per_trade)
+        self.assertEqual(ctx.trade_proposals.risk_engine.limits.max_order_notional, per_trade)
+        if multi:
+            from stockmarket.core.models import SignalSide
+            from stockmarket.core.persistence.database import DatabaseError
+            from stockmarket.core.strategies.orb_vwap import entry_signal
+
+            with patch.object(ctx.store.orders, "execution_state", side_effect=DatabaseError("DATABASE_LOCK_TIMEOUT")):
+                with self.assertRaisesRegex(DatabaseError, "DATABASE_LOCK_TIMEOUT"):
+                    with ctx.paper.paper_strategy_change():
+                        self.fail("Preflight timeout must precede execution")
+            self.assertEqual(ctx.store.db.query("SELECT * FROM execution_reservations"), [])
+            orb = ctx.signal_generation.strategies["orb_vwap"]
+            momentum = ctx.signal_generation.strategies["india_momentum"]
+            self.addCleanup(patch.stopall)
+            patch.object(orb, "evaluate", side_effect=lambda inst, bars, *_, **__: entry_signal(
+                "orb_vwap", inst, bars.index[-1].to_pydatetime(), SignalSide.SELL, 98.0,
+                ("ORB_BREAKOUT_BELOW",), stop_loss_pct=.004, take_profit_pct=.006,
+                invalidation=())).start()
+            patch.object(momentum, "evaluate", side_effect=lambda inst, bars, *_, **__: entry_signal(
+                "india_momentum", inst, bars.index[-1].to_pydatetime(), SignalSide.SELL, 98.0,
+                ("MOMENTUM_WITH_VOLUME",), stop_loss_pct=.004, take_profit_pct=.008,
+                invalidation=())).start()
         self.clock.at = entry_at
         evidence = ctx.india_readiness.instrument_status(instrument.instrument_id)
         self.assertTrue(evidence["execution_eligible"], evidence)
@@ -474,6 +531,11 @@ class PaperEndToEndTests(unittest.TestCase):
         self.assertFalse(evidence["checks"]["instrument_mapping_verified"])
         self.clock.at = session_open
         loop = ctx.paper_loop
+        if wait_for_breakout or short_entry:
+            ctx.autonomous_research.india_web_research = lambda symbols, _: (
+                [{"symbol": "SUNPHARMA", "ranking": 1, "reasoning": "Fixture shortlist.",
+                  "direction": "SHORT" if short_entry else "LONG",
+                  "confidence": "medium", "sources": []}] if "SUNPHARMA" in symbols else [])
         monitor = loop.protective_monitor
         monitor.enable()
         self.assertEqual(monitor.run_once()["status"], "HEALTHY")
@@ -481,34 +543,88 @@ class PaperEndToEndTests(unittest.TestCase):
             loop._run()
         loop._stop.clear()
         self.assertTrue(monitor.status()["entry_ready"])
+        if wait_for_breakout or short_entry:
+            self.clock.at = entry_at
         while self.clock.at < entry_at:
             monitor.run_once()
             loop.tick()
             self.clock.at += timedelta(minutes=1)
         self.assertEqual(self.store.orders.all(), [])
-        bars.price = 101.95
+        bars.price = 98.05 if short_entry else 101.95
         tick = loop.tick()
         self.assertEqual(tick["action"], "CYCLE", tick)
         self.assertEqual(loop.status()["progressive_research"]["batch"], 1)
         cycle = ctx.autonomous_paper_trading.get_run(tick["run_id"])
         candidate = next(row for row in cycle["candidates"] if row["candidate_id"] == instrument.instrument_id)
+        if wait_for_breakout:
+            research_id = cycle["payload"]["research_run_id"]
+            generated = self.store.autonomous_research.get_candidate(research_id, instrument.instrument_id)
+            self.assertEqual(candidate["status"], "NON_ACTIONABLE")
+            self.assertIn("NO_CONFIRMED_BREAKOUT", generated["payload"]["signal_generation"]["reason"])
+            self.assertEqual(self.store.orders.all(), [])
+            self.clock.at = entry_at + timedelta(minutes=1)
+            monitor.run_once()
+            with patch.object(ctx.signal_generation.market_data, "get_ohlcv",
+                              wraps=ctx.signal_generation.market_data.get_ohlcv) as fetch:
+                loop.tick()
+                self.assertTrue(all(call.args[1] != "5m" for call in fetch.call_args_list))
+            same_bar = self.store.autonomous_research.get_candidate(research_id, instrument.instrument_id)
+            self.assertEqual(same_bar["payload"]["signal_generation"]["generation_id"],
+                             generated["payload"]["signal_generation"]["generation_id"])
+            self.assertEqual(self.store.orders.all(), [])
+            self.clock.at = entry_at + timedelta(minutes=5)
+            monitor.run_once()
+            loop.tick()
+            orders = self.store.orders.all()
+            self.assertEqual(len(orders), 1)
+            self.assertEqual(orders[0]["side"], "BUY")
+            self.assertEqual(orders[0]["status"], "ACCEPTED")
+            self.clock.at += timedelta(minutes=1)
+            bars.price = 102.0
+            monitor.run_once()
+            loop.tick()
+            self.assertEqual(len(self.store.orders.all()), 1)
+            self.assertEqual([fill["side"] for fill in self.store.fills.all()], ["BUY"])
+            return
         self.assertEqual(candidate["status"], "COMPLETE",
                          candidate["payload"]["decision_trace"]["reason"])
         self.clock.at += timedelta(seconds=1)
         self.assertEqual(self.store.fills.all(), [])
-        bars.price = 102.0
+        bars.price = 98.0 if short_entry else 102.0
         monitor.run_once()
-        self.assertEqual([fill["side"] for fill in self.store.fills.all()], ["BUY"])
+        self.assertEqual([fill["side"] for fill in self.store.fills.all()], ["SELL" if short_entry else "BUY"])
         self.clock.at += timedelta(seconds=1)
         bars.price = exit_price
         monitor.run_once()
-        buy, sell = self.store.fills.all()
-        self.assertEqual(sell["side"], "SELL")
-        self.assertGreater(buy["fee"] + sell["fee"], 0)
+        opened, closed = self.store.fills.all()
+        self.assertEqual(closed["side"], "BUY" if short_entry else "SELL")
+        self.assertGreater(opened["fee"] + closed["fee"], 0)
         outcome, = self.client(ctx).get("/paper/outcomes", headers=HEADERS).json()["outcomes"]
         self.assertIn(exit_reason, outcome["exit_reasons"])
-        gross = (sell["price"] - buy["price"]) * sell["quantity"]
-        self.assertAlmostEqual(outcome["net_pnl"], gross - buy["fee"] - sell["fee"])
+        gross = (closed["price"] - opened["price"]) * closed["quantity"] * (-1 if short_entry else 1)
+        self.assertAlmostEqual(outcome["net_pnl"], gross - opened["fee"] - closed["fee"])
+        self.assertGreater(outcome["expected_net_pnl"], 0)
+        self.assertAlmostEqual(outcome["net_pnl_variance"], outcome["net_pnl"] - outcome["expected_net_pnl"])
+        if multi:
+            self.assertEqual(outcome["attribution"]["strategy_id"], "india_momentum")
+            performance = self.client(ctx).get("/paper/strategy-performance", headers=HEADERS).json()
+            self.assertEqual(set(performance["active_strategies"]),
+                             {"orb_vwap", "india_momentum", "india_trend_pullback", "india_range_reversion"})
+            summary, = performance["by_strategy"]
+            self.assertEqual((summary["strategy_id"], summary["trade_count"], summary["win_rate"]),
+                             ("india_momentum", 1, 1.0))
+            self.assertAlmostEqual(summary["net_pnl"], outcome["net_pnl"])
+            self.assertAlmostEqual(summary["expectancy"], outcome["net_pnl"])
+            self.assertIsNone(summary["profit_factor"])
+        if short_entry:
+            self.assertEqual(outcome["side"], "SHORT")
+            if exit_reason == "TAKE_PROFIT":
+                self.assertGreater(outcome["net_pnl"], 0)
+            else:
+                self.assertLess(outcome["net_pnl"], 0)
+            self.assertEqual(ctx.trade_proposals.sizing_limits.max_total_notional, 75_000)
+            self.assertEqual(ctx.primary.portfolio.positions(), {})
+            return
         self.clock.at = entry_at + timedelta(minutes=1)
         while self.clock.at < session_close:
             monitor.run_once()

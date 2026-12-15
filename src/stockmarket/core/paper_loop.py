@@ -19,6 +19,7 @@ from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 from .executors import TradingMode
+from .signal_generation import breakout_watch_result
 
 _log = logging.getLogger(__name__)
 
@@ -78,11 +79,14 @@ class PaperTradingLoop:
         self.settings = settings
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.reconcile_evidence = reconcile_evidence
+        self.reconcile_advisory_evidence: Callable[[], Any] | None = None
+        self._advisory_evidence_slot: datetime | None = None
         self.record_control = record_control
         self.record_failure = record_failure
         self.protective_monitor = protective_monitor
         self.monitoring_capacity: Any = None
         self.entry_readiness_check: Callable[[], str | None] | None = None
+        self.entry_account_check: Callable[[], str | None] | None = None
         self._entries_enabled = entries_enabled
         self._last_scan_key: str | None = None
         self._last_scan_run: str | None = None
@@ -182,6 +186,22 @@ class PaperTradingLoop:
             self._last_evidence = self.reconcile_evidence()
         return recovered
 
+    def _collect_advisory_evidence(self, now: datetime) -> None:
+        if self.reconcile_advisory_evidence is None:
+            return
+        slot = self.bucket(now)
+        if self._advisory_evidence_slot == slot:
+            return
+        self._advisory_evidence_slot = slot
+        try:
+            self._last_evidence = self.reconcile_advisory_evidence()
+        except Exception as exc:
+            self._last_evidence = {
+                "status": "ADVISORY_REPLAY_FAILED", "at": now.isoformat(),
+                "error_type": type(exc).__name__, "complete": False,
+            }
+            _log.exception("Advisory paper evidence replay failed")
+
     def tick(self) -> dict[str, Any]:
         """Run at most one cycle or one exit pass for the current time."""
         with self._lock:
@@ -275,6 +295,8 @@ class PaperTradingLoop:
                 if self._failures >= self.settings.max_consecutive_failures:
                     self._state = "STOPPED_AFTER_FAILURES"
             result["at"] = now.isoformat()
+            if result["action"] not in {"FAILED", "MARKET_CLOSED"}:
+                self._collect_advisory_evidence(now)
             if self.india_shadow is not None:
                 try:
                     observed_at = self.clock()
@@ -318,7 +340,7 @@ class PaperTradingLoop:
             }
             return {"action": "RESEARCH_ONLY", "research": deferred,
                     "reason": capacity_blocker, "supervisor": protection}
-        blocked = self.entry_blocker()
+        blocked = self.submission_blocker()
         # An in-flight shortlist is asynchronous and may take longer than one
         # polling bucket. Re-read its persisted status on each tick until done;
         # otherwise SCANNING could be left unobserved for the rest of the day.
@@ -351,7 +373,7 @@ class PaperTradingLoop:
             return {"action": "RESEARCH_ONLY", "research": self._last_research,
                     "reason": blocked or "SESSION_RESEARCH_NOT_READY", "supervisor": protection}
         # Re-read controls after research; elapsed time and concurrent feed state can change admission.
-        blocked = self.entry_blocker()
+        blocked = self.submission_blocker()
         if blocked:
             return {"action": "RESEARCH_ONLY", "research": self._last_research,
                     "reason": blocked, "supervisor": protection}
@@ -360,7 +382,7 @@ class PaperTradingLoop:
         if self.reconcile_evidence is not None:
             self._last_evidence = self.reconcile_evidence()
         current = self.clock()
-        blocked = self.entry_blocker()
+        blocked = self.submission_blocker()
         if blocked or not self.markets.is_regular_session(self.settings.market, current) \
                 or current >= self._close_at(current) - timedelta(minutes=self.settings.eod_flatten_minutes):
             return {"action": "RESEARCH_ONLY", "research": self._last_research,
@@ -380,12 +402,17 @@ class PaperTradingLoop:
             return "PAPER_LOOP_STOPPED"
         return self._entry_pause_reason()
 
+    def submission_blocker(self) -> str | None:
+        return self.entry_blocker() or (self.entry_account_check() if self.entry_account_check else None)
+
     def _progressive_india_tick(self, now: datetime, protection: dict) -> dict:
         blocked = self._capacity_blocker() or self.entry_blocker()
         if blocked:
             return {"action": "RESEARCH_ONLY", "reason": blocked, "supervisor": protection}
         universe_size = self.progressive_us_universe_size or 50
-        round_key = self.idempotency_key(self.bucket(now))
+        round_start = self.bucket(now)
+        round_key = self.idempotency_key(round_start)
+        round_end = round_start + timedelta(minutes=self.settings.interval_minutes)
         minute = self.idempotency_key(now)
         state = self._progress
         if state.get("round") != round_key:
@@ -398,8 +425,11 @@ class PaperTradingLoop:
         new_run = None
         if state["stop_reason"] is None:
             batch = state["batch"] + 1
-            key = f"progressive-{round_key}-{batch}"
             service = self.cycles.research
+            prefix = ("progressive-codex" if getattr(service, "codex_shortlist", None)
+                      else "progressive-web-batched" if getattr(service, "india_web_research", None)
+                      else "progressive")
+            key = f"{prefix}-{round_key}-{batch}"
             new_run = service.get_run_by_idempotency_key(key) or service.run(
                 self.settings.universe_id, idempotency_key=key, as_of=now,
                 session_shortlist=True, shortlist_exclusions=tuple(state["assessed"]))
@@ -412,36 +442,43 @@ class PaperTradingLoop:
             if status != "RESEARCH_COMPLETE" or new_run["status"] not in {"COMPLETE", "PARTIAL"}:
                 state["stop_reason"] = status
                 new_run = None
-            elif not ids:
-                state["stop_reason"] = "NO_FURTHER_CREDIBLE_CANDIDATES"
-                new_run = None
             else:
-                state["assessed"] = sorted(set(state["assessed"]) | set(ids))
+                researched = shortlist.get("researched_instrument_ids", ids)
+                state["assessed"] = sorted(set(state["assessed"]) | set(researched))
+                state["remaining"] = universe_size - len(state["assessed"])
+                if not ids:
+                    new_run = None
+                    if not researched or not state["remaining"]:
+                        state["stop_reason"] = "NO_FURTHER_CREDIBLE_CANDIDATES"
                 state["rankings"].update(
                     {row["instrument_id"]: {"batch": batch, "rank": row.get("rank"),
                                             "directional_bias": row.get("directional_bias")}
                      for row in shortlist["candidates"]})
-                state["remaining"] = universe_size - len(state["assessed"])
-                selected = [c["instrument_id"] for c in new_run.get("candidates", ())
-                            if c.get("stage") == "STRATEGY_SELECTED"]
-                if selected:
-                    state["runs"].append(new_run["run_id"])
-                    state["monitored"].extend(selected)
-                if not state["remaining"]:
+                if new_run is not None:
+                    selected = [c["instrument_id"] for c in new_run.get("candidates", ())
+                                if c.get("stage") == "STRATEGY_SELECTED"
+                                or breakout_watch_result(new_run["payload"], c) is not None]
+                    if selected:
+                        state["runs"].append(new_run["run_id"])
+                        state["monitored"].extend(selected)
+                if not state["remaining"] and state["stop_reason"] is None:
                     state["stop_reason"] = "UNIVERSE_EXHAUSTED"
 
         runs = list(state["runs"])
         if new_run is not None and new_run["run_id"] not in runs:
             runs.append(new_run["run_id"])
+        if account_reason := (self.entry_account_check() if self.entry_account_check else None):
+            return {"action": "RESEARCH_ONLY", "reason": account_reason, "supervisor": protection}
         for research_id in runs:
             current = self.clock()
-            if (self.entry_blocker() or not self.markets.is_regular_session(self.settings.market, current)
+            if (self.submission_blocker() or self.idempotency_key(self.bucket(current)) != round_key
+                    or not self.markets.is_regular_session(self.settings.market, current)
                     or current >= self._close_at(current) - timedelta(minutes=self.settings.eod_flatten_minutes)):
                 break
             cycle = self.cycles.run(self.settings.universe_id,
                                     idempotency_key=f"progress-{minute}-{research_id}",
                                     operator=self.settings.operator, top_n=self.settings.top_n,
-                                    research_run_id=research_id)
+                                    research_run_id=research_id, entry_deadline=round_end)
             self._last_scan_run = cycle["run_id"]
             for candidate in cycle.get("candidates", ()):
                 trace = candidate.get("payload", {}).get("decision_trace") or {}
@@ -620,10 +657,12 @@ class PaperTradingLoop:
                                and (capacity is None or capacity["monitoring_capacity_verified"])
                                and self._capacity_blocker() is None
                                and self._entry_readiness_blocker() is None
+                               and (self.entry_account_check is None or self.entry_account_check() is None)
                                and (self.protective_monitor is None
                                     or self.protective_monitor.entry_blocker() is None),
             "operator_entries_enabled": self._entries_enabled,
-            "entry_pause_reason": self._entry_pause_reason(capacity),
+            "entry_pause_reason": (self._entry_pause_reason(capacity)
+                                   or (self.entry_account_check() if self.entry_account_check else None)),
             "monitoring_capacity": capacity,
             "evidence_collection": self._last_evidence,
             "protective_monitor": (

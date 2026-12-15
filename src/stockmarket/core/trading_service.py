@@ -29,6 +29,7 @@ from .order_management import (
     new_client_order_id,
 )
 from .portfolio import PortfolioManager
+from .persistence.database import DatabaseError
 from .risk import OrderIntent, RiskContext, RiskEngine
 from .risk_portfolio import order_key_for
 from .sizing import SizingLimits, SizingResult, size_position
@@ -145,6 +146,8 @@ class TradingService:
         sizing_limits: SizingLimits | None = None,
         paper_strategy_gate: Callable[[OrderTicket], str | None] | None = None,
         entry_admission: Callable[[], str | None] | None = None,
+        allocation_account: Callable[..., dict[str, Any] | str] | None = None,
+        count_opening_trades: bool = False,
     ) -> None:
         self.mode = mode
         self.order_manager = order_manager
@@ -161,6 +164,8 @@ class TradingService:
         self._sizing_limits = sizing_limits
         self._paper_strategy_gate = paper_strategy_gate
         self.entry_admission = entry_admission
+        self._allocation_account = allocation_account
+        self._count_opening_trades = count_opening_trades
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._submit_lock = RLock()
         self._reservation_depth = 0
@@ -282,6 +287,7 @@ class TradingService:
         repository = self._store.execution_reservations
         repository.acquire("PAPER", owner, self._clock())
         self._reservation_depth += 1
+        execution_started = False
         try:
             durable_fills = Counter(
                 (row["client_order_id"], row["fill_sequence"], row["instrument_id"], row["side"],
@@ -307,11 +313,15 @@ class TradingService:
             }
             if durable_fills != local_fills or durable_orders != local_orders:
                 raise RuntimeError("EXECUTION_STATE_STALE: reconstruct and reconcile before submitting")
+            execution_started = True
             yield
         except (AmbiguousTradeIntent, IdempotencyConflict, AutomaticSizingRejected):
             repository.finish("PAPER", owner, failed=False)
             raise
-        except BaseException:
+        except BaseException as exc:
+            if not execution_started and isinstance(exc, DatabaseError) and str(exc) == "DATABASE_LOCK_TIMEOUT":
+                repository.finish("PAPER", owner, failed=False)
+                raise
             try:
                 repository.finish("PAPER", owner, failed=True)
             finally:
@@ -458,11 +468,18 @@ class TradingService:
             if rate <= 0:
                 raise AutomaticSizingRejected("INVALID_FX_RATE")
             base_limits = self._sizing_limits
+            approved_quantity = (audit.sizing or {}).get("approved_quantity") if audit else None
+            max_quantity = base_limits.broker.max_order_quantity
+            if self._allocation_account is not None and isinstance(approved_quantity, int) and approved_quantity > 0:
+                max_quantity = min(max_quantity or approved_quantity, approved_quantity)
             local_limits = replace(
                 base_limits,
                 max_order_notional=base_limits.max_order_notional / rate,
+                max_total_notional=(base_limits.max_total_notional / rate
+                                    if base_limits.max_total_notional is not None else None),
                 broker=replace(
                     base_limits.broker,
+                    max_order_quantity=max_quantity,
                     max_order_notional=(
                         base_limits.broker.max_order_notional / rate
                         if base_limits.broker.max_order_notional is not None else None),
@@ -470,7 +487,14 @@ class TradingService:
             )
             position = self.portfolio.positions().get(instrument.instrument_id)
             sector = self._sector_of(instrument.instrument_id)
-            reservations = self._open_order_reservations(
+            allocation_account = self._allocation_account(
+                instrument, now, include_market_stats=False, exclude_signal_id=str(signal.signal_id),
+            ) if self._allocation_account is not None else None
+            if isinstance(allocation_account, str):
+                raise AutomaticSizingRejected("OPEN_ORDER_RESERVATION_UNAVAILABLE")
+            if allocation_account and allocation_account["open_orders_for_instrument"]:
+                raise AutomaticSizingRejected("ENTRY_CAPACITY_ALREADY_RESERVED")
+            reservations = (0.0, {}, 0.0, 0.0) if allocation_account else self._open_order_reservations(
                 instrument_id=instrument.instrument_id,
                 currency=instrument.currency,
                 sector=sector,
@@ -481,6 +505,7 @@ class TradingService:
             if reservations is None:
                 raise AutomaticSizingRejected("OPEN_ORDER_RESERVATION_UNAVAILABLE")
             reserved_total, reserved_sector, reserved_current, reserved_cash = reservations
+            allocated_risk = allocation_account["risk_state"] if allocation_account else None
             sizing = size_position(
                 instrument,
                 OrderSide(signal.side.value),
@@ -489,18 +514,23 @@ class TradingService:
                 entry_price=signal.entry_price,
                 stop_price=signal.stop_loss,
                 equity=self.portfolio.equity / rate,
-                available_cash=max(
+                available_cash=allocation_account["available_cash"] / rate if allocation_account else max(
                     0.0,
                     self.portfolio.cash.get(instrument.currency.upper(), 0.0)
-                    - reserved_cash / rate,
+                    - reserved_cash / rate
+                    - (self.portfolio.short_cash_reserve(instrument.currency)
+                       if base_limits.max_total_notional is not None else 0.0),
                 ),
                 limits=local_limits,
-                gross_exposure=(self.portfolio.gross_exposure + reserved_total) / rate,
+                gross_exposure=(allocated_risk.gross_notional_exposure if allocated_risk else
+                                self.portfolio.gross_exposure + reserved_total) / rate,
                 sector_exposure=(
+                    allocated_risk.sector_exposure.get(sector or "UNKNOWN", 0.0) if allocated_risk else
                     self.portfolio.sector_exposure().get(sector or "UNKNOWN", 0.0)
                     + reserved_sector.get(sector or "UNKNOWN", 0.0)
                 ) / rate,
                 current_position_notional=(
+                    allocated_risk.current_position_notional / rate if allocated_risk else
                     abs(position.quantity) * position.last_price if position else 0.0
                 ) + reserved_current / rate,
             )
@@ -585,17 +615,22 @@ class TradingService:
         return self._risk.disabled_controls
 
     @contextmanager
-    def paper_monitoring(self, timeout: float) -> Iterator[None]:
-        """Bound lock admission, not running broker/database/provider operations."""
+    def paper_monitoring(self, timeout: float | None = None) -> Iterator[None]:
+        """Serialize protection reads and decisions without creating an execution reservation."""
         if self.mode is not TradingMode.PAPER:
             raise ValueError("protective monitoring requires PAPER mode")
-        if not self._submit_lock.acquire(timeout=timeout):
+        if not self._submit_lock.acquire(timeout=-1 if timeout is None else timeout):
             raise RuntimeError("PROTECTIVE_EXECUTION_LOCK_TIMEOUT")
         try:
-            with self.paper_strategy_change():
-                yield
+            yield
         finally:
             self._submit_lock.release()
+
+    @contextmanager
+    def paper_execution_change(self) -> Iterator[None]:
+        """Protect a simulator operation that can change orders or fills."""
+        with self._submit_lock, self._execution_reservation():
+            yield
 
     @contextmanager
     def paper_strategy_change(self) -> Iterator[None]:
@@ -792,7 +827,12 @@ class TradingService:
         instrument_rate = self.portfolio.rate_to_base(inst.currency)
         portfolio_state = self.portfolio.risk_state(
             inst.instrument_id, sector=self._sector_of(inst.instrument_id), **stats)
-        reservations = self._open_order_reservations(
+        allocation_account = self._allocation_account(
+            inst, now, include_market_stats=False, exclude_order_id=excluded,
+            exclude_signal_id=str(t.signal.signal_id) if t.signal is not None else None,
+        ) if self._allocation_account is not None and t.intent is OrderIntent.ENTRY else None
+        reservations = ((0.0, {}, 0.0, 0.0) if isinstance(allocation_account, dict) else None
+                        ) if allocation_account is not None else self._open_order_reservations(
             instrument_id=inst.instrument_id,
             currency=inst.currency,
             sector=self._sector_of(inst.instrument_id),
@@ -823,21 +863,34 @@ class TradingService:
             current_position_notional=(
                 portfolio_state.current_position_notional + reserved_current),
         )
+        available_cash = max(
+            0.0, self.portfolio.cash.get(inst.currency.upper(), 0.0) - reserved_cash / instrument_rate
+            - (self.portfolio.short_cash_reserve(inst.currency)
+               if t.intent is OrderIntent.ENTRY and self._sizing_limits is not None
+               and self._sizing_limits.max_total_notional is not None else 0.0),
+        )
+        open_positions = len(self.portfolio.positions()) + len(reserved_new_positions)
+        if isinstance(allocation_account, dict):
+            allocated_risk = allocation_account["risk_state"]
+            portfolio_state = replace(
+                portfolio_state, gross_notional_exposure=allocated_risk.gross_notional_exposure,
+                sector_exposure=allocated_risk.sector_exposure,
+                current_position_notional=allocated_risk.current_position_notional,
+            )
+            available_cash = (0.0 if allocation_account["open_orders_for_instrument"]
+                              else allocation_account["available_cash"] / instrument_rate)
+            open_positions = allocation_account["open_positions"]
         return RiskContext(
             assessed_at=now,
             market_data_timestamp=quote[1] if quote else None,
             market_data_valid=quote is not None,
             reference_price=quote[0] if quote else None,
-            available_cash=max(
-                0.0,
-                self.portfolio.cash.get(inst.currency.upper(), 0.0)
-                - reserved_cash / instrument_rate,
-            ),
+            available_cash=available_cash,
             estimated_fees=0.0,
             current_position_quantity=current_quantity,
             current_position_side=current_side,
-            open_positions=len(self.portfolio.positions()) + len(reserved_new_positions),
-            trades_today=sum(
+            open_positions=open_positions,
+            trades_today=self.portfolio.opening_trade_count(now) if self._count_opening_trades else sum(
                 1 for f in self.portfolio.fills if f.timestamp.date() == today),
             intent=t.intent, stop_loss=t.stop_loss, take_profit=t.take_profit,
             signal=t.signal,

@@ -29,6 +29,7 @@ class MockProvider(MarketDataProvider):
         clock: Callable[[], datetime] | None = None,
         synthetic_india: bool = False,
         synthetic_us: bool = False,
+        india_stop_gap_stress: bool = False,
     ) -> None:
         self._instruments = dict(instruments)
         self._bars = dict(bars or {})
@@ -37,6 +38,7 @@ class MockProvider(MarketDataProvider):
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._synthetic_india = synthetic_india
         self._synthetic_us = synthetic_us
+        self._india_stop_gap_stress = india_stop_gap_stress
 
     def _synthetic(self, instrument: Instrument) -> bool:
         return ((self._synthetic_india and instrument.market == "IN")
@@ -103,13 +105,16 @@ class MockProvider(MarketDataProvider):
         cutoff = min(end, self._clock())
         return df.loc[(df.index >= start) & (df.index <= cutoff)].copy()
 
-    @staticmethod
-    def _synthetic_sample(instrument: Instrument, stamp: pd.Timestamp) -> tuple[float, int]:
+    def _synthetic_sample(self, instrument: Instrument, stamp: pd.Timestamp) -> tuple[float, int]:
         key = instrument.instrument_id.encode()
         base = 100 + int.from_bytes(sha256(key).digest()[:2], "big") % 2400
         minute = int(stamp.timestamp()) // 60
         noise = int.from_bytes(sha256(key + str(minute).encode()).digest()[:2], "big")
-        price = base * (1 + (minute % 193 - 96) / 9000 + (noise % 31 - 15) / 10000)
+        cycle = minute % 193
+        if instrument.market == "IN" and not self._india_stop_gap_stress:
+            phase = minute % 384
+            cycle = min(phase, 384 - phase)
+        price = base * (1 + (cycle - 96) / 9000 + (noise % 31 - 15) / 10000)
         ticks = round(price / instrument.tick_size)
         return float(ticks * Decimal(str(instrument.tick_size))), 10_000 + noise
 

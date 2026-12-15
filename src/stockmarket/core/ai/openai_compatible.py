@@ -12,6 +12,7 @@ from urllib.request import Request, urlopen
 
 from ..security import Secret
 from .analyst import AIUnavailable
+from .http_errors import provider_error
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _MAX_RESPONSE_BYTES = 1_048_576
@@ -179,8 +180,8 @@ class OpenAICompatibleProvider:
                 raw = response.read(_MAX_RESPONSE_BYTES + 1)
         except HTTPError as exc:
             raise AIUnavailable(
-                f"AI provider returned HTTP {exc.code}",
-                retryable=exc.code in {408, 429} or exc.code >= 500) from None
+                f"AI provider returned {provider_error(exc)}",
+                retryable=exc.code == 408 or exc.code >= 500) from None
         except (URLError, TimeoutError, OSError):
             raise AIUnavailable("AI provider request failed", retryable=True) from None
 

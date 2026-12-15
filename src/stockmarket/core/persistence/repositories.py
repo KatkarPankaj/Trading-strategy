@@ -123,6 +123,9 @@ class _Repository:
 class ExecutionReservationRepository(_Repository):
     """A durable account-wide submission claim; expiry never permits automatic takeover."""
 
+    def has_reservations(self) -> bool:
+        return bool(self._db.query("SELECT 1 FROM execution_reservations LIMIT 1"))
+
     def acquire(self, account_id: str, owner_id: str, now: datetime) -> None:
         with self._db.transaction():
             self._db.execute(
@@ -1163,6 +1166,21 @@ class ProposalSubmissionRepository(_Repository):
             row["proposal_payload"] = json.loads(row["proposal_payload"])
         return rows
 
+    def terminal_order_matches(self) -> list[dict[str, Any]]:
+        return self._db.query(
+            """SELECT s.proposal_id, s.client_order_id, s.state, o.status, o.error,
+                      o.filled_quantity,
+                      (SELECT COALESCE(SUM(f.quantity), 0) FROM fills f
+                       WHERE f.client_order_id = o.client_order_id) AS durable_fill_quantity
+               FROM proposal_submissions s
+               JOIN trade_proposals p ON p.proposal_id = s.proposal_id
+               JOIN orders o ON o.client_order_id = s.client_order_id
+                            AND o.signal_id = p.signal_id
+                            AND o.instrument_id = p.instrument_id
+                            AND o.side = p.side
+               WHERE o.status IN ('FILLED', 'CANCELLED', 'REJECTED', 'FAILED')
+               ORDER BY s.created_at, s.proposal_id""")
+
 
 class AutonomousResearchRepository(_Repository):
     """Durable idempotency and per-candidate checkpoints for research-only runs."""
@@ -1306,6 +1324,7 @@ class SignalGenerationRepository(_Repository):
         signal: Any | None,
         generated_at: datetime,
         payload: Mapping[str, Any],
+        previous_watch_generation_id: str | None = None,
     ) -> dict[str, Any]:
         with self._db.transaction():
             if status not in {"SIGNAL_GENERATED", "REJECTED"}:
@@ -1322,21 +1341,30 @@ class SignalGenerationRepository(_Repository):
                        WHERE run_id = ? AND instrument_id = ?""",
                     (run_id, candidate_id))
                 research_only = payload.get("research_only") is True
-                allowed_stages = {"STRATEGY_SELECTED", "SIGNAL_GENERATED"} if research_only else {"STRATEGY_SELECTED"}
+                allowed_stages = ({"STRATEGY_SELECTED", "SIGNAL_GENERATED"}
+                                  if research_only or previous_watch_generation_id else {"STRATEGY_SELECTED"})
                 if not candidate_rows or candidate_rows[0]["stage"] not in allowed_stages:
                     raise RuntimeError(
                         "signal generation requires a STRATEGY_SELECTED candidate")
                 candidate_payload = json.loads(candidate_rows[0]["payload"])
                 if not research_only:
+                    if previous_watch_generation_id is not None:
+                        previous = candidate_payload.get("signal_generation") or {}
+                        previous_bar = previous.get("provenance", {}).get("data_timestamp")
+                        if (candidate_rows[0]["stage"] != "SIGNAL_GENERATED"
+                                or previous.get("generation_id") != previous_watch_generation_id
+                                or not previous_bar or data_timestamp is None
+                                or data_timestamp <= datetime.fromisoformat(previous_bar)):
+                            raise RuntimeError("breakout watch changed or has no new completed bar")
                     candidate_payload["stage"] = "SIGNAL_GENERATED"
                     candidate_payload["signal_generation"] = payload
                     self._db.execute(
                         """UPDATE autonomous_research_candidates
                            SET stage = 'SIGNAL_GENERATED', updated_at = ?, payload = ?
                            WHERE run_id = ? AND instrument_id = ?
-                             AND stage = 'STRATEGY_SELECTED'""",
+                             AND stage = ?""",
                         (ts(generated_at), to_json(candidate_payload),
-                         run_id, candidate_id))
+                         run_id, candidate_id, candidate_rows[0]["stage"]))
                     claimed_candidate = self._db.query(
                         """SELECT payload, stage FROM autonomous_research_candidates
                            WHERE run_id = ? AND instrument_id = ?""",
@@ -2008,7 +2036,25 @@ class PaperOutcomeRepository(_Repository):
         rows = self._db.query(
             "SELECT payload, known_at FROM paper_outcomes ORDER BY closed_at DESC, outcome_id LIMIT ?",
             (limit,))
-        return [{**json.loads(row["payload"]), "known_at": row["known_at"]} for row in rows]
+        outcomes = [{**json.loads(row["payload"]), "known_at": row["known_at"]} for row in rows]
+        for outcome in outcomes:
+            if outcome.get("market") != "IN":
+                continue
+            entry_side = "BUY" if outcome["side"] == "LONG" else "SELL"
+            entries = self._db.query(
+                """SELECT f.client_order_id, s.proposal_payload FROM fills f
+                   LEFT JOIN proposal_submissions s ON s.client_order_id = f.client_order_id
+                   WHERE f.side = ? AND f.fill_id IN (SELECT value FROM json_each(?))""",
+                (entry_side, to_json(outcome["fill_ids"])))
+            expected = None
+            if entries and len({row["client_order_id"] for row in entries}) == 1 and entries[0]["proposal_payload"]:
+                proposal = json.loads(entries[0]["proposal_payload"])
+                if proposal.get("quantity") == outcome["entry_quantity"]:
+                    expected = (proposal.get("provenance") or {}).get(
+                        "expected_round_trip_after_costs", {}).get("net_pnl")
+            outcome["expected_net_pnl"] = expected
+            outcome["net_pnl_variance"] = outcome["net_pnl"] - expected if expected is not None else None
+        return outcomes
 
     def ordered_fills(self) -> list[dict[str, Any]]:
         # Legacy same-time fills have no ordering provenance. Refuse to invent it.

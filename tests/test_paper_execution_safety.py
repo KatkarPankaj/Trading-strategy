@@ -2,19 +2,34 @@ from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import RLock
 from unittest import TestCase
+from unittest.mock import Mock
 
 from stockmarket.core.brokers import BrokerError, BrokerRejected, PaperBroker
+from stockmarket.core.executors import TradingMode
 from stockmarket.core.india_charges import estimate_cnc_leg
 from stockmarket.core.models import OrderSide, OrderStatus, OrderType, TradeIntent
 from stockmarket.core.order_management import ManagedOrder
 from stockmarket.core.persistence import SQLiteDatabase, Store, migrate
 from stockmarket.core.portfolio import PortfolioManager
+from stockmarket.core.persistence.database import DatabaseError
+from stockmarket.core.trading_service import TradingService
 
 from test_trade_intent import NOW, make_instrument
 
 
 class ExecutionReservationTests(TestCase):
+    def test_protection_preparation_timeout_does_not_take_execution_reservation(self):
+        service = object.__new__(TradingService)
+        service.mode = TradingMode.PAPER
+        service._submit_lock = RLock()
+        service.paper_strategy_change = Mock()
+        with self.assertRaisesRegex(DatabaseError, "DATABASE_LOCK_TIMEOUT"):
+            with service.paper_monitoring(0.1):
+                raise DatabaseError("DATABASE_LOCK_TIMEOUT")
+        service.paper_strategy_change.assert_not_called()
+
     def test_separate_database_connections_cannot_acquire_same_account(self):
         with TemporaryDirectory() as directory:
             path = str(Path(directory) / "paper.db")
@@ -68,6 +83,14 @@ class PaperQuoteBoundaryTests(TestCase):
         self.assertEqual(self.portfolio.fills, ())
         self.assertEqual(self.portfolio.cash["USD"], 10_000)
 
+    def test_market_paper_fill_waits_for_book_and_buys_at_ask(self):
+        self.broker.execution_book = lambda _: None
+        self.broker.submit_order(self.order())
+        self.assertEqual(self.portfolio.fills, ())
+        self.broker.execution_book = lambda _: (99.9, 100.2)
+        self.broker.update_price(self.instrument.instrument_id, 100.0, NOW)
+        self.assertEqual(self.portfolio.fills[0].price, 100.2)
+
     def test_india_cnc_simulated_target_and_stop_book_fees_and_net_cash(self):
         instrument = replace(self.instrument, instrument_id="XNSE:TEST", symbol="TEST",
                              exchange="XNSE", market="IN", timezone="Asia/Kolkata",
@@ -104,6 +127,18 @@ class PaperQuoteBoundaryTests(TestCase):
     def test_fixed_india_daily_loss_blocks_entries_but_allows_exit(self):
         self._check_fixed_india_loss("daily")
 
+    def test_india_flat_portfolio_rolls_daily_loss_without_an_order(self):
+        instrument = replace(self.instrument, instrument_id="XNSE:TEST", symbol="TEST",
+                             exchange="XNSE", market="IN", timezone="Asia/Kolkata", currency="INR")
+        portfolio = PortfolioManager("INR", 100_000, timezone="Asia/Kolkata")
+        portfolio.period_clock = lambda: self.at
+        portfolio.apply_fill(instrument, OrderSide.BUY, 10, 100, self.at)
+        portfolio.apply_fill(instrument, OrderSide.SELL, 10, 90, self.at)
+        self.assertEqual(portfolio.daily_pnl, -100)
+        self.at += timedelta(days=3)
+        self.assertEqual(portfolio.daily_pnl, 0)
+        self.assertEqual(portfolio.realized_pnl, -100)
+
     def test_india_paper_gap_cannot_fill_above_notional_limit(self):
         instrument = replace(self.instrument, instrument_id="XNSE:TEST", symbol="TEST",
                              exchange="XNSE", market="IN", timezone="Asia/Kolkata", currency="INR")
@@ -119,6 +154,30 @@ class PaperQuoteBoundaryTests(TestCase):
         broker.update_price(instrument.instrument_id, 101, self.at)
         self.assertEqual(broker.order_status(pending).error, "PAPER_ENTRY_FILL_EXCEEDS_NOTIONAL_LIMIT")
         self.assertFalse(portfolio.fills)
+
+    def test_india_short_fill_cannot_exceed_gross_exposure_cap(self):
+        base = replace(self.instrument, exchange="XNSE", market="IN", timezone="Asia/Kolkata",
+                       currency="INR", shortable=True)
+        first, second, short = [
+            replace(base, instrument_id=f"XNSE:{symbol}", symbol=symbol)
+            for symbol in ("FIRST", "SECOND", "SHORT")]
+        portfolio = PortfolioManager("INR", 100_000)
+        broker = PaperBroker(portfolio, {i.instrument_id: i for i in (first, second, short)},
+                             clock=lambda: self.at, max_entry_notional_inr=25_000,
+                             max_entry_gross_exposure_inr=75_000)
+        broker.connect()
+        for instrument in (first, second):
+            broker.update_price(instrument.instrument_id, 100, self.at)
+            broker.submit_order(self.order(client_order_id=instrument.symbol, quantity=250,
+                                           instrument_id=instrument.instrument_id, symbol=instrument.symbol))
+        broker.update_price(first.instrument_id, 104, self.at)
+        broker.update_price(short.instrument_id, 101, self.at)
+        pending = broker.submit_order(self.order(
+            client_order_id="short", instrument_id=short.instrument_id, symbol=short.symbol, quantity=245,
+            side=OrderSide.SELL, trade_intent=TradeIntent.SHORT_SELL, order_type=OrderType.STOP, stop_price=100))
+        broker.update_price(short.instrument_id, 100, self.at)
+        self.assertEqual(broker.order_status(pending).error, "PAPER_ENTRY_FILL_EXCEEDS_GROSS_EXPOSURE_LIMIT")
+        self.assertNotIn(short.instrument_id, portfolio.positions())
 
     def _check_fixed_india_loss(self, scope):
         instrument = replace(self.instrument, instrument_id="XNSE:TEST", symbol="TEST",

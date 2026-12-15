@@ -66,6 +66,14 @@ class TwelveDataProviderTest(unittest.TestCase):
             self.sap, "1d", NOW - timedelta(days=5), NOW)
         self.assertTrue(df.empty)
 
+    def test_vendor_decimal_tail_removal_preserves_substantial_off_tick_values(self):
+        payload = bars("2026-10-05 13:55:00", "2026-10-05 14:00:00")
+        payload["values"][0]["close"] = "100.50001"
+        payload["values"][1]["close"] = "100.505"
+        frame = self.provider(FakeTransport(payload)).get_ohlcv(
+            self.sap, "5m", NOW - timedelta(minutes=5), NOW)
+        self.assertEqual(frame["close"].tolist(), [100.5, 100.505])
+
     def test_daily_bars_dated_before_intraday_start_are_trimmed_to_request(self):
         from stockmarket.core.data.quality import validate_bars
         start = NOW - timedelta(days=3)

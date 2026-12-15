@@ -13,6 +13,7 @@ from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
 
 from .ai.candidate_assessment import (
+    CandidateAssessmentError,
     CandidateAssessmentService,
     OpportunityState,
 )
@@ -144,6 +145,9 @@ class AutonomousResearchService:
         self.settings = settings
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.strategy_refresh: Callable[[], None] | None = None
+        self.india_web_research: Callable[..., list[dict]] | None = None
+        self.codex_shortlist: Callable[..., list[dict]] | None = None
+        self.india_web_capital_context: Callable[[datetime], Mapping[str, Any]] | None = None
         self._session_lock = threading.Lock()
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
@@ -378,6 +382,11 @@ class AutonomousResearchService:
                 "session": timestamp.astimezone(ZoneInfo(self.markets.get(code).timezone)).date().isoformat(),
                 "limit": 25,
             }
+            if universe_id == "IN_NIFTY50" and code == "IN" and not validated_selection \
+                    and self.india_web_research is not None and "orb_vwap" in request["strategy_allowlist"]:
+                request["session_shortlist"]["source"] = "openai_web_search"
+            if self.codex_shortlist is not None and code in {"IN", "US"} and not validated_selection:
+                request["session_shortlist"]["source"] = "codex_subscription"
             if shortlist_exclusions:
                 if universe_id != "IN_NIFTY50" or validated_selection:
                     raise ValueError("shortlist exclusions require experimental Nifty 50 research")
@@ -510,8 +519,18 @@ class AutonomousResearchService:
                         eligible_ids = [row["snapshot_id"]
                                         for row in self.candidate_research.research_runs.snapshots(research_id)
                                         if row["instrument_id"] not in excluded_ids]
-                    payload["shortlist"] = self.candidate_assessment.shortlist(
-                        eligible_ids, market=scope["market"], session=scope["session"])
+                    if scope.get("source") == "codex_subscription":
+                        payload["shortlist"] = self._codex_shortlist(
+                            scope, eligible_ids, request["strategy_allowlist"])
+                        if receipt := payload["shortlist"].get("learning_receipt"):
+                            receipt["research_batch_id"] = run_id
+                        if receipt := payload["shortlist"].get("historical_learning_receipt"):
+                            receipt["research_batch_id"] = run_id
+                    elif scope.get("source") == "openai_web_search":
+                        payload["shortlist"] = self._india_web_shortlist(scope, eligible_ids)
+                    else:
+                        payload["shortlist"] = self.candidate_assessment.shortlist(
+                            eligible_ids, market=scope["market"], session=scope["session"])
                     self._update(run_id, "RUNNING", "ASSESSING", payload)
                 shortlist = payload["shortlist"]
                 if shortlist["status"] != "RESEARCH_COMPLETE":
@@ -552,7 +571,18 @@ class AutonomousResearchService:
                     stored_opportunity = (
                         self.candidate_assessment.repository.opportunity_for_snapshot(
                             snapshot_id))
-                    if stored_opportunity is not None and (
+                    web_scope = request.get("session_shortlist") or {}
+                    if web_scope.get("source") in {"openai_web_search", "codex_subscription"}:
+                        ranked = ranking_by_id[instrument_id]
+                        if ranked.get("expires_at") and self._now() >= datetime.fromisoformat(ranked["expires_at"]):
+                            raise CandidateAssessmentError("Codex shortlist recommendation expired")
+                        result = self.candidate_assessment.web_ranked_opportunity(
+                            snapshot_id, ranked, strategy=ranked.get("strategy", "orb_vwap"),
+                            model=payload["shortlist"]["model"],
+                            prompt_version=payload["shortlist"]["prompt_version"],
+                        )
+                        opportunity = json.loads(json.dumps(result, default=self._json_default))
+                    elif stored_opportunity is not None and (
                         not automatic or stored_opportunity.get(
                             "assessment", {}).get("status") == "NO_VALIDATED_STRATEGY"
                     ) and self._assessment_matches_request(stored_opportunity, request):
@@ -660,6 +690,103 @@ class AutonomousResearchService:
             payload["failure"] = f"{type(exc).__name__}: {exc}"
             self._update(run_id, "INTERRUPTED", "INTERRUPTED", payload)
             raise
+
+    def _codex_shortlist(self, scope: dict, snapshot_ids: list[str], strategies: list[str]) -> dict:
+        record = {**scope, "model": "codex", "prompt_version": "public-shortlist-v2",
+                  "provider": "codex_subscription", "status": "RESEARCH_COMPLETE",
+                  "candidates": [], "execution": "NOT_SUBMITTED"}
+        market = scope["market"]
+        now = self._now().astimezone(ZoneInfo(self.markets.get(market).timezone))
+        if now.date().isoformat() != scope["session"]:
+            return {**record, "status": "AI_INVALID", "reason": "Research session expired"}
+        symbols = {}
+        for snapshot_id in snapshot_ids:
+            try:
+                context = self.candidate_assessment.snapshot_context(snapshot_id)
+            except CandidateAssessmentError:
+                continue
+            instrument = self.candidate_assessment.instruments[context.instrument_id]
+            if (instrument.market == market and instrument.active and instrument.tradable
+                    and not self.candidate_assessment._has_missing_critical_evidence(context)):
+                symbols[instrument.symbol] = instrument.instrument_id
+        if not symbols:
+            return {**record, "reason": "NO_ELIGIBLE_CANDIDATES", "candidate_count": 0,
+                    "historical_learning_receipt": {"status": "NOT_SENT", "public_knowledge_version": None,
+                                                    "public_finding_ids": [], "patterns": []}}
+        record["researched_instrument_ids"] = list(symbols.values())
+        started = self._now()
+        diagnostics = {}
+        try:
+            ranked = self.codex_shortlist(
+                set(symbols), now, market=market, strategies=strategies, diagnostics=diagnostics)
+        except RuntimeError as exc:
+            record.update(status="AI_UNAVAILABLE", reason=str(exc))
+            ranked = []
+        except ValueError:
+            record.update(status="AI_INVALID", reason="INVALID_OR_EXPIRED_CODEX_RESPONSE")
+            ranked = []
+        completed = self._now()
+        record["evaluated_at"] = completed.isoformat()
+        record["duration_seconds"] = (completed - started).total_seconds()
+        record["candidate_count"] = len(ranked)
+        record.update(diagnostics)
+        if not ranked and not record.get("reason"):
+            record["reason"] = "NO_VALIDATED_CANDIDATES"
+        record["candidates"] = [
+            {**row, "instrument_id": symbols[row["symbol"]], "rank": row["ranking"],
+             "provider": "codex_subscription",
+             "directional_bias": "BEARISH" if row["direction"] == "SHORT" else "BULLISH",
+             "rationale": row["reasoning"]}
+            for row in ranked
+        ]
+        return record
+
+    def _india_web_shortlist(self, scope: dict, snapshot_ids: list[str]) -> dict:
+        from .ai.india_web_research import WEB_RESEARCH_MODEL
+
+        record = {**scope, "model": WEB_RESEARCH_MODEL, "prompt_version": (
+                    "india-web-research-v2" if self.india_web_capital_context else "india-web-research-v1"),
+                  "status": "RESEARCH_COMPLETE", "candidates": [], "excluded": [],
+                  "execution": "NOT_SUBMITTED"}
+        symbols: dict[str, str] = {}
+        for snapshot_id in snapshot_ids:
+            row = self.candidate_research.research_runs.get_snapshot(snapshot_id)
+            if row is None:
+                raise RuntimeError("India web research snapshot is missing")
+            instrument = self.candidate_assessment.instruments[row["instrument_id"]]
+            if instrument.market == "IN" and instrument.exchange == "XNSE" \
+                    and instrument.active and instrument.tradable:
+                symbols[instrument.symbol] = instrument.instrument_id
+                if len(symbols) == scope["limit"]:
+                    break
+        record["researched_instrument_ids"] = list(symbols.values())
+        if self.india_web_research is None:
+            return {**record, "status": "AI_UNAVAILABLE", "reason": "Web research is unavailable"}
+        try:
+            now = self._now().astimezone(ZoneInfo(self.markets.get("IN").timezone))
+            if now.date().isoformat() != scope["session"]:
+                return {**record, "status": "AI_INVALID", "reason": "Web research session expired"}
+            if self.india_web_capital_context is None:
+                ranked = self.india_web_research(set(symbols), now)
+            else:
+                context = dict(self.india_web_capital_context(now))
+                record["capital_context"] = context
+                ranked = self.india_web_research(set(symbols), now, capital_context=context)
+        except RuntimeError as exc:
+            return {**record, "status": "AI_UNAVAILABLE", "reason": str(exc)}
+        except ValueError as exc:
+            return {**record, "status": "AI_INVALID", "reason": str(exc)}
+        record["evaluated_at"] = self._now().isoformat()
+        record["candidates"] = [
+            {"instrument_id": symbols[row["symbol"]], "rank": row["ranking"],
+             "direction": row.get("direction", "LONG"),
+             "directional_bias": "BEARISH" if row.get("direction") == "SHORT" else "BULLISH",
+             "market_conditions": row.get("market_conditions", "uncertain"),
+             "rationale": row["reasoning"],
+             "confidence": row["confidence"], "sources": row["sources"]}
+            for row in ranked
+        ]
+        return record
 
     def _assessment_matches_request(
         self, opportunity: Mapping[str, Any], request: Mapping[str, Any],

@@ -93,7 +93,7 @@ class HealthMonitor:
         unhealthy = [n for n, c in checks.items() if not c["healthy"]]
         if not unhealthy:
             status = OK
-        elif any(n in ("database", "broker") for n in unhealthy):
+        elif any(n in ("database", "broker", "protection") for n in unhealthy):
             status = DOWN
         else:
             status = DEGRADED

@@ -11,3 +11,4 @@ uvicorn==0.54.0
 pydantic==2.12.3
 psycopg[binary]==3.2.3
 websockets>=14,<18
+upstox-python-sdk==2.32.0

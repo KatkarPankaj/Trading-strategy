@@ -1,13 +1,22 @@
 import json
 import unittest
+from io import BytesIO
 from unittest.mock import patch
 from urllib.error import HTTPError
 
 from stockmarket.core.ai.analyst import AIAnalyst, AIUnavailable
+from stockmarket.core.ai.http_errors import provider_error
 from stockmarket.core.ai.openai_compatible import OpenAICompatibleProvider
 from stockmarket.core.ai.schemas import CandidateAssessmentSchema
 from stockmarket.core.security import Secret
 
+
+def test_credit_exhaustion_is_reported_without_provider_message():
+    body = BytesIO(b'{"error":{"type":"insufficient_quota",'
+                   b'"code":"credit_balance_exhausted","message":"private provider detail"}}')
+    error = HTTPError("https://api.openai.com", 429, "quota", {}, body)
+    assert provider_error(error) == "HTTP 429 (credit_balance_exhausted)"
+    assert body.closed
 
 class StructuredOutputTests(unittest.TestCase):
     def provider(self, base_url="https://api.openai.com/v1"):

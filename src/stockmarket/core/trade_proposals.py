@@ -15,7 +15,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from zoneinfo import ZoneInfo
 
 from .data.provider import interval_delta
-from .india_charges import estimate_cnc_leg, stress_cnc_leg
+from .india_charges import estimate_cnc_leg, paper_entry_economics, stress_cnc_leg
 from .markets import MarketRegistry, SessionPhase, UnknownMarket
 from .models import (
     Instrument,
@@ -30,6 +30,7 @@ from .portfolio import PortfolioError, PortfolioManager
 from .risk import OrderIntent, RiskContext, RiskEngine
 from .risk_portfolio import order_key_for
 from .sizing import SizingLimits, size_position
+from .strategies.india_intraday import INDIA_INTRADAY_SETUPS
 logger = logging.getLogger(__name__)
 
 
@@ -76,6 +77,11 @@ class TradeProposalService:
         india_paper_charge_gate: bool = False,
         india_paper_same_session_estimate: bool = False,
         india_paper_slippage_bps: float | None = None,
+        proposal_submission: Callable[[str], Mapping[str, Any] | None] | None = None,
+        minimum_net_reward_risk: float = 0.0,
+        stop_stress_bps: float = 0.0,
+        remaining_daily_loss: Callable[[datetime], float] | None = None,
+        count_opening_trades: bool = False,
     ) -> None:
         self.autonomous_repository = autonomous_repository
         self.research_repository = research_repository
@@ -105,6 +111,11 @@ class TradeProposalService:
         ):
             raise ValueError("India paper charge gate requires configured slippage")
         self.india_paper_slippage_bps = india_paper_slippage_bps
+        self.proposal_submission = proposal_submission
+        self.minimum_net_reward_risk = minimum_net_reward_risk
+        self.stop_stress_bps = stop_stress_bps
+        self.remaining_daily_loss = remaining_daily_loss
+        self.count_opening_trades = count_opening_trades
         self.closed_india_proposal_ids: Callable[[], set[str]] | None = None
 
     def evaluate(
@@ -252,6 +263,12 @@ class TradeProposalService:
             "portfolio_risk_disabled_controls": self.risk_engine.disabled_controls,
             "sizing_limits": self.sizing_limits,
         }
+        remaining_daily_loss = (self.remaining_daily_loss(evaluated_at)
+                                if self.remaining_daily_loss is not None else None)
+        if self.india_paper_charge_gate and instrument.market == "IN":
+            base_input.update(minimum_net_reward_risk=self.minimum_net_reward_risk,
+                              stop_stress_bps=self.stop_stress_bps,
+                              remaining_daily_loss=remaining_daily_loss)
         fingerprint = self._fingerprint(base_input)
         key = self._fingerprint({
             "signal_id": signal.signal_id,
@@ -307,7 +324,7 @@ class TradeProposalService:
                 started=started, context=base_input, fingerprint=fingerprint,
                 idempotency_key=key,
             )
-        if account["open_orders_for_instrument"]:
+        if account["pending_entry_for_instrument"]:
             return self._reject(
                 "OPEN_ORDER_EXISTS: an active order already targets this instrument.",
                 signal=signal, generation=generation, run_id=run_id,
@@ -315,7 +332,7 @@ class TradeProposalService:
                 started=started, context=base_input, fingerprint=fingerprint,
                 idempotency_key=key,
             )
-        if self.proposal_repository.has_approved_for_instrument(instrument_id):
+        if account["active_proposal_for_instrument"]:
             return self._reject(
                 "UNSUBMITTED_PROPOSAL_EXISTS: a prior approved proposal for this instrument remains unsubmitted.",
                 signal=signal, generation=generation, run_id=run_id,
@@ -390,20 +407,41 @@ class TradeProposalService:
             if signal.take_profit is not None else None,
         )
         estimated_fees = 0.0
-        if self.india_paper_charge_gate and instrument.market == "IN" and side is OrderSide.BUY:
+        if self.india_paper_charge_gate and instrument.market == "IN":
             target = base_signal.take_profit
             limits = self.risk_engine.limits
-            def estimate(price: float, *, sell: bool) -> float:
-                if self.india_paper_same_session_estimate:
-                    return estimate_cnc_leg(sizing.quantity, price, sell=sell, delivery=False,
-                                            conservative=False)
-                return stress_cnc_leg(sizing.quantity, price, sell=sell)
+            buy = side is OrderSide.BUY
 
-            estimated_fees = estimate(entry_base, sell=False)
-            if (target is None or limits is None or (target - entry_base) * sizing.quantity
-                    <= estimated_fees + estimate(target, sell=True)
-                    + (entry_base + target) * sizing.quantity
-                    * self.india_paper_slippage_bps / 10_000):
+            def estimate(quantity: int, price: float, sell: bool) -> float:
+                if self.india_paper_same_session_estimate:
+                    return estimate_cnc_leg(quantity, price, sell=sell, delivery=False,
+                                            conservative=False)
+                return stress_cnc_leg(quantity, price, sell=sell)
+
+            economics = None
+            if target is not None and self.india_paper_slippage_bps is not None:
+                slippage = self.india_paper_slippage_bps / 10_000
+                entry_fill = entry_base * (1 + slippage if buy else 1 - slippage)
+                quantity = sizing.quantity
+                while instrument.is_valid_order_quantity(quantity):
+                    economics = paper_entry_economics(
+                        quantity, entry_fill, target, stop_base, buy=buy,
+                        slippage=slippage, fee_estimator=estimate, stop_stress_bps=self.stop_stress_bps)
+                    if remaining_daily_loss is None or economics["stressed_net_stop_loss"] <= remaining_daily_loss:
+                        break
+                    quantity -= instrument.lot_size
+                else:
+                    return self._reject(
+                        "INSUFFICIENT_REMAINING_DAILY_LOSS_BUDGET", signal=signal, generation=generation,
+                        run_id=run_id, candidate_id=instrument_id, evaluated_at=evaluated_at,
+                        started=started, context=base_input, fingerprint=fingerprint, idempotency_key=key)
+                if quantity < sizing.quantity:
+                    sizing = replace(sizing, quantity=quantity, binding_constraint="stressed_daily_loss",
+                                     caps={**sizing.caps, "stressed_daily_loss": quantity})
+            if economics is not None:
+                estimated_fees = economics["entry_fee"]
+                base_input["expected_round_trip_after_costs"] = economics
+            if economics is None or limits is None or economics["net_pnl"] <= 0:
                 return self._reject(
                     "EXPECTED_NET_PROFIT_AFTER_CHARGES_NOT_POSITIVE",
                     signal=signal, generation=generation, run_id=run_id,
@@ -411,6 +449,12 @@ class TradeProposalService:
                     started=started, context=base_input, fingerprint=fingerprint,
                     idempotency_key=key, sizing=sizing,
                 )
+            if economics["net_reward_risk"] < self.minimum_net_reward_risk:
+                return self._reject(
+                    "MIN_NET_REWARD_RISK_NOT_MET", signal=signal, generation=generation,
+                    run_id=run_id, candidate_id=instrument_id, evaluated_at=evaluated_at,
+                    started=started, context=base_input, fingerprint=fingerprint, idempotency_key=key,
+                    sizing=sizing)
         market_timezone = ZoneInfo(instrument.timezone)
         now_local_day = evaluated_at.astimezone(market_timezone).date()
         risk_context = RiskContext(
@@ -423,7 +467,7 @@ class TradeProposalService:
             current_position_quantity=0,
             current_position_side=None,
             open_positions=account["open_positions"],
-            trades_today=sum(
+            trades_today=self.portfolio.opening_trade_count(evaluated_at) if self.count_opening_trades else sum(
                 1 for fill in self.portfolio.fills
                 if fill.timestamp.astimezone(market_timezone).date()
                 == now_local_day
@@ -583,9 +627,31 @@ class TradeProposalService:
             item.get("version") for item in registered
             if isinstance(item, Mapping) and item.get("name") == signal.strategy
         ), None) if isinstance(registered, (tuple, list)) else None
+        scope = request.get("session_shortlist") or {}
+        deterministic_india_setup = (
+            instrument.market == "IN" and self.sizing_limits.allocation is not None
+            and scope.get("market") == "IN" and scope.get("source") == "openai_web_search"
+            and assessment.get("recommended_strategy") == "orb_vwap"
+            and signal.strategy in INDIA_INTRADAY_SETUPS
+            and signal.strategy in request.get("strategy_allowlist", ())
+            and any(item.get("strategy") == signal.strategy and item.get("status") == "ELIGIBLE"
+                    for item in provenance.get("india_setup_evaluations", ()))
+        )
+        shortlist = candidate_payload.get("ai_shortlist") or {}
+        deterministic_subscription_setup = (
+            instrument.market in {"IN", "US"}
+            and scope.get("market") == instrument.market
+            and scope.get("source") == "codex_subscription"
+            and assessment.get("provider") == "codex_subscription"
+            and shortlist.get("instrument_id") == instrument.instrument_id
+            and signal.strategy in request.get("strategy_allowlist", ())
+            and any(item.get("strategy") == signal.strategy and item.get("status") == "ELIGIBLE"
+                    for item in provenance.get("india_setup_evaluations", ()))
+        )
         if (assessment.get("snapshot_id") != snapshot_id
                 or assessment.get("instrument_id") != instrument.instrument_id
-                or assessment.get("recommended_strategy") != signal.strategy
+                or (assessment.get("recommended_strategy") != signal.strategy
+                    and not (deterministic_india_setup or deterministic_subscription_setup))
                 or assessment_context.get("snapshot_id") != snapshot_id
                 or assessment_context.get("snapshot_created_at")
                 != snapshot.get("created_at")
@@ -684,7 +750,8 @@ class TradeProposalService:
         }, None
 
     def _account_context(
-        self, instrument: Instrument, evaluated_at: datetime,
+        self, instrument: Instrument, evaluated_at: datetime, *, include_market_stats: bool = True,
+        exclude_signal_id: str | None = None, exclude_order_id: str | None = None,
     ) -> dict[str, Any] | str:
         try:
             fx_rate = self.portfolio.rate_to_base(instrument.currency)
@@ -695,7 +762,7 @@ class TradeProposalService:
             return "MISSING_FX: configured instrument-to-account FX rate is invalid."
 
         positions = self.portfolio.positions()
-        risk_stats = dict(self.market_stats(instrument.instrument_id))
+        risk_stats = dict(self.market_stats(instrument.instrument_id)) if include_market_stats else {}
         order_history = (
             self.order_manager.orders() if self.order_manager is not None else ()
         )
@@ -719,7 +786,13 @@ class TradeProposalService:
         reserved_cash = 0.0
         reserved_sectors: dict[str, float] = {}
         reserved_instruments: set[str] = set()
+        reserved_current = 0.0
+        allocation = self.sizing_limits.allocation
         for order in open_orders:
+            if exclude_order_id is not None and order.client_order_id == exclude_order_id:
+                continue
+            if (intent := getattr(order, "trade_intent", None)) is not None and intent.is_exit:
+                continue
             remaining = order.remaining_quantity
             if remaining <= 0:
                 continue
@@ -743,6 +816,8 @@ class TradeProposalService:
                 return f"MISSING_FX_FOR_PENDING_ORDER: {exc}."
             notional = reference_price * remaining * rate
             reserved_exposure += notional
+            if order.instrument_id == instrument.instrument_id:
+                reserved_current += notional
             sector_name = order_instrument.sector or "UNKNOWN"
             reserved_sectors[sector_name] = (
                 reserved_sectors.get(sector_name, 0.0) + notional)
@@ -754,15 +829,45 @@ class TradeProposalService:
         proposal_rows = self.proposal_repository.approved()
         closed_india = (self.closed_india_proposal_ids() if instrument.instrument_id.startswith("XNSE:")
                         and self.closed_india_proposal_ids is not None else set())
+        submitted_signals = (
+            {(order.instrument_id, str(order.signal_id))
+             for order in order_history if order.signal_id is not None
+             and ((intent := getattr(order, "trade_intent", None)) is None or intent.is_entry)}
+        )
         reserved_proposal_exposure = 0.0
         reserved_proposal_cash = 0.0
         reserved_proposal_instruments: set[str] = set()
+        max_age = (self.risk_engine.limits.max_market_data_age
+                   if self.risk_engine.limits else self.settings.max_market_data_age)
+        terminal_submissions = {
+            "REJECTED_BEFORE_ORDER", "ORDER_FILLED", "ORDER_CANCELLED", "ORDER_REJECTED", "ORDER_FAILED",
+        }
         for row in proposal_rows:
             proposal = row["payload"]
-            if proposal.get("signal_id") and proposal.get("proposal_id") not in closed_india:
+            if (proposal.get("signal_id")
+                    and (proposal["instrument_id"], str(proposal["signal_id"])) not in submitted_signals
+                    and str(proposal["signal_id"]) != exclude_signal_id
+                    and proposal.get("proposal_id") not in closed_india):
+                if allocation or self.proposal_submission is not None:
+                    submission = (self.proposal_submission(proposal["proposal_id"])
+                                  if self.proposal_submission is not None else None)
+                    state = submission["state"] if submission else None
+                    if state in terminal_submissions:
+                        continue
+                    # A pending claim without a recovered order still owns capacity.
+                    # RETRYABLE means recovery proved there was no execution.
+                    if state is None or state == "RETRYABLE":
+                        try:
+                            created_at = self._parse_time(proposal.get("created_at"), "proposal created_at")
+                        except ValueError:
+                            continue
+                        if not timedelta(0) <= evaluated_at - created_at <= max_age:
+                            continue
                 reserved_proposal_instruments.add(proposal["instrument_id"])
                 reserved_proposal_exposure += float(
                     proposal.get("position_exposure", 0.0))
+                if proposal["instrument_id"] == instrument.instrument_id:
+                    reserved_current += float(proposal.get("position_exposure", 0.0))
                 reserved_proposal_cash += float(
                     proposal.get("required_cash", proposal.get(
                         "position_exposure", 0.0)))
@@ -792,9 +897,12 @@ class TradeProposalService:
                 },
             },
         )
+        short_reserve = (self.portfolio.short_cash_reserve(self.portfolio.base_currency)
+                         if self.sizing_limits.max_total_notional is not None else 0.0)
         available_cash = max(
             0.0,
-            self.portfolio.cash_base - reserved_cash - reserved_proposal_cash,
+            self.portfolio.cash_base - reserved_cash - reserved_proposal_cash - short_reserve
+            - (allocation.cash_reserve if allocation else 0.0),
         )
         return {
             "fx_rate": fx_rate,
@@ -802,15 +910,21 @@ class TradeProposalService:
             "open_positions": len(
                 set(positions) | reserved_instruments
                 | reserved_proposal_instruments),
-            "open_orders_for_instrument": instrument.instrument_id in reserved_instruments,
+            "pending_entry_for_instrument": instrument.instrument_id in reserved_instruments,
+            "active_proposal_for_instrument": instrument.instrument_id in reserved_proposal_instruments,
+            "open_orders_for_instrument": instrument.instrument_id in (
+                reserved_instruments | reserved_proposal_instruments if allocation else reserved_instruments),
             "available_cash": available_cash,
-            "risk_state": risk_state,
+            "risk_state": replace(
+                risk_state, current_position_notional=risk_state.current_position_notional + reserved_current,
+            ) if allocation else risk_state,
             "provenance": {
                 "equity": self.portfolio.equity,
                 "cash": self.portfolio.cash_base,
                 "available_cash": available_cash,
                 "reserved_cash_from_open_orders": reserved_cash,
                 "proposal_reserved_cash": reserved_proposal_cash,
+                "short_collateral": short_reserve,
                 "instrument_currency": instrument.currency,
                 "account_currency": self.portfolio.base_currency,
                 "fx_rate_to_account": fx_rate,

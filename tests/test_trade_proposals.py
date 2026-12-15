@@ -4,6 +4,7 @@ import json
 import unittest
 from dataclasses import replace
 from datetime import datetime, time, timedelta, timezone
+from types import SimpleNamespace
 from uuid import uuid4
 
 from stockmarket.core.markets import default_markets
@@ -12,13 +13,14 @@ from stockmarket.core.models import (
     RiskDecisionStatus,
     Signal,
     SignalSide,
+    TradeIntent,
 )
 from stockmarket.core.persistence import SQLiteDatabase, Store, migrate
 from stockmarket.core.persistence.repositories import to_json
 from stockmarket.core.portfolio import PortfolioManager
 from stockmarket.core.risk import RiskEngine, RiskLimits
 from stockmarket.core.risk_portfolio import PortfolioRiskLimits
-from stockmarket.core.sizing import SizingLimits
+from stockmarket.core.sizing import PaperCapitalAllocation, SizingLimits
 from stockmarket.core.trade_proposals import TradeProposalService
 
 
@@ -140,6 +142,7 @@ class TradeProposalServiceTests(unittest.TestCase):
             confidence=0.9,
             expected_edge=100.0,
             signal_id=SIGNAL_ID,
+            intent=TradeIntent.SHORT_SELL if side is SignalSide.SELL else None,
         )
         now = evaluated_at.isoformat()
         data_at = signal_time.isoformat()
@@ -326,6 +329,182 @@ class TradeProposalServiceTests(unittest.TestCase):
                 self.service.india_paper_slippage_bps = 50.0
                 result = self.service.evaluate(RUN_ID, instrument.instrument_id)
                 self.assertIn("EXPECTED_NET_PROFIT_AFTER_CHARGES_NOT_POSITIVE", result["reason"])
+
+    def test_india_paper_reserves_submitted_proposal_only_while_order_is_open(self) -> None:
+        instrument = default_markets().get("IN").instrument(
+            "HDFCBANK", mic="XNSE", asset_class=AssetClass.EQUITY, tick_size=0.05)
+        self.service.portfolio = PortfolioManager("INR", 20_000)
+        self.service.instruments = {instrument.instrument_id: instrument}
+        self.service.india_paper_charge_gate = True
+        self.service.proposal_repository = SimpleNamespace(approved=lambda: [{"payload": {
+            "proposal_id": "hdfc", "instrument_id": instrument.instrument_id,
+            "signal_id": str(SIGNAL_ID), "position_exposure": 4094.4, "required_cash": 4094.4,
+        }}])
+        order = SimpleNamespace(
+            instrument_id=instrument.instrument_id, signal_id=SIGNAL_ID,
+            timestamp=DATA_AT, remaining_quantity=3, stop_price=1364.8, limit_price=None)
+        pending = [order]
+        self.service.order_manager = SimpleNamespace(orders=lambda: (order,), open_orders=lambda: pending)
+
+        before = self.service._account_context(instrument, EVALUATED_AT)
+        self.assertAlmostEqual(before["available_cash"], 15_905.60)
+        self.assertEqual(before["provenance"]["proposal_reserved_cash"], 0)
+        pending.clear()
+        after = self.service._account_context(instrument, EVALUATED_AT)
+        self.assertEqual(after["available_cash"], 20_000)
+        self.assertEqual(after["provenance"]["reserved_cash_from_open_orders"], 0)
+
+    def test_us_order_history_releases_proposal_capacity_without_double_counting(self):
+        self.service.proposal_submission = lambda _: None
+        self.service.proposal_repository = SimpleNamespace(approved=lambda: [
+            {"payload": {"instrument_id": INSTRUMENT.instrument_id, "signal_id": str(SIGNAL_ID),
+                         "proposal_id": "amd", "created_at": EVALUATED_AT.isoformat(),
+                         "position_exposure": 300, "required_cash": 300}},
+        ])
+        history, pending = [], []
+        self.service.order_manager = SimpleNamespace(orders=lambda: history, open_orders=lambda: pending)
+        account = lambda at=EVALUATED_AT: self.service._account_context(
+            INSTRUMENT, at, include_market_stats=False)
+        self.assertTrue(account()["active_proposal_for_instrument"])
+        self.assertEqual(account()["open_positions"], 1)
+        self.assertEqual(account(EVALUATED_AT + timedelta(days=1))["open_positions"], 0)
+        order = SimpleNamespace(
+            client_order_id="amd-order", instrument_id=INSTRUMENT.instrument_id, signal_id=SIGNAL_ID,
+            trade_intent=TradeIntent.BUY, side=TradeIntent.BUY.order_side, quantity=3, timestamp=DATA_AT,
+            remaining_quantity=3, stop_price=None, limit_price=100)
+        history.append(order)
+        pending.append(order)
+        self.assertEqual(account()["open_positions"], 1)
+        self.assertEqual(account()["provenance"]["proposal_reserved_cash"], 0)
+        self.assertTrue(account()["pending_entry_for_instrument"])
+        pending.clear()
+        for state in ("ORDER_FILLED", "ORDER_CANCELLED", "ORDER_REJECTED"):
+            with self.subTest(state=state):
+                self.service.proposal_submission = lambda _, state=state: {"state": state}
+                self.assertEqual(account()["open_positions"], 0)
+                self.assertFalse(account()["active_proposal_for_instrument"])
+
+    def test_india_allocation_counts_pending_short_and_unsubmitted_long_once(self) -> None:
+        market = default_markets().get("IN")
+        short, long = [
+            market.instrument(symbol, mic="XNSE", asset_class=AssetClass.EQUITY, tick_size=0.05)
+            for symbol in ("HDFCBANK", "INFY")
+        ]
+        self.service.portfolio = PortfolioManager("INR", 20_000)
+        self.service.instruments = {i.instrument_id: i for i in (short, long)}
+        self.service.india_paper_charge_gate = True
+        self.service.sizing_limits = replace(
+            self.service.sizing_limits, allocation=PaperCapitalAllocation(20_000, 5_000, 3))
+        long_signal = uuid4()
+        self.service.proposal_repository = SimpleNamespace(approved=lambda: [
+            {"payload": {"instrument_id": short.instrument_id, "signal_id": str(SIGNAL_ID),
+                         "proposal_id": "short", "created_at": DATA_AT.isoformat(),
+                         "position_exposure": 4_000, "required_cash": 4_000}},
+            {"payload": {"instrument_id": long.instrument_id, "signal_id": str(long_signal),
+                         "proposal_id": "long", "created_at": DATA_AT.isoformat(),
+                         "position_exposure": 5_000, "required_cash": 5_000}},
+        ])
+        order = SimpleNamespace(
+            client_order_id="short", instrument_id=short.instrument_id, signal_id=SIGNAL_ID,
+            trade_intent=TradeIntent.SHORT_SELL, timestamp=DATA_AT, remaining_quantity=4,
+            stop_price=1_000, limit_price=None,
+        )
+        pending = [order]
+        self.service.order_manager = SimpleNamespace(orders=lambda: (order,), open_orders=lambda: pending)
+
+        account = self.service._account_context(long, EVALUATED_AT, include_market_stats=False)
+        self.assertTrue(account["open_orders_for_instrument"])
+        self.assertEqual((account["open_positions"], account["available_cash"]), (2, 6_000))
+        self.assertEqual(account["risk_state"].gross_notional_exposure, 9_000)
+        submitting = self.service._account_context(
+            long, EVALUATED_AT, include_market_stats=False, exclude_signal_id=str(long_signal))
+        self.assertFalse(submitting["open_orders_for_instrument"])
+        self.assertEqual((submitting["open_positions"], submitting["available_cash"]), (1, 11_000))
+        pending.clear()
+        after_cancel = self.service._account_context(long, EVALUATED_AT, include_market_stats=False)
+        self.assertEqual((after_cancel["open_positions"], after_cancel["available_cash"]), (1, 10_000))
+        expired = self.service._account_context(
+            long, EVALUATED_AT + timedelta(hours=1), include_market_stats=False)
+        self.assertEqual((expired["open_positions"], expired["available_cash"]), (0, 15_000))
+        self.service.proposal_submission = lambda _: {"state": "REJECTED_BEFORE_ORDER"}
+        rejected = self.service._account_context(long, EVALUATED_AT, include_market_stats=False)
+        self.assertEqual((rejected["open_positions"], rejected["available_cash"]), (0, 15_000))
+        for state in ("ORDER_FILLED", "ORDER_CANCELLED", "ORDER_REJECTED", "ORDER_FAILED"):
+            with self.subTest(state=state):
+                self.service.proposal_submission = lambda _, state=state: {"state": state}
+                terminal = self.service._account_context(long, EVALUATED_AT, include_market_stats=False)
+                self.assertEqual((terminal["open_positions"], terminal["available_cash"]), (0, 15_000))
+        self.service.proposal_submission = lambda _: {"state": "SUBMITTING"}
+        unresolved = self.service._account_context(
+            long, EVALUATED_AT + timedelta(hours=1), include_market_stats=False)
+        self.assertTrue(unresolved["active_proposal_for_instrument"])
+        self.assertEqual((unresolved["open_positions"], unresolved["available_cash"]), (1, 10_000))
+
+    def test_indigo_completed_short_allows_fresh_reentry_in_either_direction(self):
+        from unittest.mock import patch
+
+        at = datetime(2026, 12, 4, 6, 16, tzinfo=timezone.utc)
+        instrument = default_markets().get("IN").instrument(
+            "INDIGO", mic="XNSE", asset_class=AssetClass.EQUITY, tick_size=0.05,
+            shortable=True, sector="Services")
+        for side in (SignalSide.BUY, SignalSide.SELL):
+            with self.subTest(side=side):
+                db = SQLiteDatabase()
+                self.addCleanup(db.close)
+                migrate(db)
+                self.db, self.store = db, Store(db)
+                self.seed_signal(instrument=instrument, side=side, evaluated_at=at,
+                                 signal_time=at - timedelta(minutes=2))
+                intent = "BUY" if side is SignalSide.BUY else "SHORT_SELL"
+                db.execute("UPDATE signals SET payload=json_set(payload, '$.intent', ?)", (intent,))
+                self.service.autonomous_repository = self.store.autonomous_research
+                self.service.research_repository = self.store.research_runs
+                self.service.opportunity_repository = self.store.research_runs
+                self.service.signal_generation_repository = self.store.signal_generations
+                self.service.signal_repository = self.store.signals
+                self.service.proposal_repository = self.store.trade_proposals
+                self.service.portfolio = PortfolioManager("INR", 100_000)
+                self.service.instruments = {instrument.instrument_id: instrument}
+                self.service.sizing_limits = replace(
+                    self.service.sizing_limits, max_position_notional_pct=0.20,
+                    allocation=PaperCapitalAllocation(100_000, 5_000, 3))
+                self.service.clock = lambda: at
+                self.service.india_paper_charge_gate = True
+                self.service.india_paper_same_session_estimate = True
+                self.service.india_paper_slippage_bps = 20.0
+                previous_signal = uuid4()
+                previous = {"payload": {
+                    "proposal_id": "indigo-completed", "signal_id": str(previous_signal),
+                    "instrument_id": instrument.instrument_id, "intent": "SHORT_SELL",
+                    "created_at": (at - timedelta(minutes=1)).isoformat(),
+                    "position_exposure": 24_402, "required_cash": 24_402,
+                }}
+                completed_entry = SimpleNamespace(
+                    instrument_id=instrument.instrument_id, client_order_id="indigo-short",
+                    signal_id=previous_signal, side=TradeIntent.SHORT_SELL.order_side,
+                    timestamp=at - timedelta(minutes=2))
+                self.service.order_manager = SimpleNamespace(
+                    orders=lambda: (completed_entry,), open_orders=lambda: ())
+                self.service.proposal_submission = lambda _: {"state": "ORDER_ACCEPTED"}
+                with patch.object(self.store.trade_proposals, "approved", return_value=[previous]), \
+                        patch.object(self.store.trade_proposals, "has_approved_for_instrument", return_value=True):
+                    self.service.order_manager = _EmptyOrderManager()
+                    self.service.proposal_submission = lambda _: None
+                    blocked = self.service.evaluate(RUN_ID, instrument.instrument_id)
+                    self.assertIn("UNSUBMITTED_PROPOSAL_EXISTS", blocked["reason"])
+                    self.service.order_manager = SimpleNamespace(
+                        orders=lambda: (completed_entry,), open_orders=lambda: ())
+                    self.service.proposal_submission = lambda _: {"state": "ORDER_ACCEPTED"}
+                    account = self.service._account_context(instrument, at)
+                    self.assertEqual((account["open_positions"], account["available_cash"]), (0, 95_000))
+                    self.service.remaining_daily_loss = lambda _: 50.0
+                    sized = self.service.evaluate(RUN_ID, instrument.instrument_id)
+                    self.assertEqual(sized["status"], "RISK_APPROVED", sized["reason"])
+                    self.assertLess(sized["trade_proposal"]["quantity"], 200)
+                    self.assertEqual(sized["sizing"].binding_constraint, "stressed_daily_loss")
+                    costs = sized["trade_proposal"]["provenance"]["expected_round_trip_after_costs"]
+                    self.assertLessEqual(costs["stressed_net_stop_loss"], 50.0)
+                    self.service.remaining_daily_loss = None
 
     def test_buy_signal_is_sized_risk_gated_persisted_and_never_submitted(self) -> None:
         original_cash = self.portfolio.cash_base
