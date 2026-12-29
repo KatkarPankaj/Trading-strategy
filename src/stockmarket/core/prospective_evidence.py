@@ -6,6 +6,7 @@ from time import perf_counter
 
 from datetime import datetime, timedelta
 from math import isfinite
+from contextlib import nullcontext
 from typing import Any, Callable, Mapping
 import json
 import re
@@ -120,7 +121,7 @@ class ProspectiveEvidenceService:
             raise ValueError("prospective feature must be a finite numeric observation")
         return {"value": value, "available_at": ts(available), "source": source}
 
-    def reconcile(self) -> dict[str, Any]:
+    def reconcile(self, *, short_writes: bool = False) -> dict[str, Any]:
         """Explicit replay of durable sources; does not mutate outcomes, orders or decisions."""
         now = aware(self.clock())
         added = 0
@@ -128,9 +129,10 @@ class ProspectiveEvidenceService:
         fills = {f["fill_id"]: f for f in self.store.fills.iter_all(max_rows=10000)}
         outcomes = self.store.paper_outcomes.available(now)
         for decision in decisions:
-            # Each decision is atomic; interruption preserves prior decisions for idempotent replay.
             deadline = perf_counter() + 1.
-            with self.store.db.transaction():
+            # The scheduled India replay persists each immutable attachment atomically.
+            # A retry can resume a partial decision without locking the writer during reads.
+            with (nullcontext() if short_writes else self.store.db.transaction()):
                 iid, oid = decision["decision_id"], decision["opportunity_id"]
                 at = aware(decision["decision_at"])
                 # Older executions cannot be relabeled as prospective observations.

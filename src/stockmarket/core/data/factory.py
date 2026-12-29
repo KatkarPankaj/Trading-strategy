@@ -100,6 +100,12 @@ def _create_single(
 
         token = get_secret("UPSTOX_ANALYTICS_TOKEN", env, required=True)
         return UpstoxProvider(instruments, token.reveal(), markets=markets)
+    if name == "alpaca":
+        from .alpaca import AlpacaProvider, alpaca_credentials
+
+        key, secret = alpaca_credentials(env)
+        return AlpacaProvider(instruments, key, secret, markets=markets,
+                              feed=env.get("ALPACA_DATA_FEED") or "iex", symbol_map=mapping)
     if name == "twelvedata":
         key = get_secret("TWELVEDATA_API_KEY", env, required=False)
         if key is None:
@@ -113,4 +119,4 @@ def _create_single(
             instruments, key.reveal(), markets=markets, requests_per_minute=rpm,
             symbol_map=mapping)
     raise ValueError(
-        f"unsupported DATA_PROVIDER {name!r}; choose 'mock', 'yahoo', 'twelvedata' or 'upstox'")
+        f"unsupported DATA_PROVIDER {name!r}; choose 'mock', 'yahoo', 'twelvedata', 'upstox' or 'alpaca'")

@@ -13,6 +13,7 @@ from stockmarket.core.autonomous_research import (
     IdempotencyConflict,
 )
 from stockmarket.core.models import AssetClass
+from stockmarket.core.persistence.database import DatabaseError
 
 AS_OF = datetime(2025, 1, 7, 15, 0, tzinfo=timezone.utc)
 
@@ -112,6 +113,7 @@ class _Research:
         }
         snapshot_id = f"{run_id}-snapshot"
         self.research_runs.rows[snapshot_id] = {
+            "snapshot_id": snapshot_id,
             "instrument_id": "US:ABC",
             "payload": {"snapshot_id": snapshot_id},
         }
@@ -228,6 +230,32 @@ class AutonomousResearchTests(unittest.TestCase):
         self.assertEqual(repeated["run_id"], result["run_id"])
         self.assertEqual((scanner.calls, research.calls, assessment.calls), (1, 1, 1))
         self.assertEqual(len(repository.candidates(result["run_id"])), 1)
+
+    def test_shortlist_checkpoint_retries_without_repeating_ai_dispatch(self):
+        service, _, _, _, repository = self.make_service()
+        service.retry_india_watch_checkpoints = True
+        service.codex_shortlist = Mock()
+        service._codex_shortlist = Mock(return_value={
+            "status": "RESEARCH_COMPLETE", "candidates": [], "model": "fixture",
+            "prompt_version": "fixture",
+        })
+        save = repository.update_run
+        failed = False
+
+        def checkpoint(run_id, **kwargs):
+            nonlocal failed
+            if (not failed and kwargs["stage"] == "ASSESSING"
+                    and kwargs["payload"].get("shortlist", {}).get("status") == "RESEARCH_COMPLETE"):
+                failed = True
+                raise DatabaseError("DATABASE_LOCK_TIMEOUT")
+            return save(run_id, **kwargs)
+
+        repository.update_run = checkpoint
+        options = dict(idempotency_key="shortlist-retry", as_of=AS_OF, session_shortlist=True)
+        assert service.run("universe", **options)["status"] == "COMPLETE"
+        assert service.run("universe", **options)["status"] == "COMPLETE"
+        assert failed
+        service._codex_shortlist.assert_called_once()
 
     def test_live_mode_is_rejected(self):
         service, *_ = self.make_service()

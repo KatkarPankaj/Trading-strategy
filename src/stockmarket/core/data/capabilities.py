@@ -77,6 +77,12 @@ PROVIDER_CAPABILITIES: Mapping[str, ProviderCapabilities] = {
         exchanges=frozenset({"XNSE"}), intervals=frozenset({"1m", "5m", "15m", "30m", "1h", "1d"}),
         streaming=True, credentials=("UPSTOX_ANALYTICS_TOKEN",), max_history={},
         max_bars_per_request=None, entitlement_note="private local NSE equity paper evaluation"),
+    "alpaca": ProviderCapabilities(
+        name="alpaca", research_only=True, live_eligible=False, markets=frozenset({"US"}),
+        exchanges=None, intervals=frozenset(INTERVALS),
+        streaming=True, credentials=("ALPACA_API_KEY_ID", "ALPACA_API_SECRET_KEY"),
+        max_history={}, max_bars_per_request=10000,
+        entitlement_note="IEX or SIP requires account-specific feed and continuity verification"),
 }
 
 ENTITLEMENT_ENV = {"twelvedata": "TWELVEDATA_ENTITLED_EXCHANGES"}

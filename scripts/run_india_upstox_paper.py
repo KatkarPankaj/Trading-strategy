@@ -38,9 +38,47 @@ def environment():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("service", choices=("check", "api", "dashboard"))
+    parser.add_argument("--dashboard-port", type=int, choices=(8504, 8506))
+    parser.add_argument("--ai-led", action="store_true")
+    parser.add_argument("--research-assistant", action="store_true")
+    parser.add_argument("--direct-decisions", action="store_true")
+    parser.add_argument("--conditional-watch", action="store_true")
     args = parser.parse_args()
     env = environment()
     folder = ROOT / "outputs/india-upstox-paper"
+    api_port = 8006
+    if args.research_assistant and not args.ai_led:
+        parser.error("--research-assistant requires --ai-led")
+    if args.direct_decisions and not args.research_assistant:
+        parser.error("--direct-decisions requires --research-assistant")
+    if args.conditional_watch and not args.direct_decisions:
+        parser.error("--conditional-watch requires --direct-decisions")
+    if args.ai_led:
+        if args.dashboard_port:
+            parser.error("The AI-led account has a dedicated dashboard on port 8507")
+        api_port = 8007
+        folder = ROOT / "outputs/india-ai-led-paper"
+        env["AI_LED_PAPER"] = "true"
+        if args.research_assistant:
+            env.update(
+                INDIA_RESEARCH_ASSISTANT="true", PAPER_AUTO_LOOP_TOP_N="5",
+                INDIA_SYNTHETIC_PAPER_DAILY_LOSS_INR="2000",
+                PAPER_AUTO_LOOP_INTERVAL_MINUTES="15", MAX_TRADES_PER_DAY="10",
+                MAX_OPEN_POSITIONS=os.getenv("INDIA_RESEARCH_ASSISTANT_MAX_POSITIONS", "3"),
+                INDIA_RESEARCH_ASSISTANT_RESERVE_PCT=os.getenv("INDIA_RESEARCH_ASSISTANT_RESERVE_PCT", "0.05"),
+            )
+        elif model := os.environ.get("INDIA_AI_LED_OLLAMA_SHADOW_MODEL", "").strip():
+            env["INDIA_AI_LED_OLLAMA_SHADOW_MODEL"] = model
+        if args.direct_decisions:
+            folder = ROOT / "outputs/india-ai-direct-paper"
+            env.update(INDIA_DIRECT_PAPER_DECISIONS="true", MAX_LEVERAGE="1.0",
+                       INDIA_DIRECT_PAPER_ENTRIES=os.getenv("INDIA_DIRECT_PAPER_ENTRIES", "false"))
+            for name in ("INDIA_PAPER_FALLBACK_TARGET_R", "INDIA_PAPER_PARTIAL_PROFIT_FRACTION"):
+                if name in os.environ:
+                    env[name] = os.environ[name]
+        if args.conditional_watch:
+            folder = ROOT / "outputs/india-ai-watch-paper-v2"
+            env.update(INDIA_CONDITIONAL_WATCH="true", PAPER_AUTO_LOOP_TOP_N="25")
     if args.service == "check":
         from stockmarket.api.bootstrap import build_context
         from stockmarket.core.settings import load_settings
@@ -51,16 +89,19 @@ def main():
             try:
                 assert ctx.mode == "PAPER" and ctx.live is None and len(ctx.instruments) == 50
                 assert ctx.market_data.name == "upstox"
-                assert len(ctx.signal_generation.strategies) == 4
+                assert (set(ctx.signal_generation.strategies) == {"ai_plan"} if args.ai_led
+                        else len(ctx.signal_generation.strategies) == 4)
                 assert ctx.paper_loop.progressive_india_research
                 assert not ctx.autonomous_research.codex_shortlist.use_paper_learning
+                assert ctx.trade_proposals.minimum_net_reward_risk >= .5
+                assert ctx.trade_proposals.reward_risk_metric == "stressed_net_reward_risk"
                 print("India Upstox paper configuration validated")
             finally:
                 ctx.market_data.close()
                 ctx.worker_lease.close()
                 ctx.store.db.close()
         return
-    port = 8006 if args.service == "api" else 8506
+    port = api_port if args.service == "api" else 8507 if args.ai_led else args.dashboard_port or 8504
     if online(port):
         raise RuntimeError(f"Port {port} already has a listener")
     folder.mkdir(parents=True, exist_ok=True)
@@ -76,7 +117,7 @@ def main():
         from streamlit.web.cli import main as streamlit
 
         env.pop("UPSTOX_ANALYTICS_TOKEN_FILE", None)
-        env.update(API_BASE_URL="http://127.0.0.1:8006", API_BASE_URL_IN="http://127.0.0.1:8006",
+        env.update(API_BASE_URL=f"http://127.0.0.1:{api_port}", API_BASE_URL_IN=f"http://127.0.0.1:{api_port}",
                    INDIA_MARKET_AUDIT_DIR=str(folder / "market-audit"),
                    INDIA_DASHBOARD_LEDGER=str(folder / "paper.db"))
         os.environ.update(env)

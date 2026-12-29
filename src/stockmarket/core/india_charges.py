@@ -68,4 +68,12 @@ def paper_entry_economics(
     stressed_stop = stop * (1 - stop_stress_bps / 10_000 * (1 if buy else -1))
     stressed_loss = -paper_round_trip(quantity, entry_fill, stressed_stop, **inputs)["net_pnl"]
     return {**reward, "net_stop_loss": loss, "stressed_net_stop_loss": stressed_loss,
-            "net_reward_risk": reward["net_pnl"] / loss if loss > 0 else 0.0}
+            "net_reward_risk": reward["net_pnl"] / loss if loss > 0 else 0.0,
+            "stressed_net_reward_risk": reward["net_pnl"] / stressed_loss if stressed_loss > 0 else 0.0}
+
+
+def paper_stop_economics(quantity, entry_fill, stop, *, buy, slippage, fee_estimator, stop_stress_bps):
+    stressed_stop = stop * (1 - stop_stress_bps / 10_000 * (1 if buy else -1))
+    costs = paper_round_trip(quantity, entry_fill, stressed_stop, buy=buy,
+                            slippage=slippage, fee_estimator=fee_estimator)
+    return {"entry_fee": costs["entry_fee"], "stressed_net_stop_loss": -costs["net_pnl"]}

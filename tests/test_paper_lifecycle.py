@@ -345,8 +345,19 @@ class PaperProposalExecutionTests(TestCase):
 
 class PaperPositionManagerTests(TestCase):
     def test_stop_trigger_becomes_risk_checked_deterministic_exit(self):
+        self._assert_risk_checked_exit()
+
+    def test_ai_holding_period_becomes_risk_checked_deterministic_exit(self):
+        self._assert_risk_checked_exit(ai_led=True)
+
+    def _assert_risk_checked_exit(self, *, ai_led=False):
         proposal, signal_row = _persisted_signal()
         store = _Store(proposal, signal_row)
+        expected_reason = "AI_PLAN_HOLDING_PERIOD_ELAPSED" if ai_led else "STOP_LOSS"
+        if ai_led:
+            proposal["strategy"] = "ai_plan"
+            store.signal_generations.get_by_signal = Mock(return_value={
+                "payload": {"ai_shortlist": {"plan": {"holding_minutes": 1}}}})
         entry_client_id = "proposal-entry"
         store.fills.for_position.return_value = [{
             "client_order_id": entry_client_id,
@@ -397,7 +408,7 @@ class PaperPositionManagerTests(TestCase):
             instruments={INSTRUMENT.instrument_id: INSTRUMENT},
             markets=SimpleNamespace(
                 is_regular_session=Mock(return_value=True)),
-            quotes=lambda _: (98.5, NOW),
+            quotes=lambda _: (100.0 if ai_led else 98.5, NOW),
             update_price=lambda *args: updates.append(args),
             max_age=timedelta(minutes=5),
             clock=lambda: NOW,
@@ -405,14 +416,14 @@ class PaperPositionManagerTests(TestCase):
 
         result = manager.manage()
 
-        self.assertEqual(result["positions"][0]["trigger_reason"], "STOP_LOSS")
+        self.assertEqual(result["positions"][0]["trigger_reason"], expected_reason)
         self.assertEqual(result["positions"][0]["status"], "FILLED")
         self.assertEqual(len(updates), 1)
         ticket = trading.submit.call_args.args[0]
         self.assertEqual(ticket.intent, OrderIntent.EXIT)
         self.assertEqual(ticket.side, OrderSide.SELL)
         self.assertEqual(ticket.quantity, 10)
-        self.assertEqual(ticket.audit.exit_reason, "STOP_LOSS")
+        self.assertEqual(ticket.audit.exit_reason, expected_reason)
         self.assertEqual(
             store.position_exit_proposals.rows[0]["status"], "FILLED")
 
@@ -515,6 +526,45 @@ class PaperPositionManagerTests(TestCase):
 
 
 class PaperPositionFlattenTests(TestCase):
+    def test_profit_monitor_keeps_cost_adjusted_trailing_stop_after_price_falls(self):
+        manager, trading, _ = self._manager()
+        manager.india_profit_slippage = 0.002
+        manager.evaluation_repository = Mock()
+        manager.evaluation_repository.latest_before.return_value = {}
+        position = trading.portfolio.positions()[INSTRUMENT.instrument_id]
+        entry = {"client_order_id": "proposal-entry"}
+
+        policy, reason = manager._profit_exit(position, entry, NOW, 102, 99, 104)
+        self.assertIsNone(reason)
+        self.assertEqual(policy["stop_mode"], "TRAILING_STOP")
+        self.assertGreater(manager._profit_at(position, policy["active_stop"], 10), 0)
+
+        manager.evaluation_repository.latest_before.return_value = {"profit_exit_policy": policy}
+        updated, reason = manager._profit_exit(position, entry, NOW, 101, 99, 104)
+        self.assertEqual(updated["active_stop"], policy["active_stop"])
+        self.assertEqual(reason, "TRAILING_STOP")
+
+    def test_partial_profit_submits_once_and_leaves_the_remainder_protected(self):
+        manager, trading, store = self._manager(quote=(101.2, NOW))
+        manager.instruments[INSTRUMENT.instrument_id] = replace(INSTRUMENT, market="IN")
+        manager.india_profit_slippage = 0.002
+        manager.india_partial_profit_fraction = 0.5
+        manager.evaluation_repository = Mock()
+        manager.evaluation_repository.latest_before.return_value = {}
+        proposal = store.trade_proposals.get_by_id.return_value["payload"]
+        proposal.update(strategy="ai_plan", target_price=104)
+        manager.direct_exit_decision = lambda *_: False
+        position = trading.portfolio.positions()[INSTRUMENT.instrument_id]
+
+        result = manager.manage()
+        self.assertEqual(result["positions"][0]["trigger_reason"], "PARTIAL_TAKE_PROFIT")
+        self.assertEqual(trading.submit.call_args.args[0].quantity, 5)
+        self.assertEqual(store.position_exit_proposals.rows[0]["quantity"], 5)
+
+        position.quantity = 5
+        self.assertEqual(manager.manage()["positions"][0]["status"], "MONITORED")
+        trading.submit.assert_called_once()
+
     def test_india_carryover_closes_on_first_eligible_quote_within_original_bracket(self):
         manager, trading, _ = self._manager()
         manager.instruments[INSTRUMENT.instrument_id] = replace(

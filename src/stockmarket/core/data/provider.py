@@ -115,6 +115,12 @@ class Quote:
     bid: float | None = None
     ask: float | None = None
     volume: float | None = None
+    book_timestamp: datetime | None = None
+    trade_timestamp: datetime | None = None
+    bid_size: float | None = None
+    ask_size: float | None = None
+    size_unit: str | None = None
+    feed: str | None = None
 
 
 def interval_delta(interval: str) -> timedelta:

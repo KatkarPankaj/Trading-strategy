@@ -15,6 +15,8 @@ from zoneinfo import ZoneInfo
 from .audit_trail import AuditContext
 from .brokers import BrokerError
 from .data.provider import interval_delta
+from .india_charges import estimate_cnc_leg, paper_round_trip
+from .us_paper_costs import us_paper_fee
 from .executors import TradingMode
 from .models import (
     Instrument,
@@ -196,6 +198,13 @@ class PaperProposalExecutionService:
         proposal_at = _parse_aware(proposal.get("created_at"), "proposal created_at")
         generation = self.store.signal_generations.get_by_signal(
             str(proposal.get("signal_id")))
+        order_type = OrderType(proposal.get("order_type", OrderType.STOP.value))
+        shortlist = ((generation or {}).get("payload") or {}).get("ai_shortlist") or {}
+        if order_type is not OrderType.STOP and not (
+                order_type is OrderType.MARKET and instrument.market == "IN"
+                and signal.strategy == "ai_plan" and signal.intent is TradeIntent.BUY
+                and shortlist.get("decision") == "BUY" and shortlist.get("original_decision") is None):
+            raise PaperLifecycleError("Proposal order type does not match the approved entry provenance")
         generated_at = _parse_aware(
             generation.get("generated_at") if generation else None,
             "signal generation timestamp")
@@ -301,6 +310,7 @@ class PaperProposalExecutionService:
                     actor=f"api:{operator}",
                     audit=audit,
                     client_order_id=client_order_id,
+                    order_type=order_type,
                 )
             elif sizing_mode == "AUTOMATIC_SIZING":
                 result, sizing = self.trading.submit_sized_signal(
@@ -308,6 +318,7 @@ class PaperProposalExecutionService:
                     actor=f"api:{operator}",
                     audit=audit,
                     client_order_id=client_order_id,
+                    order_type=order_type,
                 )
                 submitted_quantity = sizing.quantity
             else:
@@ -317,6 +328,7 @@ class PaperProposalExecutionService:
                     actor=f"api:{operator}",
                     audit=audit,
                     client_order_id=client_order_id,
+                    order_type=order_type,
                 )
                 submitted_quantity = quantity
         except AutomaticSizingRejected as exc:
@@ -470,6 +482,12 @@ class PaperPositionManager:
         self._monitor_cursor = 0
         self._flight = Lock()
         self.pending_entry_check = None
+        self.india_profit_slippage = None
+        self.india_partial_profit_fraction = 0.0
+        self.us_profit_slippage = None
+        self.exit_book = None
+        self.us_partial_profit_fraction = 0.0
+        self.direct_exit_decision = None
         self.cancel_pending_entry = None
         self.reconcile_execution: Callable[[], ReconciliationReport] | None = None
 
@@ -730,26 +748,103 @@ class PaperPositionManager:
             return {"positions": [{"instrument_id": instrument.instrument_id,
                                    "status": "CLOSED_DURING_MARKET_UPDATE",
                                    "quote_price": price, "quote_timestamp": timestamp}]}
+        if instrument.market == "US" and self.exit_book is not None:
+            book = self.exit_book(instrument.instrument_id)
+            if book is None:
+                raise PaperLifecycleError("fresh US executable exit book unavailable")
+            price = book[0] if position.side is PositionSide.LONG else book[1]
         reason = _exit_trigger(position.side, price, stop, target)
+        profit_policy = {}
+        exit_quantity = None
+        us_policy = instrument.market == "US" and self.us_profit_slippage is not None
+        if (target is not None and (us_policy or (instrument.market == "IN"
+                and proposal.get("strategy") == "ai_plan" and self.india_profit_slippage is not None))):
+            profit_policy, managed_reason = self._profit_exit(position, entry, timestamp, price, stop, target,
+                                                              us=us_policy)
+            reason = reason or managed_reason
+            stop = profit_policy["active_stop"]
+            if reason is None and profit_policy["partial_fraction"]:
+                sign = 1 if position.side is PositionSide.LONG else -1
+                lot = instrument.lot_size
+                part = int(position.quantity * profit_policy["partial_fraction"] / lot) * lot
+                if (part < position.quantity and instrument.is_valid_order_quantity(part)
+                        and sign * (price - position.average_entry_price) >= abs(position.average_entry_price
+                                                                                - proposal["stop_price"])
+                        and self._profit_at(position, price, part, us=us_policy) > 0
+                        and not any(row["trigger_reason"] == "PARTIAL_TAKE_PROFIT" and row["status"]
+                                    not in {"FAILED", "REJECTED"}
+                                    for row in self.store.position_exit_proposals.for_entry(entry["client_order_id"]))):
+                    reason, exit_quantity = "PARTIAL_TAKE_PROFIT", part
+        if (reason is None and proposal.get("strategy") == "ai_plan"
+                and not (self.direct_exit_decision is not None
+                         and (target is None or self.india_profit_slippage is not None))):
+            saved = self.store.signal_generations.get_by_signal(proposal.get("signal_id", ""))
+            plan = ((saved or {}).get("payload", {}).get("ai_shortlist") or {}).get("plan") or {}
+            holding = plan.get("holding_minutes")
+            if type(holding) is not int or not 1 <= holding <= 120:
+                raise PaperLifecycleError("AI plan holding deadline is unavailable")
+            if now >= position.opened_at + timedelta(minutes=holding):
+                reason = "AI_PLAN_HOLDING_PERIOD_ELAPSED"
         if instrument.market == "IN" and getattr(self.pending_entry_check, "market", None) == "IN":
             zone = ZoneInfo(instrument.timezone)
             if position.opened_at.astimezone(zone).date() < now.astimezone(zone).date():
                 if timestamp.astimezone(zone).date() != now.astimezone(zone).date():
                     raise PaperLifecycleError("carryover exit requires a current-session execution quote")
                 reason = "MISSED_SESSION_FLATTEN"
+                exit_quantity = None
+        if reason is None and self.direct_exit_decision is not None and self.direct_exit_decision(position, now):
+            reason = "AI_DIRECT_SELL"
         if reason is None:
             self._record_evaluation(
-                position, entry, timestamp, "MONITORED", None, price=price, stop=stop, target=target)
+                position, entry, timestamp, "MONITORED", None, price=price, stop=stop, target=target,
+                profit_exit_policy=profit_policy)
             return {"positions": [{"instrument_id": instrument.instrument_id, "status": "MONITORED",
                                    "quote_price": price, "quote_timestamp": timestamp}]}
         outcome = self._submit_exit(
             position=position, instrument=instrument, entry=entry,
-            price=price, timestamp=timestamp, reason=reason, prepared=prepared)
+            price=price, timestamp=timestamp, reason=reason, prepared=prepared, quantity=exit_quantity)
         self._record_evaluation(
             position, entry, timestamp, str(outcome["status"]), reason,
             price=price, stop=stop, target=target,
-            exit_proposal_id=outcome.get("proposal_id"), exit_client_order_id=outcome.get("client_order_id"))
+            exit_proposal_id=outcome.get("proposal_id"), exit_client_order_id=outcome.get("client_order_id"),
+            profit_exit_policy=profit_policy)
         return {"positions": [outcome]}
+
+    def _profit_at(self, position, price, quantity, *, us=False):
+        return paper_round_trip(
+            quantity, position.average_entry_price, price, buy=position.side is PositionSide.LONG,
+            slippage=self.us_profit_slippage if us else self.india_profit_slippage,
+            fee_estimator=us_paper_fee if us else lambda q, p, sell: estimate_cnc_leg(
+                q, p, sell=sell, delivery=False, conservative=True),
+        )["net_pnl"]
+
+    def _profit_exit(self, position, entry, timestamp, price, stop, target, *, us=False):
+        previous = self.evaluation_repository.latest_before(entry["client_order_id"], timestamp)
+        previous = previous.get("profit_exit_policy") or {}
+        sign = 1 if position.side is PositionSide.LONG else -1
+        fill = position.average_entry_price
+        risk = abs(fill - stop)
+        active = previous.get("active_stop", stop)
+        mode = previous.get("stop_mode", "INITIAL_STOP")
+        trigger = mode if mode != "INITIAL_STOP" and sign * (price - active) <= 0 else None
+        extreme = (max if sign == 1 else min)(price, previous.get("favorable_mark", fill))
+        excursion = sign * (extreme - fill)
+        if trigger is None and excursion >= risk and self._profit_at(position, price, position.quantity, us=us) > 0:
+            # Solve the modeled after-charge breakeven mark using this position's size.
+            low, high = 0.0, sign * (price - fill)
+            for _ in range(18):
+                middle = (low + high) / 2
+                if self._profit_at(position, fill + sign * middle, position.quantity, us=us) >= 0:
+                    high = middle
+                else:
+                    low = middle
+            distance = max(high, excursion - 0.75 * risk) if excursion >= 1.5 * risk else high
+            candidate = fill + sign * distance
+            if sign * (candidate - active) > 0 and sign * (price - candidate) > 0:
+                active = candidate
+                mode = "TRAILING_STOP" if distance > high else "BREAKEVEN_STOP"
+        return {"target": target, "active_stop": active, "stop_mode": mode, "favorable_mark": extreme,
+                "partial_fraction": self.us_partial_profit_fraction if us else self.india_partial_profit_fraction}, trigger
 
     def _mark_position(self, instrument_id: str, price: float, timestamp: datetime) -> None:
         # A quote for an instrument with a resting order can also execute that order.
@@ -908,7 +1003,9 @@ class PaperPositionManager:
         timestamp: datetime,
         reason: str,
         prepared: Mapping[str, PreparedQuote | Exception],
+        quantity: int | None = None,
     ) -> dict[str, Any]:
+        quantity = position.quantity if quantity is None else quantity
         entry_client_id = str(entry["client_order_id"])
         for previous in self.store.position_exit_proposals.for_entry(entry_client_id):
             if previous["status"] in {
@@ -967,7 +1064,7 @@ class PaperPositionManager:
             entry_client_order_id=entry_client_id,
             trigger_reason=reason,
             side=side.value,
-            quantity=position.quantity,
+            quantity=quantity,
             quote_price=price,
             quote_timestamp=timestamp,
             client_order_id=client_order_id,
@@ -984,7 +1081,7 @@ class PaperPositionManager:
         ticket = OrderTicket(
             instrument_id=instrument.instrument_id,
             side=side,
-            quantity=position.quantity,
+            quantity=quantity,
             order_type=OrderType.MARKET,
             strategy=signal.strategy,
             client_order_id=client_order_id,

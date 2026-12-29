@@ -1219,29 +1219,27 @@ class AutonomousResearchRepository(_Repository):
         self, run_id: str, *, status: str, stage: str, now: datetime,
         payload: Mapping[str, Any],
     ) -> None:
-        with self._db.transaction():
-            self._db.execute(
-                """UPDATE autonomous_research_runs
-                   SET status = ?, stage = ?, updated_at = ?, payload = ?
-                   WHERE run_id = ?""",
-                (status, stage, ts(now), to_json(payload), run_id))
+        self._db.execute(
+            """UPDATE autonomous_research_runs
+               SET status = ?, stage = ?, updated_at = ?, payload = ?
+               WHERE run_id = ?""",
+            (status, stage, ts(now), to_json(payload), run_id))
 
     def save_candidate(
         self, run_id: str, instrument_id: str, *, stage: str,
         now: datetime, payload: Mapping[str, Any], snapshot_id: str | None = None,
         opportunity_id: str | None = None, error: str | None = None,
     ) -> None:
-        with self._db.transaction():
-            self._db.execute(
-                """DELETE FROM autonomous_research_candidates
-                   WHERE run_id = ? AND instrument_id = ?""",
-                (run_id, instrument_id))
-            self._db.execute(
-                """INSERT INTO autonomous_research_candidates
-                   (run_id, instrument_id, stage, snapshot_id, opportunity_id,
-                    error, updated_at, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (run_id, instrument_id, stage, snapshot_id, opportunity_id,
-                 error, ts(now), to_json(payload)))
+        self._db.execute(
+            """INSERT INTO autonomous_research_candidates
+               (run_id, instrument_id, stage, snapshot_id, opportunity_id,
+                error, updated_at, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT (run_id, instrument_id) DO UPDATE SET
+                 stage = excluded.stage, snapshot_id = excluded.snapshot_id,
+                 opportunity_id = excluded.opportunity_id, error = excluded.error,
+                 updated_at = excluded.updated_at, payload = excluded.payload""",
+            (run_id, instrument_id, stage, snapshot_id, opportunity_id,
+             error, ts(now), to_json(payload)))
 
     def candidates(self, run_id: str) -> list[dict[str, Any]]:
         rows = self._db.query(
@@ -1934,6 +1932,14 @@ class AutonomousPaperCycleRepository(_Repository):
 class PositionExitEvaluationRepository(_Repository):
     """Records every deterministic position-monitoring decision once per quote."""
 
+    def latest_before(self, entry_client_order_id: str, timestamp: datetime) -> dict[str, Any]:
+        rows = self._db.query(
+            """SELECT payload FROM position_exit_evaluations WHERE entry_client_order_id = ?
+               AND quote_timestamp <= ? AND json_type(payload, '$.profit_exit_policy.active_stop') IS NOT NULL
+               ORDER BY quote_timestamp DESC LIMIT 1""",
+            (entry_client_order_id, ts(timestamp)))
+        return json.loads(rows[0]["payload"]) if rows else {}
+
     def get(self, entry_client_order_id: str, quote_timestamp: datetime) -> dict[str, Any] | None:
         rows = self._db.query(
             """SELECT * FROM position_exit_evaluations
@@ -2245,8 +2251,9 @@ class ProspectiveRepository(_Repository):
                    VALUES (?, ?, ?, ?) ON CONFLICT(experiment_id) DO NOTHING""",
                 "SELECT payload FROM prospective_experiments WHERE experiment_id = ?"),
         }[table]
+        digest = self.digest(payload)
         with self._db.transaction():
-            self._db.execute(insert, (identity, self.digest(payload), body, *extra.values()))
+            self._db.execute(insert, (identity, digest, body, *extra.values()))
             rows = self._db.query(select, (identity,))
             if rows[0]["payload"] != body:
                 raise ValueError("immutable prospective evidence identity conflict")

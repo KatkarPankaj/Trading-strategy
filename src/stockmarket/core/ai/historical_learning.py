@@ -4,11 +4,33 @@ from datetime import datetime
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 
 
 ROOT = Path("outputs/historical-paper-research")
 PUBLIC_FINDINGS = Path(__file__).resolve().parents[4] / "config" / "public-historical-learning.json"
 REAL_PRICE_EVIDENCE = frozenset({"REAL_MARKET_HISTORICAL", "REAL_MARKET_PAPER"})
+
+
+def annual_learning(*, root=ROOT):
+    """Read private annual-study receipts for local operator views."""
+    directory = root / "IN" / "annual-intraday"
+    try:
+        version = json.loads((directory / "latest.json").read_text(encoding="utf-8"))["version"]
+    except (OSError, ValueError, KeyError):
+        version = "default"
+    if not isinstance(version, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,48}", version):
+        return {}, {}
+    if version != "default":
+        directory /= version
+    receipts = []
+    for filename in ("progress.json", "report.json"):
+        try:
+            receipt = json.loads((directory / filename).read_text(encoding="utf-8"))
+            receipts.append(receipt if isinstance(receipt, dict) else {})
+        except (OSError, ValueError):
+            receipts.append({})
+    return tuple(receipts)
 
 
 def saved_public_findings(market, as_of, *, path=None):

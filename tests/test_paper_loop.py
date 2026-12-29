@@ -1,5 +1,6 @@
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
@@ -8,8 +9,9 @@ from unittest import TestCase
 from unittest.mock import Mock
 
 from stockmarket.core.executors import TradingMode
-from stockmarket.core.markets import default_markets
+from stockmarket.core.markets import MarketRegistry, default_markets
 from stockmarket.core.paper_loop import PaperLoopSettings, PaperTradingLoop
+from stockmarket.core.persistence.database import DatabaseError
 
 # Monday 2026-10-05: the US regular session is 13:30-20:00 UTC (EDT).
 IN_SESSION = datetime(2026, 10, 5, 15, 7, 31, tzinfo=timezone.utc)
@@ -64,6 +66,48 @@ def _loop(now, *, gate=None, cycles=None, mode=TradingMode.PAPER, **settings):
 
 
 class PaperLoopTests(TestCase):
+    def test_india_learning_close_runs_once_without_research(self):
+        now = datetime(2026, 12, 23, 10, 5, tzinfo=timezone.utc)
+        loop, _, _ = _loop(now)
+        loop.settings = replace(loop.settings, market="IN", universe_id="IN_NIFTY50")
+        loop.india_learning_close = Mock()
+        completed = Future()
+        report = {"session": "2026-12-23", "status": "OBSERVED"}
+        completed.set_result(report)
+        loop._research_pool = Mock()
+        loop._research_pool.submit.return_value = completed
+
+        for _ in range(3):
+            self.assertEqual(loop.tick()["action"], "MARKET_CLOSED")
+
+        loop._research_pool.submit.assert_called_once_with(loop.india_learning_close, loop._close_at(now))
+        self.assertEqual(loop.status()["local_learning"]["latest_close"], report)
+        self.assertEqual(loop.cycles.calls, [])
+
+    def test_india_research_lock_failure_keeps_existing_watch_evaluation(self):
+        now = datetime(2026, 12, 2, 5, 0, 1, tzinfo=timezone.utc)
+        loop, _, _ = _loop(now)
+        india = default_markets().get("IN")
+        loop.markets = MarketRegistry()
+        loop.markets.register(replace(india, mics=("XNSE",),
+                                      exchange_calendars={"XNSE": india.calendar_for("XNSE")}))
+        loop.settings = replace(loop.settings, market="IN", universe_id="IN_NIFTY50")
+        loop.conditional_watch_runs = lambda _: ["active-run"]
+        loop.cycles.research = Mock()
+        loop.cycles.run = Mock(return_value={"run_id": "watch-cycle", "candidates": []})
+        loop._research_pool = Mock()
+        future = Future()
+        future.set_exception(DatabaseError("DATABASE_LOCK_TIMEOUT"))
+        key = f"conditional-direct-{loop.idempotency_key(loop.bucket(now))}-1"
+        loop._research_job = key, future
+
+        result = loop._progressive_india_tick(now, {})
+
+        self.assertEqual(result["action"], "CYCLE")
+        self.assertEqual(loop.cycles.run.call_args.kwargs["research_run_id"], "active-run")
+        self.assertEqual(loop._last_research["reason"], "DATABASE_LOCK_TIMEOUT")
+        loop._research_pool.submit.assert_not_called()
+
     def test_india_startup_waits_for_protection_before_closing_interrupted_scan(self):
         loop, _, _ = _loop(IN_SESSION)
         loop.progressive_india_research = True

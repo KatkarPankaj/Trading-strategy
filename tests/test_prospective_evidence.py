@@ -66,15 +66,23 @@ class ProspectiveEvidenceTests(unittest.TestCase):
         proposal = self.fixture.propose(self.client)
         decision = self.store.prospective.decisions()[0]
         self.assertEqual(self.fixture.submit(self.client, proposal["proposal_id"]).status_code, 200)
-        first = self.service.reconcile()
+        order_attachments = self.service._order_attachments
+
+        def without_outer_write(*args, **kwargs):
+            self.assertEqual(self.store.db._depth, 0)
+            return order_attachments(*args, **kwargs)
+
+        self.service._order_attachments = without_outer_write
+        first = self.service.reconcile(short_writes=True)
         self.assertGreater(first["attachments_added"], 0)
         self.assertEqual(self.service.observation(decision["decision_id"])["status"],
                          "FILLED_AWAITING_CLOSED_OUTCOME")
-        self.assertEqual(self.service.reconcile()["attachments_added"], 0)
+        self.assertEqual(self.service.reconcile(short_writes=True)["attachments_added"], 0)
         self.fixture.clock.at += timedelta(minutes=1)
         self.fixture.data.price = 100
         self.ctx.paper_position_manager.manage()
-        self.assertGreater(self.service.reconcile()["attachments_added"], 0)
+        self.assertGreater(self.service.reconcile(short_writes=True)["attachments_added"], 0)
+        self.service._order_attachments = order_attachments
         result = self.service.observation(decision["decision_id"])
         self.assertEqual(result["status"], "LABELED_CLOSED_EPISODE")
         self.assertEqual(len(result["labels"]), 1)

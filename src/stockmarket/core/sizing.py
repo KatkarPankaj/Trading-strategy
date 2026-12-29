@@ -81,6 +81,7 @@ class SizingLimits:
     broker: BrokerConstraints = field(default_factory=BrokerConstraints)
     max_total_notional: float | None = None
     allocation: PaperCapitalAllocation | None = None
+    equity_reserve_pct: float | None = None
 
     def __post_init__(self) -> None:
         _positive(self.risk_per_trade_pct, "risk_per_trade_pct")
@@ -89,6 +90,10 @@ class SizingLimits:
         _positive(self.max_order_notional, "max_order_notional")
         _positive(self.cash_requirement_rate, "cash_requirement_rate")
         _optional_positive(self.max_total_notional, "max_total_notional")
+        if self.equity_reserve_pct is not None and (
+                self.allocation is None or not _finite(self.equity_reserve_pct)
+                or not 0 <= self.equity_reserve_pct < 1):
+            raise ValueError("equity reserve requires an allocation and a fraction in [0, 1)")
         for name in ("max_position_notional_pct", "max_total_notional_pct",
                      "max_sector_exposure_pct", "max_participation_rate"):
             _optional_positive(getattr(self, name), name)
@@ -152,6 +157,10 @@ def size_position(
         "order_notional": limits.max_order_notional / entry_price,
         "account_cash": available_cash / (entry_price * limits.cash_requirement_rate),
     }
+    if limits.allocation is not None and limits.equity_reserve_pct is not None:
+        deployable = equity * (1 - limits.equity_reserve_pct)
+        caps["equity_allocation"] = deployable / limits.allocation.max_positions / entry_price
+        caps["equity_exposure"] = (deployable - gross_exposure) / entry_price
     if limits.max_position_notional_pct is not None:
         caps["position_notional"] = (
             limits.max_position_notional_pct * equity - current_position_notional) / entry_price

@@ -344,6 +344,7 @@ class PaperBroker(BrokerAdapter):
             self._by_client[order.client_order_id] = rec.broker_order_id
             portfolio_checkpoint = self._pf.execution_checkpoint()
             try:
+                watch_candles = self._prepare_watch_candles(rec)
                 if self._execution_repository is not None:
                     attempts = self._execution_repository.attempts(
                         order.client_order_id)
@@ -358,7 +359,7 @@ class PaperBroker(BrokerAdapter):
                             client_order_id=order.client_order_id,
                             attempt_number=attempt_number,
                             state="SUBMITTING")
-                        self._match(rec, persist=False)
+                        self._match(rec, persist=False, watch_candles=watch_candles)
                         self._execution_repository.save_attempt(
                             attempt_id=attempt_id,
                             client_order_id=order.client_order_id,
@@ -367,7 +368,7 @@ class PaperBroker(BrokerAdapter):
                             error=rec.error)
                         self._save_rec(rec)
                 else:
-                    self._match(rec)
+                    self._match(rec, watch_candles=watch_candles, prepared=True)
             except BaseException:
                 self._pf.restore_execution_checkpoint(portfolio_checkpoint)
                 self._orders.pop(rec.broker_order_id, None)
@@ -477,9 +478,23 @@ class PaperBroker(BrokerAdapter):
                 and now.tzinfo is not None and now.utcoffset() is not None
                 and timedelta(0) <= now - at <= self._max_quote_age)
 
-    def _match(self, rec: _PaperOrder, *, persist: bool = True) -> None:
+    def _prepare_watch_candles(self, rec: _PaperOrder):
+        guard = self.pending_entry_check
+        if getattr(guard, "preload_watch_candles", False) is not True or rec.order.order_type is not OrderType.STOP:
+            return None
+        price = self._prices.get(rec.order.instrument_id)
+        if price is None or rec.stop_price is None or not self._quote_is_fresh(rec.order.instrument_id):
+            return None
+        triggered = price >= rec.stop_price if rec.order.side is OrderSide.BUY else price <= rec.stop_price
+        if not triggered:
+            return None
+        return guard.prepare_watch_candles(rec.order)
+
+    def _match(self, rec: _PaperOrder, *, persist: bool = True, watch_candles=None, prepared=False) -> None:
         if rec.status not in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED):
             return
+        if persist and not prepared:
+            watch_candles = self._prepare_watch_candles(rec)
         checkpoint = self._pf.execution_checkpoint()
         state = rec.status, rec.filled, rec.average_price, rec.error, rec.fill_events
         transaction = (
@@ -499,13 +514,19 @@ class PaperBroker(BrokerAdapter):
                     local = {(fill.client_order_id, fill.fill_sequence) for fill in self._pf.fills}
                     if durable != local:
                         raise BrokerError("EXECUTION_STATE_STALE: rebuild the portfolio before matching")
-                self._apply_match(rec, persist=persist)
+                self._apply_match(rec, persist=persist, watch_candles=watch_candles)
+                if (rec.status is OrderStatus.ACCEPTED and rec.order.order_type is OrderType.MARKET
+                        and rec.order.strategy == "ai_plan" and rec.order.trade_intent is TradeIntent.BUY
+                        and self._instruments[rec.order.instrument_id].market == "IN"):
+                    rec.status, rec.error = OrderStatus.CANCELLED, "IMMEDIATE_ENTRY_NO_EXECUTABLE_BOOK"
+                    if persist:
+                        self._save_rec(rec)
         except BaseException:
             self._pf.restore_execution_checkpoint(checkpoint)
             rec.status, rec.filled, rec.average_price, rec.error, rec.fill_events = state
             raise
 
-    def _apply_match(self, rec: _PaperOrder, *, persist: bool) -> None:
+    def _apply_match(self, rec: _PaperOrder, *, persist: bool, watch_candles=None) -> None:
         instrument = self._instruments[rec.order.instrument_id]
         if self.pending_entry_check is not None:
             reason = self.pending_entry_check(rec.order, None, None)
@@ -547,7 +568,9 @@ class PaperBroker(BrokerAdapter):
         fill_price = price if kind is OrderType.LIMIT else slip_price
         qty = rec.quantity - rec.filled
         if self.pending_entry_check is not None:
-            reason = self.pending_entry_check(rec.order, fill_price, price)
+            kwargs = ({"watch_candles": watch_candles}
+                      if getattr(self.pending_entry_check, "preload_watch_candles", False) is True else {})
+            reason = self.pending_entry_check(rec.order, fill_price, price, **kwargs)
             if reason:
                 rec.status, rec.error = OrderStatus.CANCELLED, reason
                 if persist:

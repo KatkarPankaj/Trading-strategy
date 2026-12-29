@@ -240,7 +240,7 @@ class ProtectiveMonitor:
                 "deadline_misses": self._misses, "consecutive_failures": self._failures,
                 "consecutive_successes": self._consecutive_successes,
                 "cycles": self._cycles, "last_error": "MONITORING_STALLED" if stalled else (
-                    "MONITORING_STALE" if stale and self._success is not None else self._error),
+                    self._error or ("MONITORING_STALE" if stale and self._success is not None else None)),
                 "positions_checked": len(result.get("positions", [])),
                 "pending_orders_checked": len(result.get("orders", [])),
                 "interval_seconds": self.settings.interval_seconds,
@@ -250,6 +250,18 @@ class ProtectiveMonitor:
                 "quote_timeout_seconds": self.settings.quote_timeout_seconds,
                 "hard_real_time": False,
             }
+
+    def advisory_positions(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = (self._result or {}).get("positions", ())
+            if self._success_mono is None or (
+                    self.monotonic() - self._success_mono >
+                    self.settings.interval_seconds + self.settings.latency_budget_seconds):
+                return []
+            return [{"instrument_id": row["instrument_id"], "status": row.get("status"),
+                     "trigger_reason": row.get("trigger_reason"),
+                     "side": getattr(getattr(row.get("order"), "side", None), "value", None)}
+                    for row in rows if row.get("instrument_id")]
 
     def entry_blocker(self) -> str | None:
         if not self.enabled:

@@ -16,6 +16,8 @@ from zoneinfo import ZoneInfo
 
 from .data.provider import interval_delta
 from .india_charges import estimate_cnc_leg, paper_entry_economics, stress_cnc_leg
+from .data.provider import DataProviderError
+from .us_paper_costs import us_paper_fee
 from .markets import MarketRegistry, SessionPhase, UnknownMarket
 from .models import (
     Instrument,
@@ -25,6 +27,7 @@ from .models import (
     RiskDecisionStatus,
     Signal,
     SignalSide,
+    TradeIntent,
 )
 from .portfolio import PortfolioError, PortfolioManager
 from .risk import OrderIntent, RiskContext, RiskEngine
@@ -79,6 +82,9 @@ class TradeProposalService:
         india_paper_slippage_bps: float | None = None,
         proposal_submission: Callable[[str], Mapping[str, Any] | None] | None = None,
         minimum_net_reward_risk: float = 0.0,
+        use_stressed_reward_risk: bool = False,
+        execution_book: Callable[[str], tuple[float, float] | None] | None = None,
+        us_book_check: Callable | None = None,
         stop_stress_bps: float = 0.0,
         remaining_daily_loss: Callable[[datetime], float] | None = None,
         count_opening_trades: bool = False,
@@ -103,6 +109,8 @@ class TradeProposalService:
         self.settings = settings
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.india_paper_charge_gate = india_paper_charge_gate
+        self.india_direct_decisions = False
+        self.india_watch_immediate_buy = False
         self.india_paper_same_session_estimate = india_paper_same_session_estimate
         if india_paper_charge_gate and (
             india_paper_slippage_bps is None
@@ -113,6 +121,9 @@ class TradeProposalService:
         self.india_paper_slippage_bps = india_paper_slippage_bps
         self.proposal_submission = proposal_submission
         self.minimum_net_reward_risk = minimum_net_reward_risk
+        self.reward_risk_metric = "stressed_net_reward_risk" if use_stressed_reward_risk else "net_reward_risk"
+        self.execution_book = execution_book
+        self.us_book_check = us_book_check
         self.stop_stress_bps = stop_stress_bps
         self.remaining_daily_loss = remaining_daily_loss
         self.count_opening_trades = count_opening_trades
@@ -265,7 +276,8 @@ class TradeProposalService:
         }
         remaining_daily_loss = (self.remaining_daily_loss(evaluated_at)
                                 if self.remaining_daily_loss is not None else None)
-        if self.india_paper_charge_gate and instrument.market == "IN":
+        us_book_gate = instrument.market == "US" and self.us_book_check is not None
+        if (self.india_paper_charge_gate and instrument.market == "IN") or us_book_gate:
             base_input.update(minimum_net_reward_risk=self.minimum_net_reward_risk,
                               stop_stress_bps=self.stop_stress_bps,
                               remaining_daily_loss=remaining_daily_loss)
@@ -409,10 +421,18 @@ class TradeProposalService:
         estimated_fees = 0.0
         if self.india_paper_charge_gate and instrument.market == "IN":
             target = base_signal.take_profit
+            direct_plan = self.india_direct_decisions and signal.strategy == "ai_plan"
+            if (direct_plan or us_book_gate) and target is None:
+                return self._reject(
+                    "AI_PLAN_TARGET_REQUIRED", signal=signal, generation=generation,
+                    run_id=run_id, candidate_id=instrument_id, evaluated_at=evaluated_at,
+                    started=started, context=base_input, fingerprint=fingerprint, idempotency_key=key)
             limits = self.risk_engine.limits
             buy = side is OrderSide.BUY
 
             def estimate(quantity: int, price: float, sell: bool) -> float:
+                if us_book_gate:
+                    return us_paper_fee(quantity, price, sell)
                 if self.india_paper_same_session_estimate:
                     return estimate_cnc_leg(quantity, price, sell=sell, delivery=False,
                                             conservative=False)
@@ -421,13 +441,49 @@ class TradeProposalService:
             economics = None
             if target is not None and self.india_paper_slippage_bps is not None:
                 slippage = self.india_paper_slippage_bps / 10_000
-                entry_fill = entry_base * (1 + slippage if buy else 1 - slippage)
+                executable = entry_base
+                exit_factor = 1.0
+                if self.execution_book is not None:
+                    book_error = "EXECUTABLE_BOOK_UNAVAILABLE"
+                    if us_book_gate:
+                        try:
+                            quote = self.us_book_check(instrument, buy=buy, quantity=sizing.quantity)
+                            book = quote.bid, quote.ask
+                        except DataProviderError as exc:
+                            book = None
+                            book_error = getattr(exc, "issues", (exc.code,))[0]
+                    else:
+                        book = self.execution_book(instrument_id)
+                    if book is None or not all(isinstance(p, (int, float)) and isfinite(p) for p in book) \
+                            or not 0 < book[0] <= book[1]:
+                        return self._reject(
+                            book_error, signal=signal, generation=generation,
+                            run_id=run_id, candidate_id=instrument_id, evaluated_at=evaluated_at,
+                            started=started, context=base_input, fingerprint=fingerprint, idempotency_key=key,
+                            sizing=sizing)
+                    bid, ask = (price * fx_rate for price in book)
+                    executable = ((ask if buy else bid) if us_book_gate else
+                                  max(entry_base, ask) if buy else min(entry_base, bid))
+                    half_spread = (ask - bid) / (ask + bid)
+                    if not us_book_gate:
+                        exit_factor += -half_spread if buy else half_spread
+                    base_input["entry_economics_book"] = {"bid": bid, "ask": ask, "reference": executable}
+                entry_fill = executable * (1 + slippage if buy else 1 - slippage)
+                if us_book_gate and not (stop_base < entry_fill < target if buy else target < entry_fill < stop_base):
+                    return self._reject(
+                        "EXECUTABLE_PRICE_OUTSIDE_PROTECTION", signal=signal, generation=generation,
+                        run_id=run_id, candidate_id=instrument_id, evaluated_at=evaluated_at,
+                        started=started, context=base_input, fingerprint=fingerprint, idempotency_key=key,
+                        sizing=sizing)
                 quantity = sizing.quantity
                 while instrument.is_valid_order_quantity(quantity):
+                    cost_inputs = dict(buy=buy, slippage=slippage, fee_estimator=estimate,
+                                       stop_stress_bps=self.stop_stress_bps)
                     economics = paper_entry_economics(
-                        quantity, entry_fill, target, stop_base, buy=buy,
-                        slippage=slippage, fee_estimator=estimate, stop_stress_bps=self.stop_stress_bps)
-                    if remaining_daily_loss is None or economics["stressed_net_stop_loss"] <= remaining_daily_loss:
+                        quantity, entry_fill, target * exit_factor, stop_base * exit_factor, **cost_inputs)
+                    loss_cap = (min(remaining_daily_loss or 0, sizing.risk_budget)
+                                if direct_plan or us_book_gate else remaining_daily_loss)
+                    if loss_cap is None or economics["stressed_net_stop_loss"] <= loss_cap:
                         break
                     quantity -= instrument.lot_size
                 else:
@@ -441,6 +497,7 @@ class TradeProposalService:
             if economics is not None:
                 estimated_fees = economics["entry_fee"]
                 base_input["expected_round_trip_after_costs"] = economics
+                base_input["reward_risk_metric"] = self.reward_risk_metric
             if economics is None or limits is None or economics["net_pnl"] <= 0:
                 return self._reject(
                     "EXPECTED_NET_PROFIT_AFTER_CHARGES_NOT_POSITIVE",
@@ -449,7 +506,7 @@ class TradeProposalService:
                     started=started, context=base_input, fingerprint=fingerprint,
                     idempotency_key=key, sizing=sizing,
                 )
-            if economics["net_reward_risk"] < self.minimum_net_reward_risk:
+            if economics[self.reward_risk_metric] < self.minimum_net_reward_risk:
                 return self._reject(
                     "MIN_NET_REWARD_RISK_NOT_MET", signal=signal, generation=generation,
                     run_id=run_id, candidate_id=instrument_id, evaluated_at=evaluated_at,
@@ -477,14 +534,19 @@ class TradeProposalService:
             signal=base_signal,
             portfolio=position_state,
         )
+        immediate = (self.india_watch_immediate_buy and instrument.market == "IN"
+                     and signal.strategy == "ai_plan" and signal.intent is TradeIntent.BUY
+                     and shortlist and shortlist.get("decision") == "BUY"
+                     and shortlist.get("original_decision") is None)
+        order_type = OrderType.MARKET if immediate else OrderType.STOP
         decision = self.risk_engine.evaluate_proposal(
             instrument,
             side=side,
             quantity=sizing.quantity,
-            order_type=OrderType.STOP,
+            order_type=order_type,
             created_at=evaluated_at,
             context=risk_context,
-            stop_price=entry_base,
+            stop_price=None if immediate else entry_base,
             strategy=signal.strategy,
             signal_id=signal.signal_id,
             intent=signal.intent,
@@ -512,8 +574,8 @@ class TradeProposalService:
             "market": instrument.market,
             "asset_class": instrument.asset_class.value,
             "side": side.value,
-            "order_type": OrderType.STOP.value,
-            "entry_trigger_price": entry,
+            "order_type": order_type.value,
+            "entry_trigger_price": None if immediate else entry,
             "intent": signal.intent.value,
             "quantity": sizing.quantity,
             "entry_price": entry,
@@ -899,10 +961,13 @@ class TradeProposalService:
         )
         short_reserve = (self.portfolio.short_cash_reserve(self.portfolio.base_currency)
                          if self.sizing_limits.max_total_notional is not None else 0.0)
+        reserve = allocation.cash_reserve if allocation else 0.0
+        if self.sizing_limits.equity_reserve_pct is not None:
+            reserve = max(0.0, self.portfolio.equity * self.sizing_limits.equity_reserve_pct)
         available_cash = max(
             0.0,
             self.portfolio.cash_base - reserved_cash - reserved_proposal_cash - short_reserve
-            - (allocation.cash_reserve if allocation else 0.0),
+            - reserve,
         )
         return {
             "fx_rate": fx_rate,

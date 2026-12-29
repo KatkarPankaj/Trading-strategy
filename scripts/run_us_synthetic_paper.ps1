@@ -1,17 +1,21 @@
 param(
     [ValidateSet('Api', 'Dashboard', 'RealApi', 'RealDashboard', 'Observer', 'HeartbeatCheck', 'ProviderProbe')]
     [string]$Service = 'Api',
-    [switch]$Check
+    [switch]$Check,
+    [switch]$AiLed
 )
 
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 $root = (Get-Location).Path
+if ($AiLed -and $Service -notin 'RealApi','RealDashboard') {
+    throw 'AI-led mode requires the actual-market US profile.'
+}
 $port = switch ($Service) {
     'Api' { 8000 }
     'Dashboard' { 8503 }
-    'RealApi' { 8005 }
-    'RealDashboard' { 8505 }
+    'RealApi' { if ($AiLed) { 8008 } else { 8005 } }
+    'RealDashboard' { if ($AiLed) { 8508 } else { 8505 } }
 }
 if ($port -and -not $Check -and (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) {
     throw "Port $port already has a listener."
@@ -26,6 +30,13 @@ if ($Service -eq 'ProviderProbe') {
 $env:API_TOKEN_FILE = (Resolve-Path -LiteralPath 'secrets/local_dashboard.secret').Path
 if ($Service -in 'Dashboard','RealDashboard') {
     $env:API_BASE_URL = if ($Service -eq 'RealDashboard') { 'http://127.0.0.1:8005' } else { 'http://127.0.0.1:8000' }
+    if ($Service -eq 'RealDashboard') {
+        $env:US_DASHBOARD_LEDGER = Join-Path $root 'outputs/us-real-market-paper/twelvedata-paper.db'
+    }
+    if ($AiLed) {
+        $env:API_BASE_URL = 'http://127.0.0.1:8008'
+        $env:US_DASHBOARD_LEDGER = Join-Path $root 'outputs/us-ai-watch-iex/paper.db'
+    }
     $env:API_BASE_URL_US = $env:API_BASE_URL
     $env:US_PAPER_AUDIT_DIR = if ($Service -eq 'RealDashboard') {
         Join-Path $root 'outputs/us-real-market-paper/market-audit'
@@ -122,17 +133,31 @@ if ($Service -in 'Api','RealApi') {
         $env:SCANNER_UNIVERSES = '[{"universe_id":"US_REAL_PILOT","name":"US actual-price pilot","markets":["US"],"asset_classes":["EQUITY"],"instrument_ids":["XNAS:AAPL"]}]'
         $env:PAPER_AUTO_LOOP_UNIVERSE = 'US_REAL_PILOT'
         $env:PAPER_AUTO_LOOP_TOP_N = '1'
-        $env:TWELVEDATA_API_KEY_FILE = (Resolve-Path -LiteralPath 'secrets/twelvedata_api_key.txt').Path
-        $allocation = & $python scripts/prepare_twelvedata_quota.py --market US --emit-env
-        if ($LASTEXITCODE -ne 0) { throw 'Twelve Data quota preflight failed' }
-        foreach ($setting in $allocation) {
-            $pair = $setting -split '=',2
-            if ($pair.Length -ne 2 -or $pair[0] -notmatch '^TWELVEDATA_[A-Z0-9_]+$') {
-                throw 'Invalid Twelve Data quota setting'
+        if (-not $AiLed) {
+            $env:TWELVEDATA_API_KEY_FILE = (Resolve-Path -LiteralPath 'secrets/twelvedata_api_key.txt').Path
+            $allocation = & $python scripts/prepare_twelvedata_quota.py --market US --emit-env
+            if ($LASTEXITCODE -ne 0) { throw 'Twelve Data quota preflight failed' }
+            foreach ($setting in $allocation) {
+                $pair = $setting -split '=',2
+                if ($pair.Length -ne 2 -or $pair[0] -notmatch '^TWELVEDATA_[A-Z0-9_]+$') {
+                    throw 'Invalid Twelve Data quota setting'
+                }
+                [Environment]::SetEnvironmentVariable($pair[0],$pair[1],'Process')
             }
-            [Environment]::SetEnvironmentVariable($pair[0],$pair[1],'Process')
         }
         $ledger = Join-Path $root 'outputs/us-real-market-paper/twelvedata-paper.db'
+        if ($AiLed) {
+            $env:AI_LED_PAPER = 'true'
+            $env:US_AI_WATCH = 'true'
+            $env:DATA_PROVIDER = 'alpaca'
+            $env:ALPACA_DATA_FEED = 'iex'
+            $env:ALPACA_CREDENTIALS_FILE = (Resolve-Path -LiteralPath 'secrets/alpaca').Path
+            $env:SCANNER_UNIVERSES = '[{"universe_id":"US_ALL","name":"US AI Watch equities","markets":["US"],"asset_classes":["EQUITY"]}]'
+            $env:PAPER_AUTO_LOOP_UNIVERSE = 'US_ALL'
+            $env:PAPER_AUTO_LOOP_TOP_N = '25'
+            $env:PAPER_MONITOR_INTERVAL_SECONDS = '5'
+            $ledger = Join-Path $root 'outputs/us-ai-watch-iex/paper.db'
+        }
         if (-not $Check) { New-Item -ItemType Directory -Force -Path (Split-Path -Parent $ledger) | Out-Null }
         $env:DATABASE_URL = 'sqlite:///' + $ledger.Replace('\','/')
     }
@@ -167,13 +192,19 @@ with TemporaryDirectory(prefix="us-paper-preflight-") as root:
         assert ctx.autonomous_research.codex_shortlist is not None
         assert ctx.autonomous_research.codex_shortlist.timeout_seconds == 240
         assert ctx.candidate_assessment.analyst.provider_name == "none"
-        assert len(ctx.signal_generation.strategies) >= 4
+        if os.environ.get("AI_LED_PAPER") == "true":
+            assert {"ai_plan", "orb_vwap", "us_momentum", "us_trend_pullback", "us_range_reversion"} <= set(
+                ctx.signal_generation.strategies)
+        else:
+            assert len(ctx.signal_generation.strategies) >= 4
         if os.environ.get("US_REAL_MARKET_PAPER") == "true":
             assert ctx.monitoring_capacity is not None
             assert not ctx.autonomous_research.codex_shortlist.use_paper_learning
         print("US cloned ledger preflight passed")
     finally:
         ctx.market_data.close()
+        if ctx.worker_lease:
+            ctx.worker_lease.close()
         ctx.store.db.close()
 '@ | & $python -
         exit $LASTEXITCODE

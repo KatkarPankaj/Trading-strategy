@@ -202,13 +202,17 @@ class OrderManager:
         max_risk_decision_age: timedelta = timedelta(seconds=60),
         on_change: Callable[[ManagedOrder, OrderEvent], None] | None = None,
         reconcile_paper_entry_cancellations: bool = False,
+        paper_entry_cancellation_ids: frozenset[str] = frozenset(),
     ) -> None:
         if max_risk_decision_age <= timedelta(0):
             raise ValueError("max_risk_decision_age must be positive")
         # Called after every transition, before the next step; used for write-ahead persistence.
         self.on_change = on_change
         self._gateway = gateway
-        self._reconcile_paper_entry_cancellations = reconcile_paper_entry_cancellations
+        self._reconcile_paper_entry_cancellations = bool(
+            reconcile_paper_entry_cancellations or paper_entry_cancellation_ids)
+        self._india_entry_cancellations = reconcile_paper_entry_cancellations
+        self._paper_entry_cancellation_ids = paper_entry_cancellation_ids
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._max_age = max_risk_decision_age
         self._orders: dict[str, ManagedOrder] = {}
@@ -374,7 +378,8 @@ class OrderManager:
             if status.status is OrderStatus.CANCELLED:
                 if (self._reconcile_paper_entry_cancellations
                         and order.trade_intent in {TradeIntent.BUY, TradeIntent.SHORT_SELL}
-                        and order.instrument_id.startswith("XNSE:")
+                        and ((self._india_entry_cancellations and order.instrument_id.startswith("XNSE:"))
+                             or order.instrument_id in self._paper_entry_cancellation_ids)
                         and status.client_order_id == order.client_order_id
                         and status.broker_order_id == order.broker_order_id
                         and status.filled_quantity == order.filled_quantity):

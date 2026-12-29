@@ -434,6 +434,7 @@ class TradingService:
         audit: AuditContext | None = None,
         strategy_decision: AggregatedDecision | None = None,
         client_order_id: str | None = None,
+        order_type: OrderType = OrderType.STOP,
     ) -> tuple[TicketResult, SizingResult]:
         """Size from a fresh quote, then run the ordinary final RiskEngine gate."""
         if self.mode is not TradingMode.PAPER:
@@ -561,6 +562,7 @@ class TradingService:
                 strategy_decision=strategy_decision,
                 client_order_id=client_order_id,
                 prepared=prepared,
+                order_type=order_type,
             )
             return result, sizing
 
@@ -574,6 +576,7 @@ class TradingService:
         strategy_decision: AggregatedDecision | None = None,
         client_order_id: str | None = None,
         prepared: PreparedEntry | None = None,
+        order_type: OrderType = OrderType.STOP,
     ) -> TicketResult:
         """Route a priced deterministic signal through the normal risk/order boundary."""
         if self.mode is not TradingMode.PAPER:
@@ -593,10 +596,10 @@ class TradingService:
                 instrument_id=signal.instrument_id,
                 side=OrderSide(signal.side.value),
                 quantity=quantity,
-                order_type=OrderType.STOP,
+                order_type=order_type,
                 strategy=signal.strategy,
                 client_order_id=client_order_id,
-                stop_price=signal.entry_price,
+                stop_price=signal.entry_price if order_type is OrderType.STOP else None,
                 stop_loss=signal.stop_loss,
                 take_profit=signal.take_profit,
                 signal_id=signal.signal_id,

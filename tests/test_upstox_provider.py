@@ -38,7 +38,7 @@ def test_websocket_book_fails_closed_when_stale_or_disconnected(monkeypatch):
     monkeypatch.setattr(provider, "start", lambda: None)
     provider._connected = True
     provider._ingest(frame(instrument, NOW - timedelta(seconds=61)))
-    with pytest.raises(DataUnavailable, match="stale"):
+    with pytest.raises(DataUnavailable, match="UPSTOX_WEBSOCKET_TRADE_STALE"):
         provider.get_quote(instrument)
     provider._ingest(frame(instrument, NOW))
     provider._ingest(frame(instrument, NOW - timedelta(seconds=2), 4175.1))
@@ -47,6 +47,21 @@ def test_websocket_book_fails_closed_when_stale_or_disconnected(monkeypatch):
     assert provider.status()["stream_candles"] == 1
     provider._connected = False
     assert provider.execution_book(instrument.instrument_id) is None
+
+
+def test_future_exchange_timestamp_is_reported_and_never_retimestamped(monkeypatch):
+    provider, instrument = make_provider()
+    monkeypatch.setattr(provider, "start", lambda: None)
+    provider._connected = True
+    stamp = NOW + timedelta(seconds=1)
+    provider._ingest(frame(instrument, stamp))
+    with pytest.raises(DataUnavailable, match="UPSTOX_WEBSOCKET_TRADE_TIMESTAMP_IN_FUTURE"):
+        provider.get_quote(instrument)
+    row = provider.status()["quotes"][0]
+    assert row["timestamp"] == stamp.isoformat()
+    assert row["received_at"] == NOW.isoformat()
+    provider._now = lambda: stamp
+    assert provider.get_quote(instrument).timestamp == stamp
 
 
 def test_missing_candles_do_not_generate_a_fallback(monkeypatch):

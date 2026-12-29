@@ -8,6 +8,7 @@ import logging
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from time import sleep
 from typing import Any, Callable, Mapping
 from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
@@ -20,6 +21,7 @@ from .ai.candidate_assessment import (
 from .candidate_research import CandidateResearchService
 from .markets import MarketRegistry, UnknownMarket
 from .models import AssetClass
+from .persistence.database import DatabaseError
 from .scanner import MarketScanner, ScanMode
 
 logger = logging.getLogger(__name__)
@@ -149,13 +151,25 @@ class AutonomousResearchService:
         self.codex_shortlist: Callable[..., list[dict]] | None = None
         self.india_web_capital_context: Callable[[datetime], Mapping[str, Any]] | None = None
         self._session_lock = threading.Lock()
+        self.retry_india_watch_checkpoints = False
+
+    def _checkpoint_io(self, operation, *args, **kwargs):
+        if self.retry_india_watch_checkpoints:
+            for delay in (.1, .25):
+                try:
+                    return operation(*args, **kwargs)
+                except DatabaseError as exc:
+                    if str(exc) != "DATABASE_LOCK_TIMEOUT":
+                        raise
+                    sleep(delay)
+        return operation(*args, **kwargs)
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         row = self.repository.get_run(run_id)
         return None if row is None else self._response(row)
 
     def get_run_by_idempotency_key(self, key: str) -> dict[str, Any] | None:
-        row = self.repository.get_by_key(key)
+        row = self._checkpoint_io(self.repository.get_by_key, key)
         return self._response(row) if row is not None else None
 
     def session_run(self, universe_id: str, market: str, *, validated_selection: bool) -> dict[str, Any]:
@@ -427,7 +441,7 @@ class AutonomousResearchService:
                 raise AutonomousResearchError(
                     "persisted research scan failed and cannot be resumed")
             if scan is None:
-                self._update(run_id, "RUNNING", "SCANNING", payload)
+                self._save_checkpoint(run_id, "RUNNING", "SCANNING", payload)
                 result = self.scanner.scan(
                     str(request["universe_id"]), ScanMode.RESEARCH,
                     top_n=int(request["top_n"]), as_of=timestamp, scan_id=scan_id,
@@ -445,7 +459,7 @@ class AutonomousResearchService:
                 scan_status = str(scan["status"])
             payload["scan_id"] = scan_id
             payload["scan_status"] = scan_status
-            self._update(run_id, "RUNNING", "SCAN_COMPLETE", payload)
+            self._save_checkpoint(run_id, "RUNNING", "SCAN_COMPLETE", payload)
 
             selected_candidates = []
             offset = 0
@@ -477,7 +491,7 @@ class AutonomousResearchService:
 
             research_run = self.candidate_research.research_runs.get_run(research_id)
             if research_run is None:
-                self._update(run_id, "RUNNING", "RESEARCHING", payload)
+                self._save_checkpoint(run_id, "RUNNING", "RESEARCHING", payload)
                 research, snapshots = self.candidate_research.run_scan(
                     scan_id, as_of=timestamp, limit=int(request["top_n"]),
                     run_id=research_id, max_concurrency=self.settings.max_concurrency,
@@ -501,7 +515,7 @@ class AutonomousResearchService:
             payload["research_run_id"] = research_id
             payload["snapshot_ids"] = snapshot_ids
             payload["research_failure_summary"] = list(research_failures)
-            self._update(run_id, "RUNNING", "ASSESSING", payload)
+            self._save_checkpoint(run_id, "RUNNING", "ASSESSING", payload)
 
             ranking_by_id: dict[str, Mapping[str, Any]] = {}
             unranked_snapshots = []
@@ -512,7 +526,7 @@ class AutonomousResearchService:
                     payload["shortlist"] = {
                         **scope, "status": "AI_INVALID", "candidates": [],
                         "reason": "shortlist dispatch interrupted; explicit controlled refresh required"}
-                    self._update(run_id, "RUNNING", "ASSESSING", payload)
+                    self._save_checkpoint(run_id, "RUNNING", "ASSESSING", payload)
                     excluded_ids = set(request.get("shortlist_exclusions", ()))
                     eligible_ids = snapshot_ids
                     if excluded_ids:
@@ -531,7 +545,7 @@ class AutonomousResearchService:
                     else:
                         payload["shortlist"] = self.candidate_assessment.shortlist(
                             eligible_ids, market=scope["market"], session=scope["session"])
-                    self._update(run_id, "RUNNING", "ASSESSING", payload)
+                    self._save_checkpoint(run_id, "RUNNING", "ASSESSING", payload)
                 shortlist = payload["shortlist"]
                 if shortlist["status"] != "RESEARCH_COMPLETE":
                     payload["completion_reason"] = shortlist["status"]
@@ -614,7 +628,7 @@ class AutonomousResearchService:
                     }
                     if ranking_by_id:
                         output["ai_shortlist"] = dict(ranking_by_id[instrument_id])
-                    self.repository.save_candidate(
+                    self._checkpoint_io(self.repository.save_candidate,
                         run_id, instrument_id, stage=stage, now=self._now(),
                         snapshot_id=snapshot_id,
                         opportunity_id=opportunity.get("opportunity_id"),
@@ -634,7 +648,7 @@ class AutonomousResearchService:
                     }
                     if ranking_by_id:
                         output["ai_shortlist"] = dict(ranking_by_id[instrument_id])
-                    self.repository.save_candidate(
+                    self._checkpoint_io(self.repository.save_candidate,
                         run_id, instrument_id, stage="FAILED", now=self._now(),
                         snapshot_id=snapshot_id, error=output["error"], payload=output,
                     )
@@ -648,7 +662,7 @@ class AutonomousResearchService:
                     "instrument_id": snapshot_row["instrument_id"],
                     "snapshot_id": snapshot_row["snapshot_id"], "stage": "REJECTED",
                     "error": reason, "execution": "NOT_SUBMITTED", "risk_status": "NOT_EVALUATED"}
-                self.repository.save_candidate(
+                self._checkpoint_io(self.repository.save_candidate,
                     run_id, snapshot_row["instrument_id"], stage="REJECTED", now=self._now(),
                     snapshot_id=snapshot_row["snapshot_id"], error=reason, payload=output)
                 candidate_outputs.append(output)
@@ -673,7 +687,7 @@ class AutonomousResearchService:
                     "execution": "NOT_SUBMITTED",
                     "risk_status": "NOT_EVALUATED",
                 }
-                self.repository.save_candidate(
+                self._checkpoint_io(self.repository.save_candidate,
                     run_id, instrument_id, stage="FAILED", now=self._now(),
                     error=reason, payload=output,
                 )
@@ -688,7 +702,7 @@ class AutonomousResearchService:
                 "autonomous opportunity run failed",
                 extra={"run_id": run_id, "stage": run.get("stage")})
             payload["failure"] = f"{type(exc).__name__}: {exc}"
-            self._update(run_id, "INTERRUPTED", "INTERRUPTED", payload)
+            self._save_checkpoint(run_id, "INTERRUPTED", "INTERRUPTED", payload)
             raise
 
     def _codex_shortlist(self, scope: dict, snapshot_ids: list[str], strategies: list[str]) -> dict:
@@ -726,6 +740,13 @@ class AutonomousResearchService:
             record.update(status="AI_INVALID", reason="INVALID_OR_EXPIRED_CODEX_RESPONSE")
             ranked = []
         completed = self._now()
+        if validate_relative := getattr(self, "validate_relative_plan", None):
+            for row in ranked:
+                plan, reason = validate_relative(row, symbols[row["symbol"]])
+                if plan is not None:
+                    row["plan"] = plan.model_dump(mode="json")
+                else:
+                    row["relative_validation"] = reason
         record["evaluated_at"] = completed.isoformat()
         record["duration_seconds"] = (completed - started).total_seconds()
         record["candidate_count"] = len(ranked)
@@ -815,12 +836,17 @@ class AutonomousResearchService:
             }
         raise TypeError(f"cannot serialize {type(value).__name__}")
 
+    def _save_checkpoint(
+        self, run_id: str, status: str, stage: str, payload: Mapping[str, Any],
+    ) -> None:
+        self._checkpoint_io(self.repository.update_run,
+            run_id, status=status, stage=stage, now=self._now(), payload=payload)
+
     def _update(
         self, run_id: str, status: str, stage: str, payload: Mapping[str, Any],
     ) -> dict[str, Any]:
-        self.repository.update_run(
-            run_id, status=status, stage=stage, now=self._now(), payload=payload)
-        persisted = self.repository.get_run(run_id)
+        self._save_checkpoint(run_id, status, stage, payload)
+        persisted = self._checkpoint_io(self.repository.get_run, run_id)
         if persisted is None:
             raise RuntimeError("autonomous research run disappeared after checkpoint")
         return self._response(persisted)
@@ -841,7 +867,7 @@ class AutonomousResearchService:
             "payload": run["payload"],
             "candidates": [
                 item["payload"]
-                for item in self.repository.candidates(str(run["run_id"]))
+                for item in self._checkpoint_io(self.repository.candidates, str(run["run_id"]))
             ],
             "execution": "NOT_SUBMITTED",
             "risk_status": "NOT_EVALUATED",

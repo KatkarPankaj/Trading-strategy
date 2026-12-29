@@ -13,12 +13,14 @@ import logging
 import threading
 import time
 import math
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 from .executors import TradingMode
+from .persistence.database import DatabaseError
 from .signal_generation import breakout_watch_result
 
 _log = logging.getLogger(__name__)
@@ -87,6 +89,16 @@ class PaperTradingLoop:
         self.monitoring_capacity: Any = None
         self.entry_readiness_check: Callable[[], str | None] | None = None
         self.entry_account_check: Callable[[], str | None] | None = None
+        self.relative_watch_check: Callable[[dict], dict] | None = None
+        self.single_batch_per_round = False
+        self.background_research = False
+        self._research_pool: ThreadPoolExecutor | None = None
+        self._research_job: tuple[str, Future] | None = None
+        self.conditional_watch_runs: Callable[[datetime], list[str]] | None = None
+        self.india_learning_close: Callable[[datetime], dict] | None = None
+        self._learning_job: tuple[datetime, Future] | None = None
+        self._learning_report: dict | None = None
+        self._learning_traces: dict = {}
         self._entries_enabled = entries_enabled
         self._last_scan_key: str | None = None
         self._last_scan_run: str | None = None
@@ -111,6 +123,7 @@ class PaperTradingLoop:
         self._last_failure: dict[str, Any] | None = None
         self._failure_history: list[dict[str, Any]] = []
         self.wait_poll_seconds = 30.0
+        self.research_offset_minutes = 0
 
     # --- deterministic scheduling primitives -------------------------------------------
     def bucket(self, at: datetime) -> datetime:
@@ -125,7 +138,8 @@ class PaperTradingLoop:
         # (India opens at :15). Special sessions may use a different opening.
         sessions = calendar.special_sessions.get(local.date())
         session_open = sessions[0][0] if sessions else calendar.open_time
-        opened = datetime.combine(local.date(), session_open, tzinfo=zone)
+        opened = datetime.combine(local.date(), session_open, tzinfo=zone) + timedelta(
+            minutes=self.research_offset_minutes)
         elapsed_minutes = math.floor((local - opened).total_seconds() / 60)
         floored = elapsed_minutes - elapsed_minutes % self.settings.interval_minutes
         return opened + timedelta(minutes=floored)
@@ -214,6 +228,7 @@ class PaperTradingLoop:
                 self._aware(now)
                 if not self.markets.is_regular_session(market, now):
                     result = {"action": "MARKET_CLOSED"}
+                    self._collect_learning_close(now)
                 elif getattr(self.cycles, "session_shortlists", False) is True:
                     result = self._session_tick(now)
                 elif self.protective_monitor is not None and self.protective_monitor.enabled:
@@ -405,12 +420,24 @@ class PaperTradingLoop:
     def submission_blocker(self) -> str | None:
         return self.entry_blocker() or (self.entry_account_check() if self.entry_account_check else None)
 
+    def pending_fill_blocker(self) -> str | None:
+        """Check the opening-order control while holding no market-data or ledger locks."""
+        if self._stop.is_set() or self._state == "STOPPED_AFTER_FAILURES":
+            return "PAPER_LOOP_STOPPED"
+        if not self._entries_enabled:
+            return "OPERATOR_PAUSED_ENTRIES"
+        return self.gate.blocked_reason() or (
+            self.protective_monitor.entry_blocker() if self.protective_monitor else None)
+
     def _progressive_india_tick(self, now: datetime, protection: dict) -> dict:
-        blocked = self._capacity_blocker() or self.entry_blocker()
+        blocked = self._capacity_blocker() or (None if self.relative_watch_check else self.entry_blocker())
         if blocked:
             return {"action": "RESEARCH_ONLY", "reason": blocked, "supervisor": protection}
         universe_size = self.progressive_us_universe_size or 50
         round_start = self.bucket(now)
+        if self.research_offset_minutes and not self.markets.is_regular_session(
+                self.settings.market, round_start):
+            return {"action": "MONITOR", "supervisor": protection}
         round_key = self.idempotency_key(round_start)
         round_end = round_start + timedelta(minutes=self.settings.interval_minutes)
         minute = self.idempotency_key(now)
@@ -423,16 +450,44 @@ class PaperTradingLoop:
             return {"action": "MONITOR", "run_id": self._last_scan_run, "supervisor": protection}
         state["minute"] = minute
         new_run = None
+        research_result = None
         if state["stop_reason"] is None:
             batch = state["batch"] + 1
             service = self.cycles.research
-            prefix = ("progressive-codex" if getattr(service, "codex_shortlist", None)
+            prefix = ("conditional-direct" if self.conditional_watch_runs else
+                      "relative-assistant" if self.relative_watch_check else
+                      "progressive-codex" if getattr(service, "codex_shortlist", None)
                       else "progressive-web-batched" if getattr(service, "india_web_research", None)
                       else "progressive")
             key = f"{prefix}-{round_key}-{batch}"
-            new_run = service.get_run_by_idempotency_key(key) or service.run(
-                self.settings.universe_id, idempotency_key=key, as_of=now,
-                session_shortlist=True, shortlist_exclusions=tuple(state["assessed"]))
+            def research():
+                return service.get_run_by_idempotency_key(key) or service.run(
+                    self.settings.universe_id, idempotency_key=key, as_of=now,
+                    session_shortlist=True, shortlist_exclusions=tuple(state["assessed"]))
+
+            if self._research_pool is None:
+                research_result = research()
+            else:
+                if self._research_job is not None and self._research_job[1].done():
+                    previous_key, future = self._research_job
+                    self._research_job = None
+                    try:
+                        result = future.result()
+                    except DatabaseError as exc:
+                        if self.settings.market != "IN" or not self.conditional_watch_runs:
+                            raise
+                        self._last_research = {"status": "RESEARCH_FAILED", "candidate_count": 0,
+                                               "at": now.isoformat(), "reason": str(exc)}
+                        if previous_key == key:
+                            state["stop_reason"] = "RESEARCH_FAILED"
+                        _log.warning("India research checkpoint failed; retained watch runs remain eligible")
+                    else:
+                        if previous_key == key:
+                            research_result = result
+                if self._research_job is None and research_result is None and state["stop_reason"] is None:
+                    self._research_job = key, self._research_pool.submit(research)
+        if research_result is not None:
+            new_run = research_result
             shortlist = new_run["payload"].get("shortlist") or {}
             ids = [row["instrument_id"] for row in shortlist.get("candidates", ())]
             state["batch"] = batch
@@ -454,6 +509,9 @@ class PaperTradingLoop:
                     {row["instrument_id"]: {"batch": batch, "rank": row.get("rank"),
                                             "directional_bias": row.get("directional_bias")}
                      for row in shortlist["candidates"]})
+                if self.relative_watch_check:
+                    state["watchlist"] = {row["instrument_id"]: row for row in shortlist["candidates"]}
+                    state["stop_reason"] = "ASSISTANT_ROUND_COMPLETE"
                 if new_run is not None:
                     selected = [c["instrument_id"] for c in new_run.get("candidates", ())
                                 if c.get("stage") == "STRATEGY_SELECTED"
@@ -463,10 +521,21 @@ class PaperTradingLoop:
                         state["monitored"].extend(selected)
                 if not state["remaining"] and state["stop_reason"] is None:
                     state["stop_reason"] = "UNIVERSE_EXHAUSTED"
+            if self.single_batch_per_round and state["stop_reason"] is None:
+                state["stop_reason"] = "RESEARCH_ROUND_COMPLETE"
 
         runs = list(state["runs"])
+        if self.conditional_watch_runs:
+            carried = self.conditional_watch_runs(self.clock())
+            runs = list(dict.fromkeys([*runs, *carried]))
+            state["runs"] = runs
         if new_run is not None and new_run["run_id"] not in runs:
             runs.append(new_run["run_id"])
+        if self.relative_watch_check:
+            state["watch_results"] = {identity: self.relative_watch_check(row)
+                                      for identity, row in state.get("watchlist", {}).items()}
+            return {"action": "RESEARCH_ONLY", "reason": "RESEARCH_ASSISTANT_ACCEPTANCE_PENDING",
+                    "supervisor": protection}
         if account_reason := (self.entry_account_check() if self.entry_account_check else None):
             return {"action": "RESEARCH_ONLY", "reason": account_reason, "supervisor": protection}
         for research_id in runs:
@@ -485,6 +554,8 @@ class PaperTradingLoop:
                 if trace.get("reason") == "NOT_AI_SHORTLISTED":
                     continue
                 symbol = candidate["candidate_id"]
+                if self.india_learning_close is not None and trace.get("candidate_id"):
+                    self._learning_traces[symbol] = trace
                 decision = trace.get("final_status") or candidate["status"]
                 state["decisions"][symbol] = {"status": decision, "reason": trace.get("reason")}
                 if trace.get("client_order_id") and decision != "REJECTED":
@@ -493,6 +564,37 @@ class PaperTradingLoop:
                     state["stop_reason"] = "ENTRY_IDENTIFIED"
         return {"action": "CYCLE" if runs else "RESEARCH_ONLY",
                 "run_id": self._last_scan_run, "supervisor": protection}
+
+    def _collect_learning_close(self, now: datetime) -> None:
+        if self.india_learning_close is None or self._research_pool is None:
+            return
+        if self._learning_job:
+            scheduled_close, future = self._learning_job
+            if not future.done():
+                return
+            self._learning_job = None
+            try:
+                self._learning_report = future.result()
+            except Exception as exc:
+                self._learning_report = {"status": "LOCAL_REPORT_FAILED",
+                                         "session": scheduled_close.date().isoformat(),
+                                         "error_type": type(exc).__name__}
+                _log.warning("India local learning close report failed: %s", type(exc).__name__)
+        close = self._close_at(now)
+        if (now < close or not self.markets.get("IN").calendar_for("XNSE").is_trading_day(close.date())
+                or (self._learning_report or {}).get("session") == close.date().isoformat()):
+            return
+        self._learning_job = close, self._research_pool.submit(self.india_learning_close, close)
+
+    def _india_learning_status(self) -> dict:
+        from .ai.india_watch_replay import local_proposals
+
+        now = self.clock()
+        traces = [row for row in self._learning_traces.copy().values()
+                  if row.get("decision_timestamp")
+                  and timedelta() <= now - datetime.fromisoformat(row["decision_timestamp"]) < timedelta(minutes=15)]
+        exits = self.protective_monitor.advisory_positions() if self.protective_monitor else ()
+        return {"proposals": local_proposals(traces, exits), "latest_close": self._learning_report}
 
     @staticmethod
     def _check_positions(result: dict[str, Any]) -> None:
@@ -589,6 +691,8 @@ class PaperTradingLoop:
             raise RuntimeError("restart the API after resolving paper-loop failures")
         self._stop.clear()
         self._state = "RUNNING"
+        if self.background_research:
+            self._research_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="paper-public-research")
         if self.protective_monitor is not None:
             self.protective_monitor.start()
         self._thread = threading.Thread(target=self._run, name="paper-loop", daemon=True)
@@ -608,6 +712,16 @@ class PaperTradingLoop:
                 raise RuntimeError("paper loop is still processing; providers must remain open")
         if self.protective_monitor is not None:
             self.protective_monitor.stop(max(0., deadline - time.monotonic()))
+        if self._research_pool is not None:
+            if self._research_job is not None:
+                _, future = self._research_job
+                completed, _ = wait([future], timeout=max(0., deadline - time.monotonic()))
+                if not completed:
+                    self._state = "STOPPING"
+                    raise RuntimeError("paper research is still processing; providers must remain open")
+            self._research_pool.shutdown()
+            self._research_pool = None
+            self._research_job = None
         if self._state == "RUNNING":
             self._state = "STOPPED"
 
@@ -661,6 +775,7 @@ class PaperTradingLoop:
                                and (self.protective_monitor is None
                                     or self.protective_monitor.entry_blocker() is None),
             "operator_entries_enabled": self._entries_enabled,
+            "research_runs_with_entries_paused": self.relative_watch_check is not None,
             "entry_pause_reason": (self._entry_pause_reason(capacity)
                                    or (self.entry_account_check() if self.entry_account_check else None)),
             "monitoring_capacity": capacity,
@@ -672,6 +787,7 @@ class PaperTradingLoop:
             "recovered_runs": list(self._recovered),
             "last": self._last,
             "research": self._last_research,
+            "research_offset_minutes": self.research_offset_minutes,
             "research_schedule": ("PROGRESSIVE_15_MINUTE_ROUNDS" if self.progressive_research
                                   else "ONCE_PER_MARKET_SESSION" if getattr(
                                       self.cycles, "session_shortlists", False) else "PER_ENTRY_CYCLE"),
@@ -683,6 +799,7 @@ class PaperTradingLoop:
             "recovery_failures": list(self._recovery_failures),
             "last_failure": dict(self._last_failure) if self._last_failure else None,
             "recent_failures": list(self._failure_history),
+            **({"local_learning": self._india_learning_status()} if self.india_learning_close else {}),
         }
 
     @staticmethod

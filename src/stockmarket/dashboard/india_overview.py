@@ -1,5 +1,6 @@
-"""Shared read-only Trading Overview for synthetic paper workers."""
+"""Shared read-only Trading Overview for paper workers."""
 
+from collections import Counter
 from contextlib import closing
 from contextvars import ContextVar
 from datetime import datetime, time, timedelta
@@ -37,12 +38,27 @@ def is_india_experimental(health: dict | None) -> bool:
                     for row in worker.get("india", [])))
 
 
+def is_india_actual_paper(health: dict | None) -> bool:
+    health = health or {}
+    return (health.get("trading_mode") == "PAPER"
+            and (health.get("paper_worker") or {}).get("execution_market") == "IN"
+            and health.get("upstox_market_data") is True)
+
+
 def is_us_experimental(health: dict | None) -> bool:
     health = health or {}
     worker = health.get("paper_worker") or {}
     provider = (health.get("checks") or {}).get("market_data_provider", {}).get("detail", "")
     return (health.get("trading_mode") == "PAPER" and worker.get("execution_market") == "US"
             and provider.startswith("mock "))
+
+
+def is_us_actual_paper(health: dict | None) -> bool:
+    health = health or {}
+    worker = health.get("paper_worker") or {}
+    capacity = health.get("monitoring_capacity") or {}
+    return (health.get("trading_mode") == "PAPER" and worker.get("execution_market") == "US"
+            and capacity.get("data_kind") in {"ACTUAL_MARKET_ONE_MINUTE_BAR", "ACTUAL_MARKET_BID_ASK"})
 
 
 def _zone():
@@ -118,7 +134,7 @@ class _LedgerSnapshotMismatch(ValueError):
     pass
 
 
-def _read_ledger(path, orders, holding_ids, research_ids, day):
+def _read_ledger(path, orders, holding_ids, research_ids, day, *, actual=False, ai_led=False):
     """Read one SQLite snapshot. The dashboard never writes or opens a worker database by default."""
     uri = Path(path).expanduser().resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as db:
@@ -129,6 +145,15 @@ def _read_ledger(path, orders, holding_ids, research_ids, day):
                              "ORDER BY seq DESC LIMIT 1").fetchone()
         expected_binding = ({"market": "US", "base_currency": "USD", "data_scope": "US_SYNTHETIC"}
                             if market == "US" else {"market": "IN", "base_currency": "INR"})
+        if actual:
+            expected_binding["data_scope"] = (
+                "US_REAL_MARKET_TWELVEDATA" if market == "US" else "IN_REAL_MARKET_UPSTOX")
+            if ai_led:
+                expected_binding["data_scope"] += "_AI_LED"
+                if os.environ.get("INDIA_DIRECT_PAPER_DECISIONS") == "true":
+                    expected_binding["data_scope"] += "_DIRECT_EXPERIMENT"
+                if os.environ.get("INDIA_CONDITIONAL_WATCH") == "true":
+                    expected_binding["data_scope"] += "_WATCH_V2"
         if not binding or any(_mapping(binding[0]).get(key) != value for key, value in expected_binding.items()):
             raise _LedgerSnapshotMismatch("The simulator ledger market or currency could not be verified")
         if any(not db.execute("SELECT 1 FROM autonomous_research_runs WHERE run_id=?", (run_id,)).fetchone()
@@ -219,12 +244,16 @@ def _read_ledger(path, orders, holding_ids, research_ids, day):
 
 
 def _next_round(now, market, loop):
-    research_only = loop.get("entry_pause_reason") == "PAPER_CUMULATIVE_LOSS_LIMIT_REACHED"
+    research_only = (loop.get("research_runs_with_entries_paused") is True
+                     or loop.get("entry_pause_reason") in {
+                         "PAPER_CUMULATIVE_LOSS_LIMIT_REACHED", "DIRECT_EXPERIMENT_ACCEPTANCE_PENDING",
+                     })
     if (loop.get("state") != "RUNNING" or not (loop.get("entries_enabled") or research_only)
             or market.get("session") != "REGULAR"):
         return None
     try:
         opening = datetime.combine(now.date(), time.fromisoformat(market["regular_open"]), _zone())
+        opening += timedelta(minutes=loop.get("research_offset_minutes", 0))
         closing = datetime.combine(now.date(), time.fromisoformat(market["regular_close"]), _zone())
         cadence = timedelta(minutes=loop["interval_minutes"])
         flatten = closing - timedelta(minutes=loop["eod_flatten_minutes"])
@@ -316,7 +345,7 @@ def _is_entry_to_display(order, simulator, day):
         and stamp.date().isoformat() == day)
 
 
-def _holdings(positions, orders, proposals, evaluations, instruments, monitor, exit_at):
+def _holdings(positions, orders, proposals, evaluations, instruments, monitor, exit_at, *, actual=False):
     st.subheader("Current holding positions")
     if positions is None:
         st.caption("Position data unavailable.")
@@ -339,7 +368,7 @@ def _holdings(positions, orders, proposals, evaluations, instruments, monitor, e
                 ("Strategy", _strategy_label(proposal.get("strategy") or entry.get("strategy"))),
                 ("Quantity", size), ("Short sale price" if short else "Buy price", _money(entry_price)),
                 ("Entry time", _time(row["opened_at"])),
-                ("Synthetic mark", _money(mark)), ("Invested", _money(invested)),
+                ("Portfolio mark" if actual else "Synthetic mark", _money(mark)), ("Invested", _money(invested)),
                 ("Target cover" if short else "Target sell", _money(target)), ("Stop-loss", _money(stop)),
                 ("Open P&L", f"{_money(pnl, signed=True)} ({pnl / invested:+.2%})" if invested else "—", _tone(pnl)),
                 ("Session flatten deadline", _time(exit_at)),
@@ -349,6 +378,16 @@ def _holdings(positions, orders, proposals, evaluations, instruments, monitor, e
                 st.progress(ratio, text=f"Stop {_money(stop)}  ·  Mark {_money(mark)}  ·  Target {_money(target)}")
             state = monitor.get("state", "Unavailable")
             last_check = check.get("status")
+            policy = check.get("profit_exit_policy") or {}
+            if policy:
+                stop_modes = {"INITIAL_STOP": "Initial stop", "BREAKEVEN_STOP": "Breakeven stop",
+                              "TRAILING_STOP": "Trailing stop"}
+                fraction = policy["partial_fraction"]
+                st.caption(f"Profit exits · Target {_money(policy['target'])} | "
+                           f"{stop_modes[policy['stop_mode']]} {_money(policy['active_stop'])} | "
+                           f"Partial booking {'off' if not fraction else f'{fraction:.0%}'}")
+            elif proposal.get("strategy") == "ai_plan" and target is None:
+                st.caption("Profit exits · No target recorded for this entry")
             st.caption(f"Protective monitor · {state}"
                        + (f" | Position check · {last_check} at {_time(check.get('quote_timestamp'))}"
                           if last_check else " | Position check unavailable"))
@@ -362,7 +401,7 @@ def _is_holding_entry(order, short):
 
 
 def _opportunities(ranked, decision_rows, pending, proposals, pending_research, marks, instruments,
-                   session_open, data_ready):
+                   session_open, data_ready, *, actual=False):
     st.subheader("Upcoming buy opportunities")
     orders = {}
     for instrument, order, state in reversed(pending):
@@ -390,6 +429,16 @@ def _opportunities(ranked, decision_rows, pending, proposals, pending_research, 
             status = "Pending Order"
         elif order:
             status = "Unverified" if not data_ready or not state else state["status"].replace("_", " ").title()
+        elif research.get("plan") and (expiry := _stamp(research.get("expires_at"))) and expiry <= datetime.now(_zone()):
+            status = "Expired"
+        elif (watch := research.get("local_watch")):
+            status = watch["status"].title()
+        elif research.get("relative_validation") == "AI_WAIT":
+            status = "Waiting"
+        elif research.get("relative_validation"):
+            status = "Rejected"
+        elif research.get("plan") and trace.get("final_status") in {"REJECTED", "FAILED"}:
+            status = "Rejected"
         elif session_open is False:
             status = "Expired"
         elif trace.get("rejection_code") == "NO_CONFIRMED_BREAKOUT":
@@ -414,7 +463,33 @@ def _opportunities(ranked, decision_rows, pending, proposals, pending_research, 
             if research.get("rationale"):
                 st.text(research["rationale"])
                 _source_links(research.get("sources"))
-            metrics = [("Last synthetic observation", _money(price))]
+            if research.get("decision") and not research.get("entry_condition"):
+                st.write({"AI decision": research["decision"],
+                          "Local validation": research.get("relative_validation")})
+            if research.get("entry_condition"):
+                watch = research.get("local_watch") or {}
+                st.write({"AI decision": research.get("decision"), "Entry condition": research["entry_condition"],
+                          "Target %": research.get("target_pct"), "Stop %": research.get("stop_pct"),
+                          "Local validation": watch.get("reason", research.get("relative_validation")),
+                          "Completed candle close": _money(watch.get("completed_close"))})
+                if costs := watch.get("economics"):
+                    st.write({"Shadow quantity": watch.get("quantity"), "Estimated net profit": _money(costs["net_pnl"]),
+                              "Stressed net loss": _money(costs["stressed_net_stop_loss"]),
+                              "Stressed reward-to-risk": round(costs["stressed_net_reward_risk"], 2)})
+            if plan := research.get("plan"):
+                if price_evidence := research.get("public_price_evidence"):
+                    st.caption(f"Public reference price · {_money(research.get('public_price'))} · "
+                               f"{_time(price_evidence.get('observed_at'))}")
+                st.write({
+                    "Planned entry": [_money(plan.get("entry_low")), _money(plan.get("entry_high"))],
+                    "Worst executable price": _money(plan.get("worst_executable_entry")),
+                    "Target": _money(plan.get("target")), "Stop": _money(plan.get("stop")),
+                    "Expected holding minutes": plan.get("holding_minutes"),
+                    "Expires": _time(plan.get("expires_at")),
+                    "Confirmations": plan.get("confirmations"), "Invalidation": plan.get("invalidation"),
+                })
+            metrics = [("Upstox quote" if sample else "Strategy observation", _money(price))] if actual else [
+                ("Last synthetic observation", _money(price))]
             metrics.append(("Strategy", _strategy_label(
                 order.get("strategy") or proposal.get("strategy") or _selected_strategy(decision))))
             if trigger is not None:
@@ -483,9 +558,19 @@ def _research_view(ranked, decisions, loop, market, now, previous_batch, latest_
         shortlist = _mapping(previous_batch["payload"]).get("shortlist") or {}
         ranked_count = len(shortlist.get("candidates", []))
     next_round = _next_round(now, market, loop)
+    if next_round is not None:
+        next_round_label = _time(next_round)
+    elif market.get("session") and market.get("session") != "REGULAR":
+        next_round_label = "Outside regular session"
+    elif loop.get("entry_pause_reason") or loop.get("operator_entries_enabled") is False:
+        next_round_label = "Paused"
+    elif loop.get("state") == "RUNNING" and market.get("session") == "REGULAR" and loop.get("entries_enabled"):
+        next_round_label = "No further rounds this session"
+    else:
+        next_round_label = "Unavailable"
     _metrics([
         ("Last research batch", _time(last_at)),
-        ("Next scheduled round", "Paused" if loop.get("operator_entries_enabled") is False else _time(next_round)),
+        ("Next scheduled round", next_round_label),
         ("Latest ranked stocks", ranked_count),
     ])
     if loop.get("entry_pause_reason"):
@@ -505,7 +590,15 @@ def _research_view(ranked, decisions, loop, market, now, previous_batch, latest_
             if rejected := latest_shortlist.get("rejected_candidates"):
                 with st.expander("Shortlist validation rejections"):
                     st.dataframe(rejected, hide_index=True, use_container_width=True)
-        if status == "RESEARCH_COMPLETE" and inputs and not selected:
+        if reasons := latest_shortlist.get("ai_no_trade_reasons"):
+            st.caption("AI reported no trade · " + ", ".join(reason.replace("_", " ").lower() for reason in reasons))
+        if shadow := latest_shortlist.get("hybrid_shadow"):
+            st.info(f"Local AI shadow · {shadow['public_leads']} public leads · "
+                    f"{shadow['plans_schema_valid']} structurally valid shadow plans · "
+                    f"{len(shadow['skipped'])} missing local evidence · paper submission disabled for this batch")
+            if shadow.get("status") == "LOCAL_AGENT_UNAVAILABLE_OR_INVALID":
+                st.warning("Local Ollama was unavailable or returned invalid output.")
+        elif status == "RESEARCH_COMPLETE" and inputs and not selected:
             st.info(f"Research completed with {inputs} eligible inputs and an empty validated shortlist.")
         elif status in {"AI_UNAVAILABLE", "AI_INVALID"} or latest_shortlist.get("reason"):
             st.warning(f"Research status {status} · {latest_shortlist.get('reason') or 'No further reason recorded'}")
@@ -527,10 +620,11 @@ def _research_view(ranked, decisions, loop, market, now, previous_batch, latest_
         assessment = row.get("research_assessment") or {}
         rows.append({"Stock": instrument.rsplit(":", 1)[-1], "Rank in batch": rank.get("rank"),
                      "Research bias": rank.get("directional_bias") or rank.get("direction"),
-                     "Recommended": _strategy_label(assessment.get("recommended_strategy")),
-                     "Strategy": _strategy_label(strategy),
+                     "Recommended": rank.get("decision") or _strategy_label(assessment.get("recommended_strategy")),
+                     "Strategy": "Direct AI" if rank.get("decision") and not rank.get("entry_condition")
+                     else _strategy_label(strategy),
                      "Paper decision": result.get("final_status") or status,
-                     "Reason": reason or result_signal.get("reason")})
+                     "Reason": reason or result_signal.get("reason") or rank.get("relative_validation")})
     if rows:
         approved = sum(row["Paper decision"] in {"SUBMITTED", "FILLED", "APPROVED"} for row in rows)
         barred = sum(row["Paper decision"] in {"REJECTED", "BLOCKED", "ERROR", "NO_TRADE"} for row in rows)
@@ -750,7 +844,7 @@ def _market_opportunity_audit(day, account_verified=True):
         st.caption("Learning is advisory. Strategy changes require independent validation.")
 
 
-def _strategy_performance(payload):
+def _strategy_performance(payload, *, actual=False):
     st.markdown("#### Cumulative strategy performance")
     if "by_strategy" not in payload:
         st.caption("Strategy totals become available after the worker rollout.")
@@ -769,7 +863,8 @@ def _strategy_performance(payload):
                      "Net expectancy per trade": _money(row.get("expectancy"), signed=True)})
     if rows:
         st.dataframe(rows, hide_index=True, width="stretch")
-    st.caption("Synthetic paper fills after charges. Profit factor requires at least one losing trade.")
+    st.caption(("Actual-market paper fills" if actual else "Synthetic paper fills")
+               + " after charges. Profit factor requires at least one losing trade.")
 
 
 @st.fragment(run_every=10)
@@ -801,8 +896,11 @@ def _trading_overview(client: ApiClient) -> None:
 
     health = get("/health")
     st.title("Trading Overview")
-    if not (is_us_experimental(health) if us else is_india_experimental(health)):
-        st.warning(f"{market_code} experimental paper worker could not be verified.")
+    ai_led = (health or {}).get("paper_decision_mode") == "AI_LED"
+    us_ai_watch = us and ((health or {}).get("monitoring_capacity") or {}).get("provider") == "alpaca"
+    actual = (is_us_actual_paper(health) or ai_led if us else is_india_actual_paper(health))
+    if not (actual or (is_us_experimental(health) if us else is_india_experimental(health))):
+        st.warning(f"{market_code} paper worker could not be verified.")
         return
     now = _stamp(health.get("timestamp")) or datetime.now(_zone())
     quote_status = health.get("execution_data_status") or {}
@@ -815,6 +913,8 @@ def _trading_overview(client: ApiClient) -> None:
     orders = get("/orders") or []
     strategy_metrics = get("/paper/strategy-performance") or {}
     loop = get("/paper/loop") or {}
+    if ai_led and not us and os.environ.get("INDIA_RESEARCH_ASSISTANT") == "true":
+        loop.setdefault("research_runs_with_entries_paused", True)
     market = get("/markets/status", selected_market=market_code) or {}
     instruments = {row["instrument_id"]: row for row in get("/instruments", market=market_code) or []}
     progress = loop.get("progressive_research") or {}
@@ -846,7 +946,7 @@ def _trading_overview(client: ApiClient) -> None:
             try:
                 (broker, proposals, marks, evaluations, decisions, pending_research,
                  previous_batch, fees_today, outcomes, research_runs, previous_learning) = _read_ledger(
-                    ledger_path, orders, holding_ids, run_ids, now.date().isoformat())
+                    ledger_path, orders, holding_ids, run_ids, now.date().isoformat(), actual=actual, ai_led=ai_led)
             except _LedgerSnapshotMismatch:
                 ledger_detail = "The paper API and simulator ledger order records did not match after refreshing."
             except sqlite3.OperationalError:
@@ -878,11 +978,62 @@ def _trading_overview(client: ApiClient) -> None:
         if run_id == last_run:
             latest_shortlist = shortlist
         for row in shortlist.get("candidates", []):
-            ranked[row["instrument_id"]] = row, run_id
-    st.caption(f"{'US EQUITIES · USD' if us else 'NIFTY 50'} · SYNTHETIC PAPER   |   "
+            identity = row["instrument_id"]
+            previous = ranked.get(identity)
+            if previous is None or (row.get("research_at") or "") >= (previous[0].get("research_at") or ""):
+                ranked[identity] = row, run_id
+    if ai_led and not us:
+        watch = (loop.get("progressive_research") or {}).get("watch_results", {})
+        ranked = {identity: ({**row, "local_watch": watch.get(identity),
+                              "plan": (watch.get(identity) or {}).get("plan", row.get("plan"))}, run_id)
+                  for identity, (row, run_id) in ranked.items()}
+    feed = {}
+    if actual and not us:
+        feed = get("/market-data/upstox/status") or {}
+        st.caption(f"NIFTY 50 · ACTUAL MARKET PAPER · UPSTOX | "
+                   f"{'Connected' if feed.get('connected') else 'Feed unavailable'} | "
+                   f"{_time(now)} | Refreshes every 10 seconds")
+        protection_error = (loop.get("protective_monitor") or {}).get("last_error")
+        if protection_error and loop.get("entry_pause_reason"):
+            st.warning(protection_error)
+        marks = {quote["instrument_id"]: quote for quote in feed.get("quotes", [])
+                 if feed.get("connected") and quote.get("age_seconds") is not None
+                 and 0 <= quote["age_seconds"] <= 60}
+    elif actual:
+        provider = (loop.get("monitoring_capacity") or {}).get("provider")
+        st.caption(f"US EQUITIES · ACTUAL MARKET PAPER · {str(provider or 'feed unavailable').upper()} | {_time(now)}")
+        marks = {}
+    else:
+        st.caption(f"{'US EQUITIES · USD' if us else 'NIFTY 50'} · SYNTHETIC TEST   |   "
                f"{loop.get('state', 'Status unavailable')}   |   "
                f"{_time(now)}   |   Refreshes every 10 seconds")
     st.markdown(_STYLES, unsafe_allow_html=True)
+    if actual and us:
+        capacity = loop.get("monitoring_capacity") or {}
+        monitor = loop.get("protective_monitor") or {}
+        streaming = capacity.get("streaming") or {}
+        with st.expander("US AI Watch readiness", expanded=True):
+            _metrics([
+                ("Data provider", capacity.get("provider") or "Unavailable"),
+                ("Quote source", "One-minute bar closes"
+                 if capacity.get("data_kind") == "ACTUAL_MARKET_ONE_MINUTE_BAR"
+                 else capacity.get("data_kind") or "Unavailable"),
+                ("Streaming entitlement", streaming.get("entitlement") or "Unavailable"),
+                ("Subscribed symbols", len(streaming.get("subscriptions") or [])),
+                ("Reserved protection slots", streaming.get("protective_slots", "Unavailable")),
+                ("Protection monitor", monitor.get("state") or "Unavailable"),
+                ("Last source update", _time(capacity.get("latest_source_timestamp"))),
+            ])
+            blockers = list(capacity.get("blockers") or [])
+            if capacity.get("data_kind") == "ACTUAL_MARKET_ONE_MINUTE_BAR":
+                blockers.append("US AI Watch requires a verified timestamped bid/ask feed.")
+            if blockers:
+                st.warning(" · ".join(blockers))
+            if monitor.get("last_error"):
+                st.caption(monitor["last_error"])
+    if ai_led:
+        st.caption("Direct AI paper experiment · target-based reward-to-risk admission does not apply"
+                   if os.environ.get("INDIA_DIRECT_PAPER_DECISIONS") == "true" else "AI-led paper account")
     if unavailable:
         st.warning("Some data sources could not be read: " + ", ".join(dict.fromkeys(unavailable)))
     if not ledger_ready:
@@ -901,7 +1052,8 @@ def _trading_overview(client: ApiClient) -> None:
     flatten = loop.get("eod_flatten_minutes")
     exit_at = (datetime.combine(now.date(), time.fromisoformat(close), _zone()) - timedelta(minutes=flatten)
                if close and flatten is not None else None)
-    _holdings(positions, orders, proposals, evaluations, instruments, loop.get("protective_monitor") or {}, exit_at)
+    _holdings(positions, orders, proposals, evaluations, instruments, loop.get("protective_monitor") or {},
+              exit_at, actual=actual)
     pending = [(row["instrument_id"], row, broker.get(row["client_order_id"], {})) for row in orders
                if _is_entry_to_display(row, broker.get(row["client_order_id"], {}), now.date().isoformat())]
     decision_rows = {instrument: decisions.get((run_id, instrument), {})
@@ -909,20 +1061,107 @@ def _trading_overview(client: ApiClient) -> None:
     upcoming = {instrument: record for instrument, record in ranked.items()
                 if instrument not in open_instruments and
                 (decision_rows[instrument].get("decision_trace") or {}).get("final_status") != "FILLED"}
+    if ai_led and not us and os.environ.get("INDIA_DIRECT_PAPER_DECISIONS") == "true":
+        upcoming = {instrument: record for instrument, record in upcoming.items()
+                    if record[0].get("decision") in {"BUY", "SHORT"} and record[0].get("plan")
+                    and (expiry := _stamp(record[0].get("expires_at"))) is not None and expiry > now}
+    if us_ai_watch or (ai_led and not us and os.environ.get("INDIA_CONDITIONAL_WATCH") == "true"):
+        st.subheader("US AI Watch candidates" if us_ai_watch else "Conditional watchlist · v2")
+        watch_rows = []
+        subscribed = set(((loop.get("monitoring_capacity") or {}).get("streaming") or {}).get("subscriptions") or [])
+        books = {quote["instrument_id"]: quote for quote in feed.get("quotes", [])}
+        closed_ids = {row.get("instrument_id") for row in completed or ()}
+        for identity, (row, run_id) in ranked.items():
+            if row.get("decision") != "WATCH":
+                continue
+            trace = (decision_rows[identity].get("decision_trace") or {})
+            expiry = _stamp(row["expires_at"])
+            status = ("OPEN" if identity in open_instruments else "CLOSED" if identity in closed_ids else
+                      "EXPIRED" if expiry is None or expiry <= now else
+                      "REJECTED" if trace.get("final_status") in {"REJECTED", "FAILED", "RISK_REJECTED"} else
+                      "TRIGGERED" if trace.get("client_order_id") else
+                      "ADVISORY" if row.get("condition") == "NONE" else "WATCHING")
+            ticker = identity.split(":")[-1]
+            book = books.get(identity, {})
+            watch_rows.append({"Stock": ticker, "Rank": row.get("rank"),
+                               "Direction": row.get("direction"), "Condition": row.get("condition"),
+                               "Status": status, "Expiry": _time(expiry), "Reason": trace.get("reason"),
+                               **({"IEX subscription": "Streaming" if ticker in subscribed else "Not subscribed"}
+                                  if us_ai_watch else {"Bid": book.get("bid"), "Ask": book.get("ask"),
+                                  "Quote age (s)": book.get("age_seconds"),
+                                  "Quote blocker": book.get("blocker") if book else "UPSTOX_WEBSOCKET_BOOK_MISSING",
+                                  "Quote received": _time(book.get("received_at"))}),
+                               "Thesis": row.get("reasoning")})
+        if watch_rows:
+            st.dataframe(watch_rows, hide_index=True)
+        else:
+            st.caption("No conditional plans in the current research watchlist.")
     phase = quote_status.get("session")
     _opportunities(upcoming, decision_rows, pending, proposals, pending_research, marks, instruments,
-                   phase == "REGULAR" if phase else None, ledger_ready)
+                   phase == "REGULAR" if phase else None, ledger_ready, actual=actual)
     _performance(completed, fees_today, now)
-    _strategy_performance(strategy_metrics)
+    _strategy_performance(strategy_metrics, actual=actual)
+    if ai_led and actual and not us and latest_shortlist is not None:
+        picks = Counter(row.get("decision") for row in latest_shortlist.get("candidates", []))
+        no_trade = int(latest_shortlist.get("status") == "RESEARCH_COMPLETE" and not picks)
+        _metrics([("Latest AI BUY", picks["BUY"]), ("Latest AI WATCH", picks["WATCH"]),
+                  ("Latest AI NO_TRADE rounds", no_trade)])
+        reasons = Counter()
+        for row in decisions.values():
+            trace = row.get("decision_trace") or {}
+            reason = (trace.get("reason") or "").split(":", 1)[0]
+            if reason and reason != "NOT_AI_SHORTLISTED":
+                reasons[reason] += 1
+        if reasons:
+            with st.expander("Recorded entry decisions and rejection counts"):
+                st.dataframe([{"Reason": reason, "Evaluations": count}
+                              for reason, count in reasons.most_common()], hide_index=True)
     _research_view(ranked, decisions, loop, market, now, previous_batch, latest_shortlist)
+    if ai_led and not us:
+        archive = Path("outputs/ai-led-paper-research/in-assistant-relative.db").resolve()
+        if archive.is_file():
+            try:
+                with closing(sqlite3.connect(archive.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+                    prior = [json.loads(row[0]) for row in db.execute(
+                        "SELECT payload FROM audit_log WHERE action='PLAN_RECORDED' AND entity_type='ai_paper_plan' "
+                        "ORDER BY seq DESC LIMIT 5")]
+            except (sqlite3.Error, ValueError):
+                prior = []
+            if prior:
+                with st.expander("Prior acceptance watchlist"):
+                    st.dataframe([{"Symbol": row["symbol"], "Original decision": row["decision"],
+                                   "Status": "Expired" if (_stamp(row.get("expires_at")) or now) <= now
+                                   else "Acceptance only", "Reason": row.get("level_rationale")} for row in prior],
+                                 hide_index=True)
     expected_audit_ledger = (_US_DATA / "us-synthetic-paper.db" if us else
                              Path("outputs/india-multi-strategy-evaluation.db"))
     audit_verified = ledger_ready and Path(ledger_path).resolve() == expected_audit_ledger.resolve()
     if audit_verified:
         _ai_shadow_view(str(_US_DATA) if us else os.environ.get("INDIA_DASHBOARD_AI_SHADOW_DIR"),
                         now.date().isoformat())
-    _market_opportunity_audit(now.date().isoformat(), audit_verified)
+    if not actual:
+        _market_opportunity_audit(now.date().isoformat(), audit_verified)
     with st.expander("Persistent paper learning"):
+        if lessons := strategy_metrics.get("india_watch_learning"):
+            _metrics([("Learning status", lessons["sample_status"]),
+                      ("Closed paper trades analyzed", lessons["trades_analyzed"]),
+                      ("Rejected setups with later observations", lessons["rejected_forward_checks"])])
+            st.caption("Later recorded closes measure price movement. They do not represent fills.")
+            if lessons["strategy_performance"]:
+                st.dataframe(lessons["strategy_performance"], hide_index=True)
+        if ai_led and ledger_ready:
+            folder = Path(ledger_path).parent / "closing-evidence"
+            reports = sorted(folder.glob("*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+            if reports:
+                try:
+                    summary = json.loads(reports[0].read_text(encoding="utf-8"))
+                    st.caption(f"Private closing evidence · {summary['session']} · {summary['version']}")
+                    st.write(summary.get("plan_status_counts", {}))
+                    st.write("Net P&L", _money(summary.get("net_pnl"), signed=True))
+                except (OSError, ValueError, KeyError):
+                    st.caption("Closing evidence is unavailable.")
+            if historical := (latest_shortlist or {}).get("historical_learning_receipt"):
+                st.write("Historical context receipt", historical)
         close_review = paper_close_learning(market_code, now) if audit_verified else None
         if close_review:
             st.caption(f"Subscription closing review · {close_review['session']} · {close_review['status']}")

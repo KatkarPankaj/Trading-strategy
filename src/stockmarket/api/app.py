@@ -191,6 +191,9 @@ def create_app(ctx: ApiContext) -> FastAPI:
     def shutdown_paper_services() -> None:
         if ctx.paper_loop is not None:
             ctx.paper_loop.stop()
+        stop_feed = getattr(ctx.monitoring_capacity, "stop", None)
+        if callable(stop_feed):
+            stop_feed()
         if ctx.india_candidate_watch is not None and not ctx.india_candidate_watch.stop():
             raise RuntimeError("India candidate watch did not stop; live ledger remains open")
         if ctx.india_live_monitor is not None:
@@ -218,6 +221,9 @@ def create_app(ctx: ApiContext) -> FastAPI:
     if ctx.paper_loop is not None:
         if ctx.mode != TradingMode.PAPER.value or ctx.live is not None:
             raise RuntimeError("the paper loop may only run with PAPER execution")
+        start_feed = getattr(ctx.monitoring_capacity, "start", None)
+        if callable(start_feed):
+            app.router.add_event_handler("startup", start_feed)
         app.router.add_event_handler("startup", ctx.paper_loop.start)
     if ctx.india_live_monitor is not None:
         def connect_india_live_services() -> None:
@@ -338,6 +344,9 @@ def create_app(ctx: ApiContext) -> FastAPI:
         report["instrument_count"] = len(
             ctx.personal_research.instruments if ctx.personal_research else ctx.instruments)
         report["ai_research_configured"] = ctx.candidate_assessment is not None
+        if (getattr(ctx.monitoring_capacity, "name", None) == "alpaca"
+                or (ctx.signal_generation is not None and set(ctx.signal_generation.strategies) == {"ai_plan"})):
+            report["paper_decision_mode"] = "AI_LED"
         if ctx.settings.data_provider == "upstox":
             report["upstox_market_data"] = True
         at = datetime.fromisoformat(report["timestamp"])
@@ -352,7 +361,7 @@ def create_app(ctx: ApiContext) -> FastAPI:
                 sessions[market] = ctx.markets.get(market).phase(at, mic).value
         report["paper_worker"] = worker
         capacity = ctx.monitoring_capacity.status() if ctx.monitoring_capacity is not None else None
-        report["monitoring_capacity"] = capacity
+        report["monitoring_capacity"] = _plain(capacity)
         blockers = []
         if capacity is not None:
             blockers.extend(capacity["blockers"])
@@ -941,8 +950,24 @@ def create_app(ctx: ApiContext) -> FastAPI:
 
     @app.get("/positions", dependencies=[Depends(auth)])
     def positions() -> dict[str, Any]:
-        return {"trading_mode": ctx.mode,
-                "positions": _plain(list(ctx.primary.portfolio.positions().values()))}
+        holdings = _plain(list(ctx.primary.portfolio.positions().values()))
+        manager = ctx.paper_position_manager
+        if ctx.mode == "PAPER" and manager is not None and manager.us_profit_slippage is not None:
+            for holding in holdings:
+                rows = ctx.store.db.query(
+                    """SELECT status, quote_timestamp, payload FROM position_exit_evaluations
+                       WHERE instrument_id = ? AND quote_timestamp >= ?
+                       ORDER BY quote_timestamp DESC LIMIT 1""",
+                    (holding["instrument_id"], holding["opened_at"]))
+                if rows:
+                    check = rows[0]
+                    payload = json.loads(check["payload"])
+                    policy = payload.get("profit_exit_policy") or {}
+                    holding.update(exit_evaluation=check["status"], exit_checked_at=check["quote_timestamp"],
+                                   profit_target=payload.get("target_price"), protective_stop=payload.get("stop_price"),
+                                   stop_policy=policy.get("stop_mode"),
+                                   partial_profit_fraction=policy.get("partial_fraction", 0))
+        return {"trading_mode": ctx.mode, "positions": holdings}
 
     @app.get("/orders", dependencies=[Depends(auth)])
     def orders(open_only: bool = False) -> list[dict[str, Any]]:
@@ -1037,9 +1062,13 @@ def create_app(ctx: ApiContext) -> FastAPI:
         if service is None:
             raise HTTPException(503, "Paper outcome feedback is not configured")
         as_of = service.clock()
+        shortlist = getattr(ctx.autonomous_research, "codex_shortlist", None)
+        lesson_reader = getattr(shortlist, "india_watch_lessons", None)
         with getattr(ctx.store.db, "read_snapshot", nullcontext)():
             result = {"trading_mode": TradingMode.PAPER.value, "as_of": as_of.isoformat(),
                       "performance": service.performance(as_of)}
+            if lesson_reader is not None:
+                result["india_watch_learning"] = lesson_reader(as_of)
             us_synthetic = ctx.paper_loop is not None and ctx.paper_loop.progressive_us_universe_size > 0
             if us_synthetic or (ctx.trade_proposals is not None
                                 and ctx.trade_proposals.sizing_limits.allocation is not None):
@@ -1632,6 +1661,9 @@ def create_app(ctx: ApiContext) -> FastAPI:
     def kill_switch_reset(body: KillResetBody) -> dict[str, Any]:
         if ctx.kill_switch is None:
             raise HTTPException(404, "kill switch is not configured")
+        if getattr(ctx.monitoring_capacity, "name", None) == "alpaca":
+            if body.override or ctx.monitoring_capacity.entry_blocker():
+                raise HTTPException(409, "US AI Watch reset requires verified feed and protection readiness")
         try:
             ctx.kill_switch.reset(body.operator, body.note,
                                   override=body.override)

@@ -17,7 +17,9 @@ import streamlit as st
 
 from . import views
 from .client import ApiClient, ApiError
-from .india_overview import is_india_experimental, is_us_experimental, trading_overview
+from .india_overview import (
+    is_india_actual_paper, is_india_experimental, is_us_actual_paper, is_us_experimental, trading_overview,
+)
 from ..core.api_contract import dashboard_compatibility_problem
 
 _COLORS = {"paper": "#1f6feb", "live": "#d1242f", "unknown": "#6e7781"}
@@ -105,19 +107,46 @@ def main() -> None:
             st.rerun()
         return
     personal = bool(health and health.get("application_mode") == "PERSONAL_RESEARCH")
+    provider = (health or {}).get("checks", {}).get("market_data_provider", {}).get("detail", "")
+    capacity = (health or {}).get("monitoring_capacity") or {}
+    paper_label = None
+    if health and health.get("trading_mode") == "PAPER" and not personal:
+        if health.get("upstox_market_data"):
+            paper_label = "ACTUAL MARKET PAPER · UPSTOX"
+        elif capacity.get("data_kind") == "ACTUAL_MARKET_ONE_MINUTE_BAR":
+            paper_label = "ACTUAL MARKET PAPER · TWELVE DATA"
+        elif provider.startswith("mock "):
+            paper_label = "SYNTHETIC TEST"
     pages = [
         "Overview", "Daily journal", "Research", "Signals", "Positions & orders", "Performance",
         "Strategies", "News & AI", "Risk & health", "Audit log", "Market Watch",
     ]
     if worker == "IN":
         pages.insert(0, "India manual research")
-    overview_market = ("IN" if is_india_experimental(health) else
-                       "US" if is_us_experimental(health) else None)
+    overview_market = ("IN" if is_india_actual_paper(health) or is_india_experimental(health) else
+                       "US" if is_us_actual_paper(health) or is_us_experimental(health) or (
+                           (health or {}).get("paper_decision_mode") == "AI_LED" and worker == "US") else None)
     if overview_market:
         pages.insert(0, "Trading Overview")
+    if (is_india_actual_paper(health) and health.get("paper_decision_mode") == "AI_LED"
+            and os.environ.get("INDIA_CONDITIONAL_WATCH") == "true"):
+        pages.insert(1, "AI Trading Assistant")
+        pages.insert(2, "Historical Learning")
     page = st.sidebar.radio("Navigate", pages, key=f"navigate_{worker}")
     if page == "Trading Overview":
+        if paper_label:
+            _banner(paper_label, "paper")
         trading_overview(client, overview_market)
+        return
+    if page == "AI Trading Assistant":
+        from .india_assistant import trading_assistant
+
+        trading_assistant(client, health)
+        return
+    if page == "Historical Learning":
+        from .india_assistant import historical_learning_view
+
+        historical_learning_view()
         return
     label, level = views.mode_banner(health)
     if personal:
@@ -136,6 +165,8 @@ def main() -> None:
         provider = health.get("checks", {}).get("market_data_provider", {}).get("detail", "")
         if provider.startswith("mock "):
             label = "US SYNTHETIC PAPER · USD"
+    if paper_label and not label.startswith("INDIA LIVE RESEARCH"):
+        label = paper_label
     _banner(label, level)
     st.caption(
         "Research uses the platform API. Human decision only; no orders are submitted."

@@ -79,6 +79,8 @@ class AutonomousPaperTradingService:
         self._active: set[str] = set()
         self.session_shortlists = False
         self.entry_permission: Callable[[], str | None] | None = None
+        self.conditional_watch_current = None
+        self.candidate_book_blocker = None
         self.operational_status: Callable[[], Mapping[str, Any]] | None = None
         self._research_lock = threading.Lock()
 
@@ -502,6 +504,8 @@ class AutonomousPaperTradingService:
             selected = [
                 candidate for candidate in research_result.get("candidates", [])
                 if candidate.get("stage") == "STRATEGY_SELECTED"
+                or (self.conditional_watch_current is not None and candidate.get("stage") == "SIGNAL_GENERATED"
+                    and (candidate.get("ai_shortlist") or {}).get("decision") == "WATCH")
                 or breakout_watch_result(research_result.get("payload") or {}, candidate) is not None
             ]
             selected.sort(key=lambda item: (item.get("ai_shortlist") or {}).get("rank", 1000000))
@@ -623,6 +627,13 @@ class AutonomousPaperTradingService:
         entry_deadline: datetime | None,
     ) -> dict[str, Any]:
         shortlist = research_candidate.get("ai_shortlist") or {}
+        if self.candidate_book_blocker is not None and (reason := self.candidate_book_blocker(candidate_id)):
+            return {"instrument_id": candidate_id, "status": "ENTRY_BLOCKED",
+                    "error": reason, "execution": "NOT_SUBMITTED"}
+        if (shortlist.get("decision") == "WATCH" and self.conditional_watch_current is not None
+                and not self.conditional_watch_current(shortlist, self._now())):
+            return {"instrument_id": candidate_id, "status": "ENTRY_BLOCKED",
+                    "error": "AI_WATCH_INVALIDATED_OR_SUPERSEDED", "execution": "NOT_SUBMITTED"}
         expiry = shortlist.get("expires_at")
         if expiry:
             shortlist_deadline = datetime.fromisoformat(expiry)

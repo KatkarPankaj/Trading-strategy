@@ -22,6 +22,7 @@ from .data.provider import (
 from .data.quality import completed_intraday_bars, validate_bars
 from .strategies.india_intraday import INDIA_INTRADAY_SETUPS, US_INTRADAY_SETUPS, IndiaIntradayStrategy
 from .strategies.orb_vwap import OrbVwapStrategy
+from .strategies.ai_plan import AIPlanStrategy
 from .market_session import MarketSession
 from .markets import MarketRegistry, SessionPhase, UnknownMarket
 from .models import Instrument, Signal, SignalSide, TradingStatus
@@ -43,7 +44,14 @@ def breakout_watch_result(run_payload: Mapping[str, Any], candidate: Mapping[str
             and candidate.get("stage") == "SIGNAL_GENERATED" and candidate.get("ai_shortlist")
             and last.get("status") == "SIGNAL_GENERATED" and not last.get("research_only")
             and signal.get("intent") == "NO_TRADE"
-            and {"NO_CONFIRMED_BREAKOUT", "NO_APPLICABLE_SETUP"}.intersection(signal.get("reasons") or ())):
+            and ({"NO_CONFIRMED_BREAKOUT", "NO_APPLICABLE_SETUP", "AI_PLAN_WAITING_FOR_CONFIRMATION",
+                 "AI_PLAN_EXECUTABLE_PRICE_OUTSIDE_RANGE", "AI_PLAN_QUOTE_UNAVAILABLE",
+                 "AI_PLAN_BOOK_UNAVAILABLE", "AI_PLAN_COMPLETED_BAR_UNAVAILABLE",
+                 "AI_PLAN_EVIDENCE_UNAVAILABLE"}.intersection(signal.get("reasons") or ())
+                 or ((candidate.get("ai_shortlist") or {}).get("decision") == "WATCH"
+                     and {"AI_WATCH_VOLUME_UNCONFIRMED", "AI_WATCH_WAITING_FOR_TRIGGER",
+                          "AI_WATCH_COMPLETED_DATA_UNAVAILABLE", "UPSTOX_EVIDENCE_UNAVAILABLE",
+                          "UPSTOX_BOOK_UNAVAILABLE_OR_STALE"}.intersection(signal.get("reasons") or ())))):
         return last
     return None
 
@@ -124,6 +132,7 @@ class SignalGenerationService:
         self.settings = settings
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.strategy_refresh: Callable[[], None] | None = None
+        self.india_watch_retry_economics: Callable[[str], bool] | None = None
         self.india_setup_economics = india_setup_economics
 
     def generate(
@@ -207,6 +216,17 @@ class SignalGenerationService:
                 started=started,
             )
         waiting = None if research_only else breakout_watch_result(run_payload, candidate_payload)
+        last = candidate_payload.get("signal_generation") or {}
+        retry_economics = (
+            not research_only and candidate["stage"] == "SIGNAL_GENERATED"
+            and instrument_id.startswith("XNSE:")
+            and (candidate_payload.get("ai_shortlist") or {}).get("decision") == "WATCH"
+            and (last.get("signal") or {}).get("intent") in {"BUY", "SHORT_SELL"}
+            and last.get("generation_id") and last.get("provenance", {}).get("data_timestamp")
+            and self.india_watch_retry_economics is not None
+            and self.india_watch_retry_economics(last["generation_id"]))
+        if retry_economics:
+            waiting = last
         if candidate["stage"] == "SIGNAL_GENERATED" and not research_only and waiting is None:
             generation_options = {"execution_only": True} if instrument_id.startswith("XNSE:") else {}
             existing = self.signal_repository.latest_for_candidate(
@@ -685,15 +705,22 @@ class SignalGenerationService:
                 started=started,
             )
         previous_bar = None
-        if waiting is not None:
+        completed_bar_watch = (not isinstance(strategy, AIPlanStrategy)
+                               or (candidate_payload.get("ai_shortlist") or {}).get("decision") == "WATCH")
+        if waiting is not None and completed_bar_watch:
             previous_bar = self._parse_time(waiting["provenance"]["data_timestamp"], "watch bar timestamp")
             if evaluation_as_of < previous_bar + 2 * step:
+                if retry_economics:
+                    return {"status": "REJECTED", "reason": "AI_WATCH_AWAITING_NEW_BAR"}
                 return self._duplicate({"payload": waiting})
         window = max(
             timedelta(days=1),
             step * (volume_window + 2),
         )
         data_start = evaluation_as_of - window
+        if getattr(self, "watch_book_provider", None) == "alpaca" and instrument.market == "US":
+            local_day = evaluation_as_of.astimezone(session.zone).date()
+            data_start = max(data_start, datetime.combine(local_day, session.market_open, session.zone))
         try:
             bars = self.market_data.get_ohlcv(
                 instrument, interval, data_start, evaluation_as_of)
@@ -807,6 +834,8 @@ class SignalGenerationService:
                 started=started, detail=",".join(completed_report.issues))
         data_timestamp = bars.index.max().to_pydatetime()
         if previous_bar is not None and data_timestamp <= previous_bar:
+            if retry_economics:
+                return {"status": "REJECTED", "reason": "AI_WATCH_AWAITING_NEW_BAR"}
             return self._duplicate({"payload": waiting})
         if waiting is not None:
             last_attempt = self.signal_repository.latest_for_candidate(run_id, instrument_id)
@@ -834,6 +863,8 @@ class SignalGenerationService:
         india_selection = (instrument.market == "IN" and session_scope.get("source")
                            in {"openai_web_search", "codex_subscription"})
         us_selection = (instrument.market == "US" and self.india_setup_economics is not None
+                        and not (strategy_name == "ai_plan"
+                                 and getattr(self, "watch_book_provider", None) == "alpaca")
                         and all(name in self.strategies for name in US_INTRADAY_SETUPS))
         if (session_watchlist_member and not research_only and (india_selection or us_selection)
                 and (strategy_name == "orb_vwap" or subscription_selection)):
@@ -950,7 +981,7 @@ class SignalGenerationService:
             input_material, sort_keys=True, separators=(",", ":"),
             default=self._json_default).encode("utf-8")).hexdigest()
         key_inputs = {"opportunity_id": opportunity_id, "strategy_version": metadata.version}
-        if waiting is not None:
+        if waiting is not None and completed_bar_watch:
             key_inputs["watch_bar"] = data_timestamp.isoformat()
         else:
             key_inputs.update({
@@ -969,8 +1000,39 @@ class SignalGenerationService:
 
         try:
             if strategy_signal is None:
-                strategy_signal = strategy.evaluate(
-                    instrument, bars.copy(deep=True), session, as_of=evaluation_as_of)
+                if isinstance(strategy, AIPlanStrategy):
+                    plan_as_of = evaluation_as_of
+                    try:
+                        plan_quote = self.market_data.get_quote(instrument)
+                    except DataProviderError:
+                        plan_quote = None
+                    plan_candidate = candidate_payload.get("ai_shortlist")
+                    if plan_candidate and plan_candidate.get("decision") == "WATCH":
+                        from types import SimpleNamespace
+                        from .ai.relative_plan import direct_plan, watch_condition
+
+                        plan_candidate = dict(plan_candidate)
+                        book_provider = getattr(self, "watch_book_provider", "upstox")
+                        plan_as_of = self._now()
+                        reason = watch_condition(plan_candidate, bars, session, plan_as_of)
+                        if reason is None and plan_quote is not None:
+                            plan_candidate["decision"] = "BUY" if plan_candidate["direction"] == "LONG" else "SHORT"
+                            plan_candidate["original_decision"] = "WATCH"
+                            plan, reason = direct_plan(
+                                plan_candidate, instrument, SimpleNamespace(get_quote=lambda _: plan_quote),
+                                lambda: plan_as_of, slippage_bps=strategy.slippage * 10_000,
+                                book_provider=book_provider)
+                            if plan is not None:
+                                plan_candidate["plan"] = plan.model_dump(mode="json")
+                        if not plan_candidate.get("plan"):
+                            plan_candidate["relative_validation"] = reason or f"{book_provider.upper()}_EVIDENCE_UNAVAILABLE"
+                        candidate_payload = {**candidate_payload, "ai_shortlist": plan_candidate}
+                    strategy_signal = strategy.evaluate(
+                        instrument, bars, session, as_of=plan_as_of,
+                        candidate=candidate_payload.get("ai_shortlist"), quote=plan_quote)
+                else:
+                    strategy_signal = strategy.evaluate(
+                        instrument, bars.copy(deep=True), session, as_of=evaluation_as_of)
         except Exception as exc:
             logger.error(
                 "deterministic strategy evaluation failed",

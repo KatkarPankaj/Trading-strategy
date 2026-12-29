@@ -41,6 +41,8 @@ class UpstoxProvider(MarketDataProvider):
         self._stop = Event()
         self._thread = None
         self._quotes = {}
+        self._received = {}
+        self._seen = set()
         self._candles = {}
         self._history = {}
         self._connected = False
@@ -64,11 +66,22 @@ class UpstoxProvider(MarketDataProvider):
 
     def rest_quote(self, instrument):
         """Acceptance probe only. Execution quotes are WebSocket-only."""
-        data = self._get("/v2/market-quote/quotes", {"instrument_key": instrument.provider_symbol})
-        row = data.get(f"NSE_EQ:{instrument.symbol}")
-        if not row or row.get("instrument_token") != instrument.provider_symbol:
-            raise DataUnavailable("Upstox quote identity mismatch")
-        return row
+        return self.rest_quotes([instrument])[instrument.instrument_id]
+
+    def rest_quotes(self, instruments):
+        """Fetch private research snapshots with depth in one read-only request."""
+        instruments = tuple(instruments)
+        if not 1 <= len(instruments) <= 500:
+            raise ValueError("Upstox full quote requires 1–500 instruments")
+        data = self._get("/v2/market-quote/quotes", {
+            "instrument_key": ",".join(item.provider_symbol for item in instruments)})
+        rows = {}
+        for instrument in instruments:
+            row = data.get(f"NSE_EQ:{instrument.symbol}")
+            if not row or row.get("instrument_token") != instrument.provider_symbol:
+                raise DataUnavailable("Upstox quote identity mismatch")
+            rows[instrument.instrument_id] = row
+        return rows
 
     def start(self):
         with self._lock:
@@ -108,20 +121,26 @@ class UpstoxProvider(MarketDataProvider):
             except Exception as exc:
                 # Connection exceptions can contain the one-use authorized URL.
                 with self._lock:
-                    self._error = type(exc).__name__
+                    code = getattr(getattr(exc, "response", None), "status_code", None)
+                    self._error = f"{type(exc).__name__} HTTP {code}" if isinstance(code, int) else type(exc).__name__
                     self._disconnects += 1
                 _LOG.warning("Upstox feed reconnecting (%s)", type(exc).__name__)
             finally:
                 with self._lock:
                     self._connected = False
                     self._quotes.clear()
+                    self._received.clear()
+                    self._seen.clear()
             self._stop.wait(delay)
             delay = min(30, delay * 2)
 
     def _ingest(self, response):
+        received_at = self._now()
         with self._lock:
             for key, feed in response.feeds.items():
                 instrument = self._by_key.get(key)
+                if instrument is not None:
+                    self._seen.add(instrument.instrument_id)
                 if instrument is None or not feed.HasField("fullFeed"):
                     continue
                 market = feed.fullFeed.marketFF
@@ -136,6 +155,7 @@ class UpstoxProvider(MarketDataProvider):
                         previous = self._quotes.get(iid)
                         if previous is None or stamp >= previous.timestamp:
                             self._quotes[iid] = Quote(iid, trade.ltp, stamp, self.name, bid, ask, market.vtt)
+                            self._received[iid] = received_at
                 for candle in market.marketOHLC.ohlc:
                     if candle.interval in {"I1", "I30", "1d", "I1440"} and candle.ts > 0:
                         self._candles[(iid, candle.interval)] = {
@@ -145,15 +165,19 @@ class UpstoxProvider(MarketDataProvider):
                         }
 
     def status(self):
-        now = self._now()
         with self._lock:
+            now = self._now()
             rows = [{"instrument_id": row.instrument_id, "price": row.price, "bid": row.bid, "ask": row.ask,
                      "volume": row.volume, "timestamp": row.timestamp.isoformat(),
+                     "received_at": self._received[row.instrument_id].isoformat()
+                     if row.instrument_id in self._received else None,
+                     "blocker": self._quote_blocker(row, now),
                      "age_seconds": round((now - row.timestamp).total_seconds(), 2)}
                     for row in sorted(self._quotes.values(), key=lambda x: x.instrument_id)]
             return {"provider": self.name, "data_kind": "ACTUAL_MARKET_WEBSOCKET",
                     "connected": self._connected, "reconnects": self._disconnects,
                     "last_error": self._error, "subscribed": len(self._by_key), "quotes": rows,
+                    "observed_instruments": sorted(self._seen),
                     "stream_candles": len(self._candles)}
 
     def get_instrument(self, symbol, market=None):
@@ -166,14 +190,27 @@ class UpstoxProvider(MarketDataProvider):
         self.start()
         with self._lock:
             quote_row = self._quotes.get(instrument.instrument_id) if self._connected else None
-        if quote_row is None or not timedelta(0) <= self._now() - quote_row.timestamp <= timedelta(seconds=60):
-            raise DataUnavailable("Upstox WebSocket quote missing or stale")
+            blocker = self._quote_blocker(quote_row, self._now())
+        if blocker:
+            raise DataUnavailable(f"{blocker}: {instrument.instrument_id}")
         return quote_row
+
+    @staticmethod
+    def _quote_blocker(row, now):
+        if row is None:
+            return "UPSTOX_WEBSOCKET_BOOK_MISSING"
+        if row.timestamp > now:
+            return "UPSTOX_WEBSOCKET_TRADE_TIMESTAMP_IN_FUTURE"
+        if now - row.timestamp > timedelta(seconds=60):
+            return "UPSTOX_WEBSOCKET_TRADE_STALE"
+        return None
 
     def execution_book(self, instrument_id):
         try:
             latest = self.get_quote(self._instruments[instrument_id])
         except DataUnavailable:
+            return None
+        if latest.bid is None or latest.ask is None or not 0 < latest.bid <= latest.ask < float("inf"):
             return None
         return latest.bid, latest.ask
 

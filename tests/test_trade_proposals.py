@@ -300,7 +300,7 @@ class TradeProposalServiceTests(unittest.TestCase):
 
     def test_india_candidates_reach_profitability_evaluation_with_configured_slippage(self):
         evaluated_at = datetime(2026, 12, 2, 7, 27, tzinfo=timezone.utc)
-        for symbol, entry in (("ITC", 400.0), ("SUNPHARMA", 1176.4)):
+        for symbol, entry in (("ITC", 400.0), ("SUNPHARMA", 1176.4), ("NESTLEIND", 1314.30)):
             with self.subTest(symbol=symbol):
                 db = SQLiteDatabase()
                 self.addCleanup(db.close)
@@ -327,8 +327,16 @@ class TradeProposalServiceTests(unittest.TestCase):
                 self.service.india_paper_charge_gate = True
                 self.service.india_paper_same_session_estimate = True
                 self.service.india_paper_slippage_bps = 50.0
+                expected = "EXPECTED_NET_PROFIT_AFTER_CHARGES_NOT_POSITIVE"
+                if symbol == "NESTLEIND":
+                    self.service.india_paper_slippage_bps = 20.0
+                    self.service.stop_stress_bps = 40
+                    self.service.minimum_net_reward_risk = .5
+                    self.service.reward_risk_metric = "stressed_net_reward_risk"
+                    self.service.execution_book = lambda _: (1314.55, 1314.60)
+                    expected = "MIN_NET_REWARD_RISK_NOT_MET"
                 result = self.service.evaluate(RUN_ID, instrument.instrument_id)
-                self.assertIn("EXPECTED_NET_PROFIT_AFTER_CHARGES_NOT_POSITIVE", result["reason"])
+                self.assertIn(expected, result["reason"])
 
     def test_india_paper_reserves_submitted_proposal_only_while_order_is_open(self) -> None:
         instrument = default_markets().get("IN").instrument(

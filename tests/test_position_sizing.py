@@ -8,6 +8,7 @@ from stockmarket.core import (
     SizingLimits,
     size_position,
 )
+from stockmarket.core.sizing import PaperCapitalAllocation
 
 
 def instrument(lot_size=1, minimum_order_quantity=1):
@@ -31,6 +32,11 @@ def size(inst=None, side=OrderSide.BUY, **overrides):
 
 
 class PositionSizingTests(unittest.TestCase):
+    def test_research_assistant_allocation_tracks_equity(self):
+        policy = limits(allocation=PaperCapitalAllocation(100_000, 5000, 3), equity_reserve_pct=.05)
+        self.assertEqual(size(equity=100_000, limits=policy).quantity, 316)
+        self.assertEqual(size(equity=90_000, limits=policy).quantity, 285)
+        self.assertEqual(size(equity=110_000, limits=policy).quantity, 348)
     def test_risk_budget_over_stop_distance(self):
         r = size()
         self.assertEqual(r.quantity, 5000)  # 10,000 risk / 2 stop distance
