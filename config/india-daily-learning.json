@@ -1,0 +1,5 @@
+{
+  "close_query_timeout_seconds": 20,
+  "attempts_per_run": 3,
+  "retry_delay_seconds": 5
+}

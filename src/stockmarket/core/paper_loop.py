@@ -98,6 +98,7 @@ class PaperTradingLoop:
         self.india_learning_close: Callable[[datetime], dict] | None = None
         self._learning_job: tuple[datetime, Future] | None = None
         self._learning_report: dict | None = None
+        self._next_close_check: datetime | None = None
         self._learning_traces: dict = {}
         self._entries_enabled = entries_enabled
         self._last_scan_key: str | None = None
@@ -581,9 +582,15 @@ class PaperTradingLoop:
                                          "error_type": type(exc).__name__}
                 _log.warning("India local learning close report failed: %s", type(exc).__name__)
         close = self._close_at(now)
+        report = self._learning_report or {}
+        if report.get("status") == "AWAITING_SCHEDULED_CLOSE" and report.get("session") == close.date().isoformat():
+            if self._next_close_check and now < self._next_close_check:
+                return
+            self._learning_report = None
         if (now < close or not self.markets.get("IN").calendar_for("XNSE").is_trading_day(close.date())
                 or (self._learning_report or {}).get("session") == close.date().isoformat()):
             return
+        self._next_close_check = now + timedelta(minutes=1)
         self._learning_job = close, self._research_pool.submit(self.india_learning_close, close)
 
     def _india_learning_status(self) -> dict:

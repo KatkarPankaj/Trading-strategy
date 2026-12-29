@@ -7,7 +7,7 @@ import json
 
 from ..india_charges import estimate_cnc_leg, paper_entry_economics, paper_round_trip
 from ..strategies.orb_vwap import OrbVwapConfig
-from .relative_plan import watch_condition
+from .relative_plan import WATCH_DATA_REASONS, watch_condition
 
 STEP = timedelta(minutes=5)
 
@@ -132,8 +132,7 @@ def read_episodes(store, start, end):
             "AND as_of>=? AND as_of<?", bounds)
         evaluations = store.db.query(
             "SELECT c.payload FROM autonomous_paper_cycle_candidates c "
-            "JOIN autonomous_paper_cycles r USING(run_id) WHERE r.as_of>=? AND r.as_of<? "
-            "ORDER BY json_extract(c.payload,'$.decision_trace.decision_timestamp')", bounds)
+            "JOIN autonomous_paper_cycles r USING(run_id) WHERE r.as_of>=? AND r.as_of<?", bounds)
         fills = store.db.query(
             "SELECT o.instrument_id, json_extract(g.payload,'$.ai_shortlist.research_at') AS research_at, "
             "MIN(f.timestamp) AS filled_at FROM fills f JOIN orders o USING(client_order_id) "
@@ -154,7 +153,12 @@ def read_episodes(store, start, end):
             published[key] = {**item, "available_at": shortlist["evaluated_at"]}
             actions[item["decision"]] += 1
     trace_counts, invalid, rejected, previous = Counter(), Counter(), {}, {}
-    for evaluation in evaluations:
+    # Keep the JSON sort outside the worker's time-limited SQLite snapshot.
+    def decision_time(evaluation):
+        trace = json.loads(evaluation["payload"]).get("decision_trace") or {}
+        return trace.get("decision_timestamp") or ""
+
+    for evaluation in sorted(evaluations, key=decision_time):
         row = json.loads(evaluation["payload"])
         trace = row.get("decision_trace") or {}
         item = row.get("ai_shortlist") or {}
@@ -229,7 +233,7 @@ def local_proposals(traces, exits):
         reason = trace.get("rejection_code") or trace.get("reason")
         action = side if accepted and side in {"BUY", "SELL"} else (
             "HOLD" if reason in {"AI_WATCH_WAITING_FOR_TRIGGER", "AI_WATCH_VOLUME_UNCONFIRMED",
-                                 "AI_WATCH_COMPLETED_DATA_UNAVAILABLE"} else "NO_TRADE")
+                                 *WATCH_DATA_REASONS} else "NO_TRADE")
         results[trace["candidate_id"]] = {
             "action": action, "basis": "ENTRY_EVALUATION", "reason": reason,
             "at": trace.get("decision_timestamp"), "order_status": trace.get("final_status")}

@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping
 from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
 
+from .ai.relative_plan import WATCH_DATA_REASONS
 from .data.provider import (
     DataProviderError,
     DataQualityError,
@@ -50,7 +51,7 @@ def breakout_watch_result(run_payload: Mapping[str, Any], candidate: Mapping[str
                  "AI_PLAN_EVIDENCE_UNAVAILABLE"}.intersection(signal.get("reasons") or ())
                  or ((candidate.get("ai_shortlist") or {}).get("decision") == "WATCH"
                      and {"AI_WATCH_VOLUME_UNCONFIRMED", "AI_WATCH_WAITING_FOR_TRIGGER",
-                          "AI_WATCH_COMPLETED_DATA_UNAVAILABLE", "UPSTOX_EVIDENCE_UNAVAILABLE",
+                          *WATCH_DATA_REASONS, "UPSTOX_EVIDENCE_UNAVAILABLE",
                           "UPSTOX_BOOK_UNAVAILABLE_OR_STALE"}.intersection(signal.get("reasons") or ())))):
         return last
     return None

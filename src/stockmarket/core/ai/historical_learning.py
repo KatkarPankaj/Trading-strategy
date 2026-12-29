@@ -33,6 +33,19 @@ def annual_learning(*, root=ROOT):
     return tuple(receipts)
 
 
+def watch_study(*, root=ROOT):
+    """Private opportunity replay, never a source of public recommendations."""
+    try:
+        report = json.loads((root / "IN" / "watch-study.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if (isinstance(report, dict) and report.get("status") == "SHADOW_ONLY"
+            and report.get("market") == "IN" and report.get("external_ai_permitted") is False
+            and report.get("summary") and report.get("details")):
+        return report
+    return {}
+
+
 def saved_public_findings(market, as_of, *, path=None):
     """Load the curated public subset of the completed study for the requested market."""
     try:

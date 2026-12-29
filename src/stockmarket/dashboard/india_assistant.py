@@ -15,7 +15,7 @@ import streamlit as st
 
 from .client import ApiError
 from .india_overview import _next_round, _stamp
-from ..core.ai.historical_learning import annual_learning
+from ..core.ai.historical_learning import ROOT, annual_learning, watch_study
 from ..core.ai.openai_compatible import OpenAICompatibleProvider
 from ..core.markets import default_markets
 from ..core.security import SecurityError, get_secret
@@ -23,6 +23,10 @@ from ..core.security import SecurityError, get_secret
 IST = ZoneInfo("Asia/Kolkata")
 SCOPE = "IN_REAL_MARKET_UPSTOX_AI_LED_DIRECT_EXPERIMENT_WATCH_V2"
 SUGGESTIONS = (
+    "Which setups have positive historical expectancy?",
+    "Validate today's paper trades and rejected opportunities.",
+    "What stocks should I watch tomorrow based on opportunity evidence?",
+    "Compare WATCH warm-up and target reachability by strategy.",
     "Give me the top 10 stocks to watch tomorrow.",
     "Why did you not trade today?",
     "Why was CIPLA rejected?",
@@ -112,6 +116,17 @@ def question_context(question, symbols, previous):
     query = question.lower()
     tokens = set(re.findall(r"[A-Z][A-Z0-9&-]*", question.upper()))
     symbol = next((name for name in sorted(symbols) if name in tokens), None)
+    if (re.search(r"opportunit|excursion|\bmfe\b|\bmae\b|positive.*expectancy|probability.*target|"
+                  r"target.*probabilit|time to target|stop.out|evidence.*recommend|worth considering|"
+                  r"validat.*trad|stock.*should.*watch|market regime.*setup", query)
+            or (previous.get("topic") == "discovery" and
+                re.search(r"why|evidence|what about|by hour|by stock|by strategy|regime|volatility|breakout|momentum", query))):
+        return "discovery", symbol or (previous.get("symbol") if "IT" in tokens or "that stock" in query else None)
+    if (re.search(r"warm[ -]?up|target reach|watch study|historical (?:watch|stop|economics|reward|p&l)|"
+                  r"seasonal volume|out.of.sample|volatility.based stop|structure.based stop", query)
+            or (previous.get("topic") == "study" and
+                re.search(r"by stock|by strategy|by hour|time of day|what about|drawdown|expectancy|profit factor", query))):
+        return "study", symbol
     if symbol or (previous.get("symbol") and re.search(r"\b(it|that stock|its|this one)\b", query)):
         return "symbol", symbol or previous["symbol"]
     if re.search(r"learn|improv|profitability|shadow|replay|lesson", query):
@@ -131,10 +146,157 @@ def question_context(question, symbols, previous):
     return "unknown", None
 
 
+def study_answer(question, symbol):
+    report = watch_study()
+    if not report:
+        return "No completed local WATCH study is available.", {}
+    query = question.lower()
+    fold = next((f for f in ("validation", "development") if f in query), "test")
+    execution = "adverse" if re.search("adverse|higher slippage", query) else "reference"
+    by = "symbol" if symbol or "stock" in query else "hour" if re.search("hour|time of day", query) else "strategy"
+    summary = report["summary"]
+    rows = [r for r in summary if r["fold"] == fold and r["execution"] == execution and r["cohort"] == "all"]
+    base = next((r for r in rows if r["candles"] == 21 and r["stop"] == "fixed"), None)
+    if not base:
+        return "No comparable samples in this split.", {}
+    details = [r for r in report["details"] if r["fold"] == fold and r["execution"] == execution
+               and r["by"] == by and (not symbol or r["value"] == symbol)]
+    passed = [r for r in summary if r["fold"] == fold and r["execution"] == execution
+              and r["cohort"] == "passed"]
+    max_passed = max((r["n"] for r in passed), default=0)
+    message = (f"**Local WATCH study, {fold}, {execution} execution** "
+               f"({report['start']} to {report['end']}, historical test from {report['test_start']}). "
+               f"This split covers {base.get('sessions', 'unknown')} sessions. "
+               f"Across all stocks the 21-candle fixed stop passed {base['passed']} of {base['n']} "
+               f"setups at 2:1. The target cleared before the stop on {base['target_first_pct']}% of setups. "
+               f"The largest qualifying sample for any one variant was {max_passed}. "
+               "Keep the risk gate and validate with forward quotes before changing stops or warm-up. "
+               "The seasonal variants compare volume with the same five-minute slot over 20 prior sessions. "
+               "These are overlapping long-only simulations, not portfolio returns or AI selections. "
+               "All includes rejected setups. Passed applies the stressed ratio. Drawdown uses closed P&L in INR. "
+               "The historical test is retrospective. Ask for results by stock, by strategy or by hour (IST).")
+    return message, {"Historical and test comparisons": summary, f"{fold} by {by}": details,
+                     "Coverage": [report["coverage"]]}
+
+
+def discovery_answer(question, symbol=None, now=None):
+    now = now or datetime.now(IST)
+    directory = ROOT / "IN" / "opportunity-v1"
+    try:
+        historical, latest = [json.loads((directory / name).read_text(encoding="utf8"))
+                              for name in ("historical.json", "latest.json")]
+    except (OSError, ValueError):
+        return "Local opportunity evidence is unavailable.", {}
+    if any(r.get("status") != "SHADOW_ONLY" or r.get("market") != "IN"
+           or r.get("external_ai_permitted") is not False for r in (historical, latest)):
+        return "Unverified research scope.", {}
+    q = question.lower()
+    paper = latest["paper"]
+    if re.search(r"validat.*trad|today.*(?:trade|reject)", q):
+        return (f"**{paper['session']}** as of {_local_time(latest['updated_at'])}. "
+                f"{paper['fills']} fills, {paper['closed']} closed outcomes, {paper['reconciled']} reconciled "
+                f"to fills. Net INR {paper['net_inr']:.2f}. {len(paper['risks'])} risk checks. "
+                f"After-close candle review is {latest['close_status']}. Rejected levels are hypothetical.",
+                {"Recorded risk checks": paper["risks"], "Paper outcomes": paper["trades"]})
+    by = "symbol" if symbol or "by stock" in q else "regime" if "regime" in q else (
+        "volatility" if "volatility level" in q else "hour" if "hour" in q else "rule")
+    rule = next((key for key in ("momentum", "breakout", "resistance", "volatility_expansion")
+                 if key in q.replace(" ", "_")), None)
+    rows = [r for r in historical["tables"] + latest["tables"] if r["by"] == by
+            and (not symbol or r["value"] == symbol) and (not rule or rule in r["rule"])]
+    scenario = "adverse" if "adverse" in q else "reference"
+    fold = "development" if "development" in q else "forward" if "forward" in q else "validation"
+    selected = [r for r in rows if r["fold"] == fold and r["execution"] == scenario
+                and r["cohort"] == "all" and r["n"]]
+    message = f"**{fold.title()} · {scenario} execution**. "
+    if selected:
+        positive = [r for r in selected if r["expectancy"] > 0]
+        message += f"{len(positive)} of {len(selected)} groups had positive net expectancy before admission. "
+        if len(selected) <= 6:
+            for r in selected:
+                message += (f"\n\n- {r['rule'].replace('_',' ')} ({r['value'] if by != 'rule' else r['n']}) "
+                            f"INR {r['expectancy']:.2f} per setup, target first {r['target_first_pct']}%, "
+                            f"stop first {r['stop_first_pct']}%, {r['passed']} passed 2:1.")
+    else:
+        message += "No matching observations. "
+    watch = latest["watch"] if (latest["forward_dates"] and
+             latest["forward_dates"][-1] == paper["session"] == str(now.date())) else []
+    if symbol:
+        watch = [r for r in watch if r["value"] == symbol]
+    message += ("\n\nShadow candidates for rechecking " + ", ".join(r["value"] for r in watch[:10])
+                if watch else "\n\nNo stock qualifies for a forward-supported watch recommendation in this selection.")
+    message += (f" {len(latest['forward_dates'])} complete forward sessions. "
+                "Historical membership is approximate. These are overlapping long simulations with modeled fills. "
+                "Percentages are observed frequencies. A target hit can still lose money after costs. "
+                "The ranking uses development results only. Admission requires stressed 2:1 and independent evidence.")
+    return message, {"Shadow ranking and evidence gaps": latest["ranking"], "Watch evidence": watch,
+                     "All sized opportunities": [r for r in rows if r["cohort"] == "all"],
+                     "Passed stressed 2:1": [r for r in rows if r["cohort"] == "passed"]}
+
+
+def daily_learning_status(now, root=ROOT):
+    folder = root / "IN" / "daily-learning"
+    try:
+        state = json.loads((folder / "status.json").read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return {}, {}, None
+    latest = {}
+    day = state.get("learned_through", "")
+    if re.fullmatch(r"d{4}-d{2}-d{2}", day):
+        try:
+            latest = json.loads((folder / day / "learning.json").read_text(encoding="utf8"))
+        except (OSError, ValueError):
+            pass
+    calendar = default_markets().get("IN").calendar_for("XNSE")
+    now = now.astimezone(IST)
+    upcoming = next((at for n in range(15) if (d := now.date()+timedelta(days=n)).weekday()<5
+                     and (not calendar.is_covered(d) or calendar.is_trading_day(d))
+                     for clock in (time(15,40), time(16,5), time(17,10))
+                     if (at := datetime.combine(d, clock, IST)) > now), None)
+    return state, latest, upcoming
+
+
 def historical_learning_view():
     st.title("Historical Learning")
     st.caption("Private India shadow study · Five-minute Upstox candles")
     progress, report = annual_learning()
+    state, latest, upcoming = daily_learning_status(datetime.now(IST))
+    if state:
+        st.subheader("Daily updates")
+        st.dataframe([{
+            "Historical coverage through": state.get("coverage"),
+            "Last successful data update (IST)": _local_time(state.get("data_updated")),
+            "Last successful learning update (IST)": _local_time(state.get("learning_updated")),
+            "Next scheduled check (IST)": upcoming.strftime("%d %b %Y %H:%M") if upcoming else "Unavailable",
+        }], hide_index=True, width="stretch")
+        st.write(f"Closing report · {state.get('close_session', 'Pending')} · {state.get('close_status','Pending')}")
+        status = state.get("status", "Pending")
+        started = _stamp(state.get("last_attempt"))
+        if status in {"RUNNING", "RETRY_PENDING"} and started and datetime.now(IST)-started > timedelta(minutes=12):
+            status = "Interrupted · will resume at the next scheduled check"
+        st.write(f"Retry status · {status} · attempt {state.get('attempt',0)} of {state.get('maximum',3)}")
+        if state.get("failure"):
+            st.caption(f"Last failure · {_local_time(state.get('failure_at'))} · {state['failure']}")
+        else:
+            st.caption("No failure recorded.")
+        if latest:
+            st.caption(f"Latest daily study · {latest['session']} · {latest['fold']} · "
+                       f"{latest['signals']} signals. Independent modeled outcomes, separate from the annual study.")
+            with st.expander("Latest daily learning findings"):
+                if latest["metrics"]:
+                    st.dataframe(latest["metrics"], hide_index=True, width="stretch")
+                else:
+                    st.write("No qualifying signals.")
+                st.write("Matched strategy slots", latest["selectors"]["matched_strategy_slots"])
+    else:
+        st.info("No completed daily update has been recorded.")
+    with st.expander("Opportunity discovery and forward validation"):
+        summary, evidence = discovery_answer("opportunity")
+        st.markdown(summary)
+        for label, records in evidence.items():
+            if records:
+                st.caption(label)
+                st.dataframe(records, hide_index=True, width="stretch")
     if not progress:
         st.info("The annual study has not started.")
         return
@@ -247,6 +409,12 @@ def answer(client, health, ledger, question, previous):
     loop = _get(client, "/paper/loop")
     if loop.get("market") != "IN" or loop.get("trading_mode") != "PAPER":
         return "The India paper worker could not be verified.", {}, context
+    if topic == "study":
+        message, evidence = study_answer(question, symbol)
+        return message, evidence, context
+    if topic == "discovery":
+        message, evidence = discovery_answer(question, symbol, now)
+        return message, evidence, context
     if topic == "unknown":
         return ("I can answer from the local watchlist, decisions, paper ledger and learning reports. "
                 "Try a suggested question or name a stock.", {}, context)
@@ -305,6 +473,11 @@ def answer(client, health, ledger, question, previous):
             message += (f"\n\nAnnual historical study **{annual_progress.get('status', 'unavailable')}**. "
                         f"Validated findings **{len(evidence['Validated historical findings'])}**. "
                         f"Forward comparison **{annual_report.get('forward_status', 'pending')}**.")
+        _, update, _ = daily_learning_status(now)
+        if update:
+            message += (f" Daily shadow learning through **{update['session']}** "
+                        f"({update['fold']}, {update['signals']} signals).")
+            evidence["Latest daily simulated outcomes"] = update["metrics"]
         return message, evidence, context
     try:
         batches, orders, reasons, decisions, observations, regimes = _read_snapshot(

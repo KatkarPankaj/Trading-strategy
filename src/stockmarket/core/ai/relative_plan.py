@@ -8,6 +8,14 @@ from ..data.provider import DataProviderError
 from ..strategies.orb_vwap import OrbVwapConfig
 from .trading_plan import TradingPlan
 
+WATCH_DATA_REASONS = {
+    "AI_WATCH_INDICATOR_WARMUP": "Warming up volume (21 completed session candles required)",
+    "AI_WATCH_MISSING_CANDLES": "Missing completed session candles",
+    "AI_WATCH_STALE_CANDLES": "Latest completed candle is stale",
+    "AI_WATCH_INVALID_CANDLES": "Invalid candle values or timestamps",
+    "AI_WATCH_COMPLETED_DATA_UNAVAILABLE": "Completed data unavailable (unspecified)",
+}
+
 
 def watch_condition(candidate, bars, session, at, *, volume_threshold=None):
     if at >= datetime.fromisoformat(candidate["expires_at"]):
@@ -23,11 +31,25 @@ def watch_condition(candidate, bars, session, at, *, volume_threshold=None):
     day = bars.loc[(index.date == local.date()) & (index.time >= session.market_open)
                    & (bars.index <= at - step)]
     window = OrbVwapConfig().volume_ma_window
-    if (len(day) < window + 1 or not step <= at - day.index[-1] < 2 * step
-            or not day.index.to_series().diff().dropna().eq(step).all()
-            or (day[["high", "low", "close", "volume"]] <= 0).any().any()
-            or not all(isfinite(v) for row in day[["high", "low", "close", "volume"]].to_numpy() for v in row)):
-        return "AI_WATCH_COMPLETED_DATA_UNAVAILABLE"
+
+    def unavailable(reason):
+        return ("AI_WATCH_" + reason if session.timezone in {"Asia/Kolkata", "Asia/Calcutta"}
+                else "AI_WATCH_COMPLETED_DATA_UNAVAILABLE")
+
+    opening = datetime.combine(local.date(), session.market_open, session.zone)
+    expected = (local - opening) // step
+    if day.empty:
+        return unavailable("INDICATOR_WARMUP" if expected < 1 else "MISSING_CANDLES")
+    values = day[["high", "low", "close", "volume"]]
+    if (not day.index.is_monotonic_increasing or day.index.has_duplicates
+            or (values <= 0).any().any() or not all(isfinite(v) for row in values.to_numpy() for v in row)):
+        return unavailable("INVALID_CANDLES")
+    if not day.index.to_series().diff().dropna().eq(step).all():
+        return unavailable("MISSING_CANDLES")
+    if not step <= at - day.index[-1] < 2 * step:
+        return unavailable("STALE_CANDLES")
+    if len(day) < window + 1:
+        return unavailable("MISSING_CANDLES" if len(day) < expected else "INDICATOR_WARMUP")
     now, previous = day.iloc[-1], day.iloc[-2]
     threshold = OrbVwapConfig().volume_spike_threshold if volume_threshold is None else volume_threshold
     if now.volume < day.volume.iloc[-window-1:-1].mean() * threshold:

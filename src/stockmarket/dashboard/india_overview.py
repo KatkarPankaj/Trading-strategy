@@ -19,6 +19,7 @@ import pandas as pd
 import streamlit as st
 
 from .client import ApiClient, ApiError
+from ..core.ai.relative_plan import WATCH_DATA_REASONS
 from ..core.ai.market_audit_learning import GUIDANCE, paper_close_learning
 
 _IST = ZoneInfo("Asia/Kolkata")
@@ -508,6 +509,7 @@ def _opportunities(ranked, decision_rows, pending, proposals, pending_research, 
             if trigger is None and status in {"Waiting", "Waiting for breakout"}:
                 st.caption("Trade levels appear when the strategy confirms an entry. Quantity and investment appear after proposal approval.")
             reason = state.get("error") or trace.get("reason")
+            reason = WATCH_DATA_REASONS.get(reason, reason)
             st.caption(f"Observed {_time(price_at)}" + (f"  ·  {reason}" if reason else ""))
 
 
@@ -617,6 +619,7 @@ def _research_view(ranked, decisions, loop, market, now, previous_batch, latest_
             reason = row.get("research_error")
         else:
             reason = result.get("reason")
+        reason = reason or result_signal.get("reason") or rank.get("relative_validation")
         assessment = row.get("research_assessment") or {}
         rows.append({"Stock": instrument.rsplit(":", 1)[-1], "Rank in batch": rank.get("rank"),
                      "Research bias": rank.get("directional_bias") or rank.get("direction"),
@@ -624,7 +627,7 @@ def _research_view(ranked, decisions, loop, market, now, previous_batch, latest_
                      "Strategy": "Direct AI" if rank.get("decision") and not rank.get("entry_condition")
                      else _strategy_label(strategy),
                      "Paper decision": result.get("final_status") or status,
-                     "Reason": reason or result_signal.get("reason") or rank.get("relative_validation")})
+                     "Reason": WATCH_DATA_REASONS.get(reason, reason)})
     if rows:
         approved = sum(row["Paper decision"] in {"SUBMITTED", "FILLED", "APPROVED"} for row in rows)
         barred = sum(row["Paper decision"] in {"REJECTED", "BLOCKED", "ERROR", "NO_TRADE"} for row in rows)
@@ -1085,7 +1088,9 @@ def _trading_overview(client: ApiClient) -> None:
             book = books.get(identity, {})
             watch_rows.append({"Stock": ticker, "Rank": row.get("rank"),
                                "Direction": row.get("direction"), "Condition": row.get("condition"),
-                               "Status": status, "Expiry": _time(expiry), "Reason": trace.get("reason"),
+                               "Status": status, "Expiry": _time(expiry),
+                               "Reason": trace.get("reason") if us_ai_watch else
+                               WATCH_DATA_REASONS.get(trace.get("reason"), trace.get("reason")),
                                **({"IEX subscription": "Streaming" if ticker in subscribed else "Not subscribed"}
                                   if us_ai_watch else {"Bid": book.get("bid"), "Ask": book.get("ask"),
                                   "Quote age (s)": book.get("age_seconds"),
@@ -1114,7 +1119,7 @@ def _trading_overview(client: ApiClient) -> None:
                 reasons[reason] += 1
         if reasons:
             with st.expander("Recorded entry decisions and rejection counts"):
-                st.dataframe([{"Reason": reason, "Evaluations": count}
+                st.dataframe([{"Reason": WATCH_DATA_REASONS.get(reason, reason), "Evaluations": count}
                               for reason, count in reasons.most_common()], hide_index=True)
     _research_view(ranked, decisions, loop, market, now, previous_batch, latest_shortlist)
     if ai_led and not us:
@@ -1142,6 +1147,8 @@ def _trading_overview(client: ApiClient) -> None:
     if not actual:
         _market_opportunity_audit(now.date().isoformat(), audit_verified)
     with st.expander("Persistent paper learning"):
+        saved_close = None
+        historical = None
         if lessons := strategy_metrics.get("india_watch_learning"):
             _metrics([("Learning status", lessons["sample_status"]),
                       ("Closed paper trades analyzed", lessons["trades_analyzed"]),
@@ -1156,12 +1163,32 @@ def _trading_overview(client: ApiClient) -> None:
                 try:
                     summary = json.loads(reports[0].read_text(encoding="utf-8"))
                     st.caption(f"Private closing evidence · {summary['session']} · {summary['version']}")
-                    st.write(summary.get("plan_status_counts", {}))
+                    saved_close = summary.get("session")
+                    if counts := summary.get("plan_status_counts"):
+                        st.write(counts)
+                    elif not us:
+                        st.write(f"Closed paper trades · {summary.get('closed_trades', 0)}")
+                        local = summary.get("local_learning") or {}
+                        if reference := (local.get("comparisons") or {}).get("reference"):
+                            st.caption(f"Shadow replay · {reference['attempts']} rejected setups reviewed "
+                                       f"· {reference['closed_trades']} simulated trades")
                     st.write("Net P&L", _money(summary.get("net_pnl"), signed=True))
                 except (OSError, ValueError, KeyError):
                     st.caption("Closing evidence is unavailable.")
+            latest_close = (loop.get("local_learning") or {}).get("latest_close") or {}
+            if (not us and latest_close.get("status") == "LOCAL_REPORT_FAILED"
+                    and (saved_close or "") < latest_close.get("session", "")):
+                st.warning(f"Paper close report failed for {latest_close['session']} "
+                           f"({latest_close.get('error_type', 'unknown error')}).")
             if historical := (latest_shortlist or {}).get("historical_learning_receipt"):
-                st.write("Historical context receipt", historical)
+                if not us:
+                    st.caption(f"Research context · {historical.get('status', 'Unknown')} · "
+                               f"{_time(historical.get('sent_at'))}")
+                    for finding in (historical.get("india_paper_learning") or {}).get("findings", ()):
+                        st.write(finding)
+                    st.json(historical, expanded=False)
+                else:
+                    st.write("Historical context receipt", historical)
         close_review = paper_close_learning(market_code, now) if audit_verified else None
         if close_review:
             st.caption(f"Subscription closing review · {close_review['session']} · {close_review['status']}")
@@ -1196,7 +1223,7 @@ def _trading_overview(client: ApiClient) -> None:
             st.write(summary.get("counts", {}))
             if learning := summary.get("learning"):
                 st.write(learning)
-        elif not advisory and not close_review:
+        elif not any((advisory, close_review, lessons, saved_close, historical, recent_receipt)):
             st.caption("No persisted learning summary is available for this account.")
     st.subheader("Recent completed trades")
     if outcomes:

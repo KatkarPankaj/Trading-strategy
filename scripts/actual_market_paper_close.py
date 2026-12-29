@@ -8,6 +8,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 
@@ -19,7 +20,8 @@ PROFILES = {
 }
 
 
-def collect(market, session=None, *, ai_led=False, watch_root=None, shadow=None, close_at=None):
+def collect(market, session=None, *, ai_led=False, watch_root=None, shadow=None, close_at=None,
+            query_timeout=None):
     folder, filename, scope, timezone, close = PROFILES[market]
     if ai_led:
         folder, filename, scope = f"outputs/{'india' if market == 'IN' else 'us'}-ai-led-paper", "paper.db", (
@@ -42,6 +44,9 @@ def collect(market, session=None, *, ai_led=False, watch_root=None, shadow=None,
     upper = datetime.combine(day + timedelta(days=1), time.min, zone).astimezone(UTC).isoformat()
     root = Path(folder)
     with closing(sqlite3.connect((root / filename).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        if query_timeout is not None:
+            deadline = monotonic() + query_timeout
+            db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
         db.execute("BEGIN")
         record = db.execute("SELECT payload FROM audit_log WHERE action='PAPER_WORKER_BOUND' ORDER BY seq LIMIT 1").fetchone()
         if record is None or json.loads(record[0]).get("data_scope") != scope:
@@ -132,16 +137,43 @@ def collect(market, session=None, *, ai_led=False, watch_root=None, shadow=None,
     directory = root / "closing-evidence"
     directory.mkdir(exist_ok=True)
     path = directory / f"{day}-{report['version']}.json"
-    try:
-        with path.open("x", encoding="utf-8") as stream:
-            json.dump(report, stream, indent=2)
-    except FileExistsError:
-        pass
+    if not path.exists():
+        if watch_root is not None:
+            from scripts.india_trade_shadow_replay import write_report
+            write_report(path, report)
+        else:
+            try:
+                with path.open("x", encoding="utf-8") as stream:
+                    json.dump(report, stream, indent=2)
+            except FileExistsError:
+                pass
     return report
 
 
+def scheduled_close(store, database, provider, instruments, session, close_at, **options):
+    """Only exchange a small request/receipt with the independent scheduled process."""
+    day = close_at.date().isoformat()
+    folder = database.parent / "closing-evidence"
+    folder.mkdir(exist_ok=True)
+    for path in sorted(folder.glob(f"{day}-actual-close-v1-*.json")):
+        report = json.loads(path.read_text(encoding="utf8"))
+        if (report.get("scope") == "IN_REAL_MARKET_UPSTOX_AI_LED_DIRECT_EXPERIMENT_WATCH_V2"
+                and report.get("session") == day and report.get("local_learning")):
+            return report
+    requests = database.parent / "close-requests"
+    requests.mkdir(exist_ok=True)
+    request = requests / f"{day}.json"
+    if not request.exists():
+        draft = request.with_suffix(".tmp")
+        draft.write_text(json.dumps(dict(session=day, close_at=close_at.isoformat(), options=options,
+                                         entry_cutoff=session.entry_cutoff.isoformat())), encoding="utf8")
+        draft.replace(request)
+    return {"session": day, "status": "AWAITING_SCHEDULED_CLOSE"}
+
+
 def india_watch_close(store, database, provider, instruments, session, close_at, *,
-                      flatten_minutes, slippage, reward_risk, stress_bps, budget, fallback_rr):
+                      flatten_minutes, slippage, reward_risk, stress_bps, budget, fallback_rr,
+                      query_timeout=None):
     from scripts.india_reviewer_audit import metrics
     from stockmarket.core.ai.india_watch_replay import compare, configurations, read_episodes, replay
     from stockmarket.core.data.provider import DataProviderError
@@ -202,7 +234,7 @@ def india_watch_close(store, database, provider, instruments, session, close_at,
                 and sum(alt["net_inr"] for alt, _ in pairs) > 0
                 and sum(alt["net_inr"] > base["net_inr"] for alt, base in pairs) > len(pairs) / 2):
             findings.append({"configuration": name, "sessions": len(pairs), "advice": "HELD_OUT_REVIEW"})
-    return collect("IN", day, watch_root=database, close_at=close_at, shadow={
+    return collect("IN", day, watch_root=database, close_at=close_at, query_timeout=query_timeout, shadow={
         "evidence": "OBSERVED_UPSTOX_CANDLES_MODELED_FILLS_INDEPENDENT_EPISODES",
         "strategy": "AI_WATCH", "scope": "AFTER_COST_SHADOW_REPLAY",
         "assumptions": assumptions, "comparisons": comparisons,

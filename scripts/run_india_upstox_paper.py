@@ -79,6 +79,8 @@ def main():
         if args.conditional_watch:
             folder = ROOT / "outputs/india-ai-watch-paper-v2"
             env.update(INDIA_CONDITIONAL_WATCH="true", PAPER_AUTO_LOOP_TOP_N="25")
+            if (ROOT / "config/india-daily-learning.json").is_file():
+                env["INDIA_SCHEDULED_CLOSE"] = "true"
     if args.service == "check":
         from stockmarket.api.bootstrap import build_context
         from stockmarket.core.settings import load_settings

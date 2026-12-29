@@ -1680,9 +1680,10 @@ def _build_context(
                     (generation_id,)))
                 database_url = settings.database_url.reveal()
                 if real_market_india and database_url.startswith("sqlite:///") and "IN" in (research_sessions or {}):
-                    from scripts.actual_market_paper_close import india_watch_close
+                    from scripts.actual_market_paper_close import india_watch_close, scheduled_close
 
-                    paper_loop.india_learning_close = lambda close: india_watch_close(
+                    close_handler = scheduled_close if _env_bool(env, "INDIA_SCHEDULED_CLOSE", False) else india_watch_close
+                    paper_loop.india_learning_close = lambda close: close_handler(
                         store, Path(database_url.removeprefix("sqlite:///")), raw_market_data,
                         instruments, research_sessions["IN"], close,
                         flatten_minutes=paper_loop.settings.eod_flatten_minutes,
